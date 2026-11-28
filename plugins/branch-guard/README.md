@@ -447,7 +447,7 @@ Both sides are diffed from the fork point, so both sets of line numbers are coun
 Hunks are read with `-U0` and widened by the three lines of context a hunk carries, so edits within six lines of each other meet and edits seven apart do not — sharing a *file* is not sharing an edit.
 
 It measures the tree the push runs from, which is not always the session's.
-A literal `cd` moves that tree for everything after it and a literal `git -C` for one command, so both are followed, as is a `cd` to the two substitutions above; a target only the shell can compute is not, and the check stands down rather than measuring a tree the push is not coming from.
+A literal `cd` moves that tree for everything after it and a literal `git -C` for one command, so both are followed, as is a `cd` to the two substitutions above or to a variable a leading literal assignment set; a target only the shell can compute is not, and the check stands down rather than measuring a tree the push is not coming from.
 Getting this wrong went both ways — a rebase demanded for an overlap that belonged to another worktree's branch, and a `git -C` push waved through when it carried the overlap outright.
 
 It measures each branch the push sends, at that branch's own tip.
@@ -856,7 +856,7 @@ The categories are branch-guard's, so another guard's reasons show there as `oth
 - Command wrappers are read from a fixed list.
   One outside it (`xargs`, whose arguments arrive on stdin, or a site-specific launcher) hides the `git` behind it, and the command defers to the normal permission flow.
   A shell is read only through its `-c` string: a script file, a script on stdin, and a body that runs its own arguments (`sh -c '"$@"' _ git commit`) defer the same way.
-- A `$VAR` in a git or gh argument is read as its value only when a literal assignment at the head of the command sets it (`W=/abs/path; git … "$W"`), with nothing but assignments and git/gh commands before the use.
+- A `$VAR` in a git or gh argument or a `cd` target is read as its value only when a literal assignment at the head of the command sets it (`W=/abs/path; git … "$W"`, `S=/abs; cd "$S/repo" && git commit`), with nothing but assignments, git/gh commands and plain `cd`s before the use.
   An assignment behind `&&` or `||`, in a pipeline or backgrounded, inside a group or after any other command is not followed, and neither is a name bash itself acts on (`PWD`, `CDPATH`, `PATH`, …), one in a family git, gh, ssh or the loader read (`GIT_*`, `LD_*`, …), or one already exported to the hook's own environment, since a new value for it reaches git as well.
   Everywhere else the argument is judged as the literal text `$VAR`.
 - The push guard parses the command string, so unusual refspecs may not be classified (it asks/defers rather than allowing).
