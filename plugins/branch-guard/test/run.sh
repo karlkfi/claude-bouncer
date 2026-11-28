@@ -3566,6 +3566,33 @@ check "[cd-subst] main: cd <toplevel>/<feature> && git commit -> none" none \
   "$(decision_for "$(bash_payload "cd \"\$(git rev-parse --show-toplevel)/$WRAP_FEAT\" && git commit -m x")" "$WRAP_MAIN")"
 rmdir "$WRAP/sub"
 
+#     29h. A `cd` to a variable a leading literal assignment set is followed
+#     too (Q347), the binder substituting the value into the `cd` target as it
+#     does into git words. An assignment the binder does not take -- behind a
+#     non-git segment, or a `$S` single-quoted into a literal -- leaves the
+#     `cd` unfollowed, which is the fallback these were measured against.
+WRAP_UP="$(nat "$(dirname "$WRAP")")"
+WRAP_MAIN_N="$(nat "$WRAP_MAIN")"
+check "[cd-bound] feature: S=<parent>; cd \"\$S/<main>\" && git commit -> ask" ask \
+  "$(decision_for "$(bash_payload "S='$WRAP_UP'; cd \"\$S/$(basename "$WRAP_MAIN")\" && git commit -m x")" "$WRAP")"
+check "[cd-bound] feature: S=<main>; cd \"\$S\"; git push -> ask" ask \
+  "$(decision_for "$(bash_payload "S='$WRAP_MAIN_N'; cd \"\$S\"; git push origin HEAD")" "$WRAP")"
+check "[cd-bound] feature: S=<itself>; cd \"\$S\" && git commit -> allow" allow \
+  "$(decision_for "$(bash_payload "S='$(nat "$WRAP")'; cd \"\$S\" && git commit -m x")" "$WRAP")"
+check "[cd-bound] main: S=<feature>; cd \"\$S\" && git commit -> none" none \
+  "$(decision_for "$(bash_payload "S='$(nat "$WRAP")'; cd \"\$S\" && git commit -m x")" "$WRAP_MAIN")"
+check "[cd-bound] feature: echo; S=<main>; cd \"\$S\" && git commit -> none" none \
+  "$(decision_for "$(bash_payload "echo hi; S='$WRAP_MAIN_N'; cd \"\$S\" && git commit -m x")" "$WRAP")"
+check "[cd-bound] feature: S=<main>; cd '\$S' (a literal) && git commit -> none" none \
+  "$(decision_for "$(bash_payload "S='$WRAP_MAIN_N'; cd '\$S' && git commit -m x")" "$WRAP")"
+#      Crossing a leading `cd` also lets an assignment after it bind, which is
+#      the commoner shape in the replay: a `cd` to the worktree's own path, then
+#      a scratch directory, then a commit message read from it.
+check "[cd-bound] feature: cd <itself>; S=<dir>; git commit -F \"\$S/m\" -> allow" allow \
+  "$(decision_for "$(bash_payload "cd '$(nat "$WRAP")'; S='$WRAP_UP'; git commit -F \"\$S/m\"")" "$WRAP")"
+check "[cd-bound] feature: cd <main>; S=<dir>; git commit -F \"\$S/m\" -> ask" ask \
+  "$(decision_for "$(bash_payload "cd '$WRAP_MAIN_N'; S='$WRAP_UP'; git commit -F \"\$S/m\"")" "$WRAP")"
+
 #     The ref probes run in the followed tree, and stand down to the unprobed ask
 #     where the hook can't name one. A tip nothing else reaches denies when probed.
 git -C "$WRAP" checkout -q -b wrap-orphan
