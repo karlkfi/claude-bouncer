@@ -856,7 +856,7 @@ The categories are branch-guard's, so another guard's reasons show there as `oth
 - Command wrappers are read from a fixed list.
   One outside it (`xargs`, whose arguments arrive on stdin, or a site-specific launcher) hides the `git` behind it, and the command defers to the normal permission flow.
   A shell is read only through its `-c` string: a script file, a script on stdin, and a body that runs its own arguments (`sh -c '"$@"' _ git commit`) defer the same way.
-- A `$VAR` in a git or gh argument or a `cd` target is read as its value only when a literal assignment at the head of the command sets it (`W=/abs/path; git … "$W"`, `S=/abs; cd "$S/repo" && git commit`), with nothing but assignments, git/gh commands and plain `cd`s before the use.
+- A `$VAR` in a git or gh argument or a `cd` target is read as its value only when a literal assignment at the head of the command sets it (`S=/abs; cd "$S/repo" && git commit`), with nothing but assignments, git/gh commands and plain `cd`s before the use.
   An assignment behind `&&` or `||`, in a pipeline or backgrounded, inside a group or after any other command is not followed, and neither is a name bash itself acts on (`PWD`, `CDPATH`, `PATH`, …), one in a family git, gh, ssh or the loader read (`GIT_*`, `LD_*`, …), or one already exported to the hook's own environment, since a new value for it reaches git as well.
   Everywhere else the argument is judged as the literal text `$VAR`.
 - The push guard parses the command string, so unusual refspecs may not be classified (it asks/defers rather than allowing).
