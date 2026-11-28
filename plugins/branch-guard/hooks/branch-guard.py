@@ -2010,11 +2010,13 @@ def bind_literal_vars(cmd, segments, tail):
     substituted into the git/gh segments after it, and the indices of those
     assignments, which `judge_segments` reads as `benign`.
 
-    Only the opening run of assignments and git/gh invocations is walked: a
-    git or gh process cannot change the shell's variables, and anything else
-    might. An assignment binds only where it certainly ran and lasted: at the
-    start of its and-or list, not followed by `||`, not in a pipeline stage
-    or a background job.
+    Only the opening run of assignments, git/gh invocations and plain `cd`s is
+    walked: a git or gh process cannot change the shell's variables, a `cd`
+    changes only PWD and OLDPWD, which never bind, and anything else might.
+    A bound value is substituted into a `cd` target too, so `cd_destination`
+    can follow `cd "$S/repo"`. An assignment binds only where it certainly
+    ran and lasted: at the start of its and-or list, not followed by `||`,
+    not in a pipeline stage or a background job.
 
     The value goes into every later git/gh word, not only the operand that
     needed it, because the `benign` would otherwise let an arm read `$B` as an
@@ -2031,7 +2033,7 @@ def bind_literal_vars(cmd, segments, tail):
                 continue
             break
         seg, writes, marks = segments[at]
-        if parse_invocation(seg) is not None:
+        if parse_invocation(seg) is not None or seg[:1] == ['cd']:
             out[at] = ([expand_bound(t, values) for t in seg], writes, marks)
             continue
         nxt = pos + 1
