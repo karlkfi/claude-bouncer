@@ -2012,7 +2012,8 @@ def bind_literal_vars(cmd, segments, tail):
 
     Only the opening run of assignments, git/gh invocations and plain `cd`s is
     walked: a git or gh process cannot change the shell's variables, a `cd`
-    changes only PWD and OLDPWD, which never bind, and anything else might.
+    changes only PWD, OLDPWD and DIRSTACK, which never bind, and anything
+    else might.
     A bound value is substituted into a `cd` target too, so `cd_destination`
     can follow `cd "$S/repo"`. An assignment binds only where it certainly
     ran and lasted: at the start of its and-or list, not followed by `||`,
