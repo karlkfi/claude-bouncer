@@ -8,7 +8,8 @@ PLUGINS := workspace-guard branch-guard prod-guard exit-status-guard foreground-
 CLAIMS_FLAGS := $(if $(CI),--strict)
 
 .PHONY: check sync sync-check launcher-check version-check path-filter-check \
-        action-pin-check install-ref-check gate-parity-check lib-test plugin-tests \
+        action-pin-check install-ref-check release-body-check gate-parity-check \
+        lib-test plugin-tests \
         validate images help backlog backlog-next backlog-lint backlog-claims \
         backlog-claim mdreflow md-reflow md-reflow-check md-reflow-explain
 
@@ -36,7 +37,8 @@ help:
 	@echo "make backlog-claims    fail if an id this branch adds holds no claim"
 
 check: sync-check launcher-check version-check path-filter-check \
-       action-pin-check install-ref-check gate-parity-check md-reflow-check \
+       action-pin-check install-ref-check release-body-check gate-parity-check \
+       md-reflow-check \
        backlog-lint backlog-claims lib-test \
        plugin-tests
 
@@ -77,6 +79,11 @@ action-pin-check:
 # the manifest can.
 install-ref-check:
 	$(PYTHON) scripts/install-ref-check.py
+
+# GitHub renders the text between two `$` in a release body as math, and the
+# changelog bullets copy PR titles full of `${` and `$(`.
+release-body-check:
+	$(PYTHON) scripts/release-body-check.py
 
 # `check:` and tests.yml list the gates twice, and a gate on only the first
 # passes every local run and is never run where a pull request is decided.
