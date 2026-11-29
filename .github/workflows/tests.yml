@@ -123,6 +123,9 @@ jobs:
       # instruction resolves and reads correctly -- a link checker passes on
       # every one of them.
       - run: python3 scripts/install-ref-check.py
+      # A release body is published verbatim, and GitHub reads two `$` in it
+      # as a math formula, so a bare `$(` in a copied PR title garbles the page.
+      - run: python3 scripts/release-body-check.py
       # `make check` names its gates in one list and this job in another; a
       # gate on only the first goes green here by never running.
       - run: python3 scripts/gate-parity-check.py

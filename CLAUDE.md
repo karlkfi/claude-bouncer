@@ -58,8 +58,8 @@ Invoke the `session-backlog` skill for any change to the store.
 
 ```
 make check    # drift, launchers, version, path filters, action pins, install refs,
-              # gate parity, Markdown line breaks, backlog lint, parser tests,
-              # all five suites
+              # release-body math, gate parity, Markdown line breaks, backlog
+              # lint, parser tests, all five suites
 ```
 
 Run it before proposing a change is done.
