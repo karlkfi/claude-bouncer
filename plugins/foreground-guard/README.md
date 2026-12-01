@@ -49,7 +49,8 @@ Everything else passes through silently, so your normal permissions apply.
 The hook produces one of three outcomes per Bash call:
 
 - **deny** — the default for both classes.
-  The reason is fed back to the agent as the blocked call's error, and it carries the fix: take ONE non-blocking snapshot (`gh pr checks <n>` without `--watch`, `tail -n 100` instead of `tail -f`), arm a Monitor whose script exits when the condition flips, or bound the wait explicitly with `timeout N ...`.
+  The reason is fed back to the agent as the blocked call's error, and it carries the fix: take ONE non-blocking snapshot (`gh pr checks <n>` without `--watch`, `tail -n 100` instead of `tail -f`), arm a Monitor whose script exits when the condition flips, or bound the wait explicitly with `timeout N ...` (a loop goes inside it as `timeout N bash -c '<loop>'`).
+  The `timeout` form is also the way through when another hook refuses the Monitor: a hook registered on a bare `Bash` matcher sees a Monitor as a foreground Bash call.
   Backgrounding is not among them — a detached poll blocks too, so a Class A reason that offered it would be routing the agent into a second block.
   Class B names the exact minimum: "set `timeout: 600000` on this Bash call, or run it in the background."
   Cleared for one call with a `FOREGROUND_GUARD_OVERRIDE=<reason>` prefix.

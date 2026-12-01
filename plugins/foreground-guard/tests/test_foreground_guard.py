@@ -741,6 +741,19 @@ class ExemptionTests(unittest.TestCase):
                 self.assertIn("arm a Monitor", r)
                 self.assertNotIn("run_in_background", r)
 
+    def test_class_a_fixes_spell_out_the_bounded_loop(self):
+        # A hook on a bare "Bash" matcher sees a Monitor as a foreground Bash
+        # call and may refuse it, so the bounded form must be pasteable and
+        # must itself pass this guard.
+        d, r = run_hook("while true; do gh run list; sleep 30; done")
+        self.assertEqual(d, "deny")
+        self.assertIn("`timeout <seconds> bash -c '<loop>'`", r)
+        self.assertIn("If another hook refuses the Monitor, use (3)", r)
+        for bg in (None, True):
+            d, _ = run_hook("timeout 2400 bash -c 'while true; do "
+                            "gh run list; sleep 30; done'", run_in_background=bg)
+            self.assertIsNone(d)
+
     def test_backgrounded_reasons_use_the_detached_wording(self):
         d, r = run_hook("sleep 600", run_in_background=True)
         self.assertEqual(d, "deny")
