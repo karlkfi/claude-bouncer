@@ -2469,6 +2469,41 @@ class HelmFluxArgocdTests(unittest.TestCase):
         self.assertEqual(decision, "deny")  # unpinned mutation
         self.assertIn("--kube-context", reason)
 
+    def test_helm_dry_run_defers(self):
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        for cmd in (
+                "bin/helm install kube-headroom charts/kube-headroom "
+                "-n kube-headroom-system --dry-run=client "
+                "--set prometheusRule.enable=true",
+                "helm install api ./chart --dry-run",
+                "helm install api ./chart --dry-run=server",
+                "helm upgrade --install api ./chart --dry-run=client",
+                "helm --kube-context acme-production upgrade api ./chart "
+                "--dry-run=client",
+                "helm uninstall api --dry-run",
+                "helm rollback api 3 --dry-run",
+                "helm install api ./chart --dry-run=none --dry-run=client",
+                "helm install api ./chart --atomic --dry-run=client"):
+            with self.subTest(cmd=cmd):
+                decision, _ = run_hook(cmd, home=home)
+                self.assertIsNone(decision)
+
+    def test_helm_real_run_behind_a_dry_run_is_judged(self):
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        for cmd in (
+                "helm install api ./chart --dry-run=none",
+                "helm install api ./chart --dry-run=false",
+                "helm install api ./chart --dry-run=client --dry-run=none",
+                # pflag takes the next word as --set's value, so this installs.
+                "helm install api ./chart --set --dry-run=client",
+                "helm install api ./chart -f --dry-run",
+                "helm install api ./chart -- --dry-run=client",
+                "helm push chart.tgz oci://registry.prod.acme.io/c --dry-run",
+                "helm myplugin api --dry-run=client"):
+            with self.subTest(cmd=cmd):
+                decision, _ = run_hook(cmd, home=home)
+                self.assertEqual(decision, "deny")
+
     def test_flux_reconcile_prod_denied(self):
         decision, _ = run_hook(
             "flux reconcile kustomization app --context acme-production")

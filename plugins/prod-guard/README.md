@@ -71,6 +71,8 @@ Claude Code names the plugin in neither the permission prompt nor the error text
 | `kubectl --context kind-ci delete pod x` | defer |
 | `kubectl --context prod-us get pods` | defer |
 | `helm template api ./chart` | defer |
+| `helm install api ./chart --dry-run=client` (also `server`, or a bare `--dry-run`) | defer |
+| `helm install api ./chart --dry-run=none` | judged as an install |
 | `terraform plan` | defer |
 | `gcloud compute instances list --project acme-prod` | defer |
 | `docker rm -f app` (local daemon) | defer |
