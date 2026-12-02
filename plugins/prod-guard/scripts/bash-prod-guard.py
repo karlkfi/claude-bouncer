@@ -2624,6 +2624,47 @@ HELM_LOCAL_OR_READONLY = frozenset({
     'completion', 'docs', 'help',
 })
 
+# helm verbs whose `--dry-run` writes nothing to the cluster. `client` (and a
+# bare flag, which means it) never connects; `server` only reads. `none` and
+# `false` are a real run.
+HELM_DRY_RUN_VERBS = frozenset({
+    'install', 'upgrade', 'uninstall', 'delete', 'del', 'un', 'rollback',
+})
+HELM_DRY_RUN_VALUES = frozenset({'', 'client', 'server', 'true'})
+# Boolean flags that can sit right before `--dry-run` without taking it as
+# their value. After any other bare flag, `--dry-run=client` may be that
+# flag's value (`--set --dry-run=client` installs for real), so it counts as
+# no dry run.
+HELM_BOOL_FLAGS = frozenset({
+    '--atomic', '--rollback-on-failure', '--wait', '--wait-for-jobs',
+    '--install', '-i', '--create-namespace', '--force', '--reuse-values',
+    '--reset-values', '--reset-then-reuse-values', '--skip-crds',
+    '--dependency-update', '--devel', '--generate-name', '-g', '--replace',
+    '--debug', '--no-hooks', '--cleanup-on-fail', '--keep-history',
+    '--disable-openapi-validation', '--render-subchart-notes', '--hide-notes',
+    '--take-ownership', '--skip-schema-validation', '--enable-dns',
+    '--insecure-skip-tls-verify', '--plain-http', '--verify',
+})
+
+
+def helm_dry_run(argv):
+    """True only when every `--dry-run` before a `--` is unambiguously a flag
+    and the last one, which wins, names a mode that writes nothing."""
+    value = None
+    for i, tok in enumerate(argv[1:], 1):
+        if tok == '--':
+            break
+        head, eq, val = tok.partition('=')
+        if head != '--dry-run':
+            continue
+        prev = argv[i - 1]
+        if (prev.startswith('-') and '=' not in prev
+                and prev not in HELM_BOOL_FLAGS):
+            return False
+        value = val if eq else ''
+    return value in HELM_DRY_RUN_VALUES
+
+
 FLUX_READONLY = frozenset({
     'get', 'logs', 'version', 'check', 'tree', 'events', 'stats', 'trace',
     'export', 'diff', 'build', 'completion',
@@ -2883,6 +2924,8 @@ def eval_helm(argv, seg_env, ctx):
             return []
         return [ask_unknown(action, "registry '%s'" % (remote or '<unresolved>'))]
     if verb in HELM_LOCAL_OR_READONLY:
+        return []
+    if verb in HELM_DRY_RUN_VERBS and helm_dry_run(argv):
         return []
     explicit, edesc, ambient, adesc = _kube_target(argv, seg_env, ('--kube-context',), named)
     f = policy(action, explicit, edesc, ambient, adesc, 'helm --kube-context <ctx>',
