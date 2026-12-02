@@ -773,11 +773,15 @@ def _where(cfg):
 
 # Monitor is the sanctioned way to wait on a condition that flips elsewhere:
 # the event arrives dated and no Bash task slot is held for the wait (#22).
+# A hook on a bare "Bash" matcher sees a Monitor as a foreground Bash call and
+# may refuse it, so (3) is spelled out as the form that gets through.
 def _fixups(alt):
     return ('Instead: (1) %s; (2) arm a Monitor whose script exits when the '
             'condition flips — it wakes the session with a dated event and '
             'holds no Bash task slot; or (3) bound the wait explicitly with '
-            '`timeout <seconds> ...`.' % alt)
+            '`timeout <seconds> ...`, putting a loop inside it as '
+            '`timeout <seconds> bash -c \'<loop>\'`. If another hook refuses '
+            'the Monitor, use (3).' % alt)
 
 
 def finding_a(cfg, what, alt):

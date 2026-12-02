@@ -79,6 +79,7 @@ Tell the user the cause(s) you found, then apply the habits that prevent them:
 
 - **Don't wait on a poll at all — snapshot and re-check next turn.** Backgrounding a poll is not the fix: `run_in_background: true` only exempts Class B (a registered slow command), where it is exactly what the guard wants.
 - **When the wait is unavoidable, arm a Monitor.** A Monitor whose script exits once the condition flips wakes the session with a dated event and holds no Bash task slot — the wait every Class A reason points at.
+  If another hook refuses the Monitor (one registered on a bare `Bash` matcher sees it as a foreground Bash call), bound the loop instead: `timeout <seconds> bash -c '<loop>'`.
 - **Take one snapshot, not a live stream.** `gh pr checks <pr>` (no `--watch`), `gh run view <id>`, `tail -n 100`, `kubectl logs --tail=100`, `kubectl get` once.
   Re-check on the next turn if you need fresher state.
 - **Bound a deliberate wait with `timeout N …`.** A `timeout`-wrapped command is exempt from Class A (an explicit bound is the fix the guard teaches).
