@@ -416,10 +416,8 @@ def claude_session_project_dir(session_id, tmp_root):
     dir — the ``<tmp_root>/<project-slug>`` that contains this session.
 
     Claude Code lays out background-task scratch as
-    ``<tmp_root>/<project-slug>/<session-uuid>/tasks/<id>.output``. Sibling
-    sessions of the SAME project (a dispatcher plus its parallel workers) share
-    the ``<project-slug>`` parent, so a dispatcher tailing a worker's output
-    reads a path under this dir. We locate it by scanning ``tmp_root`` for the
+    ``<tmp_root>/<project-slug>/<session-uuid>/tasks/<id>.output``, and this
+    session's ``scratchpad/`` sits beside ``tasks/``. We locate it by scanning ``tmp_root`` for the
     single ``<project-slug>`` child that already holds a ``<session_id>``
     subdirectory — ground truth from the filesystem, so it does NOT depend on
     Claude's undocumented slug-encoding (which differs between a worktree cwd
@@ -427,9 +425,7 @@ def claude_session_project_dir(session_id, tmp_root):
     directory ``listdir``/``isdir`` scan only — no file contents are read.
 
     Returns None when ``session_id`` is empty, ``tmp_root`` can't be listed, or
-    no project dir holds this session (the sibling-read exemption then simply
-    doesn't apply and such paths keep prompting — the secure-by-default
-    direction). (#61)
+    no project dir holds this session, in which case no scratchpad is named.
     """
     if not session_id:
         return None
@@ -690,25 +686,110 @@ def scratch_dir_name():
     return (os.environ.get('WORKSPACE_GUARD_SCRATCH_DIR') or 'tmp/').strip() or 'tmp/'
 
 
-def session_scratchpad(session_id, session_proj_dir):
+def session_scratchpad(session_id, session_proj_dir, transcript_path=''):
     """Resolved path of the ``scratchpad/`` dir Claude Code hands THIS session,
     or None when it can't be located.
 
     Laid out as ``<tmp_root>/<project-slug>/<session-uuid>/scratchpad``, so it
     sits inside the tree :func:`is_session_tmp_path` exempts for reads *and*
     writes — the second legitimate destination for a temp file, alongside the
-    repo-local scratch dir. Gated on an ``os.path.isdir`` stat (no file contents
-    read) for the same reason :func:`build_scratch_hint` gates the repo-local
-    name: steering an agent at a directory that isn't there just trades a deny
-    for a "no such file or directory". (Q56)
+    repo-local scratch dir. Under the short layout the path names no session,
+    so the newest one the transcript records is used instead. Gated on an
+    ``os.path.isdir`` stat for the same reason :func:`build_scratch_hint` gates
+    the repo-local name: steering an agent at a directory that isn't there just
+    trades a deny for a "no such file or directory". (Q56)
     """
-    if not (session_id and session_proj_dir):
-        return None
-    path = os.path.join(session_proj_dir, session_id, 'scratchpad')
+    candidates = []
+    if session_id and session_proj_dir:
+        candidates.append(
+            os.path.join(session_proj_dir, session_id, 'scratchpad'))
+    candidates.extend(reversed(transcript_scratchpads(transcript_path)))
+    for path in candidates:
+        try:
+            if os.path.isdir(path):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+# Claude Code's short scratch layout, which the desktop app turns on with
+# CLAUDE_CODE_HOST_SHORT_SCRATCHPAD (first seen on 2.1.335): every session's
+# scratchpad is ``<tmp_root>/s/<12 digits>/scratchpad``, and nothing in the path
+# says which session owns it. The transcript does, in the `environment`
+# attachment Claude Code writes at the start of each run.
+SHORT_SCRATCH_PARENT = 's'
+_SCRATCHPAD_KEY = b'"scratchpadDirectory"'
+
+
+@functools.lru_cache(maxsize=None)
+def transcript_scratchpads(transcript_path):
+    """Realpaths of every scratchpad the transcript records, oldest first.
+
+    A resumed session gets a fresh scratchpad and a fresh record, so there can
+    be several and all of them are this session's. Only a line that parses as
+    an `environment` attachment counts: the same key inside a tool result is
+    escaped JSON in a string, so it never reaches ``snapshot`` here. A missing
+    or unreadable transcript yields nothing, which keeps every short-layout
+    path cross-session -- the failure is a deny, never a wider allow.
+    """
+    if not transcript_path:
+        return ()
     try:
-        return path if os.path.isdir(path) else None
+        with open(transcript_path, 'rb') as fh:
+            data = fh.read()
     except OSError:
-        return None
+        return ()
+    out = []
+    i = data.find(_SCRATCHPAD_KEY)
+    while i != -1:
+        start = data.rfind(b'\n', 0, i) + 1
+        end = data.find(b'\n', i)
+        end = len(data) if end == -1 else end
+        try:
+            rec = json.loads(data[start:end])
+            att = rec.get('attachment') or {}
+            path = (att.get('snapshot') or {}).get('scratchpadDirectory') \
+                if rec.get('type') == 'attachment' \
+                and att.get('type') == 'environment' else None
+        except (ValueError, AttributeError):
+            path = None
+        if isinstance(path, str) and os.path.isabs(path):
+            rp = os.path.realpath(path)
+            if rp not in out:
+                out.append(rp)
+        i = data.find(_SCRATCHPAD_KEY, end)
+    return tuple(out)
+
+
+_SESSION_DIR_RE = re.compile(
+    r'[0-9A-Za-z]{8}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{12}')
+
+
+def is_other_session_scratch(rp, ctx):
+    """True when ``rp`` is in a session's scratch that this session cannot
+    show is its own: ``<tmp_root>/s/<n>/...`` outside the scratchpads its
+    transcript records, or ``<tmp_root>/<slug>/<session-uuid>/...`` for any
+    other session id. Callers run :func:`is_session_tmp_path` first, so the
+    old layout's own tree never reaches here."""
+    root = ctx.session_tmp_root
+    if not rp.startswith(root + os.sep):
+        return False
+    parts = rp[len(root) + 1:].split(os.sep)
+    if parts[0] == SHORT_SCRATCH_PARENT:
+        return len(parts) > 1 and not is_own_short_scratch(rp, ctx)
+    return len(parts) > 1 and bool(_SESSION_DIR_RE.fullmatch(parts[1]))
+
+
+def is_own_short_scratch(rp, ctx):
+    """True when ``rp`` sits in the ``<tmp_root>/s/<n>/`` folder of a
+    scratchpad this session's transcript records."""
+    short = os.path.join(ctx.session_tmp_root, SHORT_SCRATCH_PARENT)
+    if not rp.startswith(short + os.sep):
+        return False
+    return any(path_at_or_under(rp, os.path.dirname(p))
+               for p in transcript_scratchpads(ctx.transcript_path)
+               if os.path.dirname(os.path.dirname(p)) == short)
 
 
 def build_scratch_hint(proj, scratch, scratchpad=None):
@@ -888,7 +969,7 @@ def env_override():
     environment, or None when unset.
 
     Downgrades the cross-workspace denies to ``ask`` — a write into a sibling
-    checkout, a write into a sibling session's scratch, and an unanchored
+    checkout, any access to another session's scratch, and an unanchored
     process kill — for work that deliberately reaches past this session's own
     checkout. This is the operator's route: a settings.json ``env`` block, or a
     shell export before `claude` started."""
@@ -4198,7 +4279,7 @@ def build_kill_hint(kills, override=None, prefixable=False):
 
 
 def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
-    """One-line guidance for writes into a sibling session's scratch dir.
+    """One-line guidance for access to another session's scratch dir.
 
     `crosses` is a list of `(token, detail)` where `detail` carries the
     `corrected` path — this session's own scratchpad, or None when
@@ -4209,6 +4290,7 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
     to a prompt rather than blocked, so the wording adjusts. (Q97)
     """
     seen, parts, corrected = set(), [], None
+    reads = any(d.get('read') for _, d in crosses)
     for tok, d in crosses:
         corrected = corrected or d.get('corrected')
         if tok in seen:
@@ -4217,21 +4299,30 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
         parts.append("`%s`" % tok)
     body = ", ".join(parts) + "."
     if override:
-        lead = ("Cross-session scratch write(s) — prompting because "
+        lead = ("Cross-session scratch access — prompting because "
                 "WORKSPACE_GUARD_OVERRIDE is set (%s): " % override)
         return lead + body
-    lead = ("Cross-session scratch write(s) blocked: that scratch dir belongs "
-            "to a different session of this project, and a resume or a "
-            "compaction gives this session a new one — so a path carried over "
-            "from earlier in the conversation now names somebody else's: ")
-    if corrected:
-        fix = "Fix: write to `%s`, this session's own scratchpad." % corrected
-    else:
-        fix = ("Fix: use the repo-local scratch dir `./%s/` — this session's "
-               "own scratchpad isn't there to steer at."
-               % (scratch.rstrip('/') or 'tmp'))
+    lead = ("Cross-session scratch access blocked: each Claude Code session's "
+            "scratch is private to it, for reads and writes alike, and a "
+            "resume or a compaction gives this session a new one — so a path "
+            "carried over from earlier in the conversation may name somebody "
+            "else's: ")
+    fixes = []
+    if any(not d.get('read') for _, d in crosses):
+        if corrected:
+            fixes.append("write to `%s`, this session's own scratchpad."
+                         % corrected)
+        else:
+            fixes.append("use the repo-local scratch dir `./%s/` — this "
+                         "session's own scratchpad isn't there to steer at."
+                         % (scratch.rstrip('/') or 'tmp'))
+    if reads:
+        fixes.append("to get another session's output, ask it with "
+                     "SendMessage, have a side session leave it in its "
+                     "side-session notes folder, or share it through git.")
+    fix = "Fix: " + " And ".join(fixes)
     return (lead + body + " " + fix
-            + override_hint("a deliberate cross-session write", prefixable))
+            + override_hint("a deliberate cross-session access", prefixable))
 
 
 def offender_display(tok, rp):
@@ -4257,9 +4348,10 @@ def build_reason(offenders, scratch_hint='', override=None, prefixable=False):
       * 'sibling'   — a WRITE into a sibling checkout of the same repo (primary
                       checkout or another worktree). `detail` carries the
                       checkout root, branch, and corrected in-session path.
-      * 'crosssession' — a WRITE into a sibling session's scratch dir under the
-                      same project slug. `detail` carries this session's own
-                      scratchpad to steer at, or None when it can't be found.
+      * 'crosssession' — a read or write in another session's scratch dir,
+                      either layout. `detail` carries this session's own
+                      scratchpad to steer at, or None when it can't be found,
+                      and whether the access was a read.
       * 'kill'      — a `pkill`/`killall`, or a PowerShell `Stop-Process`, with
                       nothing naming a path in this workspace. `detail` carries
                       the command, the pattern, the workspace root to anchor to,
@@ -4494,12 +4586,13 @@ Ctx = collections.namedtuple('Ctx', [
     'proj', 'cwd', 'session_id', 'session_tmp_root', 'session_proj_dir',
     'tmp_roots', 'tmp_allow', 'tmp_action', 'read_prefixes', 'session_wt',
     'override', 'kill_anchor', 'worktree_grants', 'prefixable',
-    'cat_actions'],
+    'cat_actions', 'transcript_path'],
     # Absent means no grants and no command string, which is the safe reading
     # of each: a caller that has not loaded grants gets today's boundary rather
     # than a wider one, and one that supplied no command gets the deny wording
-    # for a caller that has no command to put a prefix on.
-    defaults=(frozenset(), False, None))
+    # for a caller that has no command to put a prefix on. No transcript means
+    # no short-layout scratchpad is this session's.
+    defaults=(frozenset(), False, None, ''))
 
 
 def build_context(data, cmd=None):
@@ -4510,9 +4603,9 @@ def build_context(data, cmd=None):
       * ``session_id`` — this session's UUID; scopes the Claude-managed-temp
         allow to THIS session's own task output (empty on older CLIs -> allow off).
       * ``session_tmp_root`` — ``/tmp/claude-<uid>`` realpath.
-      * ``session_proj_dir`` — ``<tmp_root>/<slug>`` holding this session, for the
-        sibling-session read exemption (#61) and for naming this session's
-        ``scratchpad/`` in the host-temp deny (Q56); None when not locatable.
+      * ``session_proj_dir`` — ``<tmp_root>/<slug>`` holding this session, for
+        naming this session's ``scratchpad/`` in a deny (Q56); None when not
+        locatable.
       * ``tmp_roots`` / ``tmp_allow`` / ``tmp_action`` — host-temp config.
       * ``cat_actions`` — `deny`/`ask` per cross-checkout category (Q84), from
         each one's own env var over ``WORKSPACE_GUARD_POSTURE``. Absent means
@@ -4549,7 +4642,8 @@ def build_context(data, cmd=None):
         prefixable=cmd is not None,
         kill_anchor=workspace_anchor_re(proj),
         worktree_grants=granted_worktrees(session_id),
-        cat_actions=category_actions())
+        cat_actions=category_actions(),
+        transcript_path=data.get('transcript_path') or '')
 
 
 def path_is_outside(rp, proj):
@@ -4563,7 +4657,7 @@ def classify_outside(rp, ctx, is_read):
 
     Returns ``(category, detail)`` — category one of 'sibling' (carrying a detail
     dict of ``{root, branch, corrected}``), 'crosssession' (carrying
-    ``{corrected}``), 'hosttemp', or 'outside' — or ``None``
+    ``{corrected, read}``), 'hosttemp', or 'outside' — or ``None``
     when the path is in-workspace or covered by an exemption. This is the shared
     core: ``handle_bash`` (after its ln-staging / expand tracking),
     ``handle_edit``, and ``handle_read_tool`` all route resolved paths through
@@ -4602,27 +4696,20 @@ def classify_outside(rp, ctx, is_read):
     # what the file says.
     if not is_read and is_notes_run_path(rp):
         return None
-    # Read-only: a sibling session of the SAME project sharing the scratch parent
-    # (dispatcher tails workers). (#61)
-    if is_read and ctx.session_proj_dir \
-            and path_at_or_under(rp, ctx.session_proj_dir):
+    # Every other session's Claude-managed scratch is private to it, for reads
+    # as well as writes and in either layout. A write is usually a path carried
+    # across a resume or a compaction, which mints a new scratch dir; a read is
+    # a session opening another's output instead of asking for it. Both get a
+    # category of their own so the reason can name this session's scratchpad
+    # and the channels meant for sharing. (Q97)
+    if is_own_short_scratch(rp, ctx):
         return None
-    # Read-only: the same, for a session in another checkout of this repository,
-    # which Claude Code files under a slug of its own. (Q311)
-    if is_read and is_same_repo_session_path(rp, ctx):
-        return None
-    # The write half of that exemption, which stays excluded: a session writing
-    # into a SIBLING session's scratch. Usually a path the agent carried across
-    # a resume or a compaction — each mints a new session id and a new scratch
-    # dir under the same project slug, while the remembered path still names the
-    # old one — and indistinguishable here from a deliberate cross-session
-    # write, so it blocks either way. It gets a category of its own only so the
-    # reason can hand back this session's own scratchpad. (Q97)
-    if not is_read and ctx.session_proj_dir \
-            and path_at_or_under(rp, ctx.session_proj_dir):
+    if is_other_session_scratch(rp, ctx):
         return ('crosssession', {
             'corrected': session_scratchpad(ctx.session_id,
-                                            ctx.session_proj_dir)})
+                                            ctx.session_proj_dir,
+                                            ctx.transcript_path),
+            'read': is_read})
     # Write into a sibling checkout of the same repo -> wrong-branch deny.
     if not is_read:
         sib = sibling_checkout_for(rp, ctx.session_wt)
@@ -4633,8 +4720,8 @@ def classify_outside(rp, ctx, is_read):
             return ('sibling', {'root': root, 'branch': branch,
                                 'corrected': corrected})
     # Host-wide temp (/tmp, /var/tmp, $TMPDIR) -> steered deny — unless under the
-    # Claude-managed temp root (a read there, or another project's slug, keeps
-    # the cross-session ask) or explicitly allowed.
+    # Claude-managed temp root, whose non-session paths keep the outside ask,
+    # or explicitly allowed.
     if is_host_temp(rp, ctx.tmp_roots) \
             and not path_at_or_under(rp, ctx.session_tmp_root):
         if matches_allowlist(rp, ctx.tmp_allow, ctx.cwd):
@@ -4844,7 +4931,7 @@ def decide(offenders, ctx, bypass):
     Shared final step for every handler. ``deny`` when running under
     ``bypassPermissions`` (no human to answer an ask), when a host-temp path is
     hit and the configured action is ``deny``, when a sibling-checkout write, a
-    cross-session scratch write, or an unanchored process kill is hit without an
+    cross-session scratch access, or an unanchored process kill is hit without an
     override and its own configured action is ``deny`` (Q84), or when ANY
     offender is one the hook merely failed to parse (``UNPARSED_CATS``);
     otherwise ``ask``.
@@ -4891,7 +4978,8 @@ def decide(offenders, ctx, bypass):
                           build_scratch_hint(
                               ctx.proj, scratch_dir_name(),
                               session_scratchpad(ctx.session_id,
-                                                 ctx.session_proj_dir)),
+                                                 ctx.session_proj_dir,
+                                                 ctx.transcript_path)),
                           override=ctx.override,
                           prefixable=ctx.prefixable)
     if softened:
@@ -6034,8 +6122,8 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
         symbolic or hard — in this chain), else None.
 
         `category` is one of 'sibling' (a WRITE into a sibling checkout of the
-        same repo), 'crosssession' (a WRITE into a sibling session's scratch
-        dir), 'outside' (a resolved path outside the root), 'expand' (a
+        same repo), 'crosssession' (a read or write in another session's
+        scratch dir), 'outside' (a resolved path outside the root), 'expand' (a
         runtime-expanded `~`/`$` token), or 'untracked' (a relative path after a
         `cd` we couldn't follow). All block; the category steers both the
         advice and the verdict — the two the hook merely failed to parse deny
@@ -8288,91 +8376,6 @@ def handle_powershell(data):
     else:
         decision, reason = "allow", "Guarded cmdlets target workspace only"
     finish(decision, reason, outside, data)
-
-
-def session_transcript_cwd(slug, session_id, limit=65536):
-    """The ``cwd`` Claude Code recorded for session ``session_id`` in its
-    transcript, ``~/.claude/projects/<slug>/<session_id>.jsonl``, or None.
-
-    Records are read in order from the first ``limit`` bytes until one carries
-    an absolute ``cwd``; a sample of 62 transcripts had one within 18 KB. The
-    file is Claude Code's write, outside every project root, so a session
-    cannot forge one without an approved write.
-    """
-    cpd = claude_projects_dir()
-    if not (cpd and slug and session_id):
-        return None
-    try:
-        with open(os.path.join(cpd, slug, session_id + '.jsonl'), 'rb') as f:
-            while limit > 0:
-                line = f.readline(limit)
-                if not line:
-                    break
-                limit -= len(line)
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                cwd = rec.get('cwd') if isinstance(rec, dict) else None
-                if isinstance(cwd, str) and os.path.isabs(cwd):
-                    return cwd
-    except OSError:
-        pass
-    return None
-
-
-def is_same_repo_session_path(rp, ctx):
-    """True when resolved path ``rp`` is in another session's scratch,
-    ``<tmp_root>/<slug>/<session-uuid>/...``, and that session ran in a checkout
-    of THIS session's repository.
-
-    Claude Code gives every worktree its own slug, so the same-slug exemption
-    in :func:`classify_outside` never reached a dispatcher reading its workers
-    (Q311). The slug is never decoded or encoded: its encoding is many-to-one,
-    so ``git worktree add <base>/other.repo`` would claim ``<base>/other-repo``.
-    Where the session ran comes from its transcript, and which repository that
-    is comes from walking up from there to a ``.git``, the direction git's own
-    backlink points, so metadata written into this repository's
-    ``.git/worktrees/`` cannot claim another one. Both checkouts, this
-    session's included, must pass :func:`_checkout_backlinked`: this session's
-    ``.git`` is inside its own project root, so it can be rewritten to name
-    another repository's common dir without a prompt.
-    """
-    if not (ctx.session_wt and _checkout_backlinked(ctx.session_wt)):
-        return False
-    root = ctx.session_tmp_root
-    if not rp.startswith(root + os.sep):
-        return False
-    parts = rp[len(root) + 1:].split(os.sep)
-    if len(parts) < 2:
-        return False
-    cwd = session_transcript_cwd(parts[0], parts[1])
-    if cwd is None or not os.path.isdir(cwd):
-        return False
-    co = _resolve_checkout(os.path.realpath(cwd))
-    return co is not None and _checkout_backlinked(co) \
-        and co['common'] == ctx.session_wt['common']
-
-
-def _checkout_backlinked(co):
-    """True when git's own records agree that ``co`` (a :func:`_resolve_checkout`
-    dict) is the checkout it claims to be. A main checkout's ``.git`` must be a
-    real directory, not a link to another repository's. A linked worktree's
-    admin dir must sit at ``<common>/worktrees/<name>`` and its ``gitdir`` must
-    point back at this root's ``.git`` file, which a ``.git`` rewritten to name
-    a forged admin dir cannot arrange without writing into the other repository.
-    """
-    dotgit = os.path.join(co['root'], '.git')
-    if co['admin'] == co['common']:
-        return not os.path.islink(dotgit)
-    if os.path.dirname(co['admin']) != os.path.join(co['common'], 'worktrees'):
-        return False
-    back = (_read_git_meta(os.path.join(co['admin'], 'gitdir')) or '').strip()
-    if not back:
-        return False
-    if not os.path.isabs(back):
-        back = os.path.join(co['admin'], back)
-    return os.path.realpath(back) == os.path.realpath(dotgit)
 
 
 def _real_dir(path):

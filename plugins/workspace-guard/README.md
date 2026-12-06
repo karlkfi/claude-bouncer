@@ -69,10 +69,11 @@ See [Beyond Bash](#beyond-bash-native-file-tools).
 It also stays quiet for paths that aren't really "outside your project": `/dev/null` and friends, and the session's **own** Claude-managed scratch tree under `/tmp/claude-<uid>/…/<session>/…` — both the background-task output the agent polls with `cat`/`tail`/`grep` and the `scratchpad/` dir Claude Code points the session at for temp files.
 That whole tree is exempt for **reads and writes alike**: Claude Code chose the path and cleans it up, so a throwaway that shouldn't outlive the session belongs there.
 Sessions that spawn and manage background work therefore aren't spammed with prompts for reading their own output — in real usage that one case accounted for ~37% of all prompts.
-Read-only commands may also poll a **sibling** session's output under the same project's scratch dir — the dispatcher-tails-workers pattern of parallel dispatch.
-Writing into another session's scratch is **denied**, with this session's own scratchpad named in the refusal, because the usual cause is a path the agent carried across a resume or a compaction — each mints a new session id and a new scratch dir, leaving the remembered path pointing at the old one.
-Reads reach a session in any other checkout of the same repository too, since Claude Code files each worktree under its own scratch dir; a different repository's scratch still asks entirely.
+Every **other** session's scratch is **denied**, for reads and writes alike and whichever project it belongs to, with this session's own scratchpad named in the refusal.
+A write there is usually a path the agent carried across a resume or a compaction, each of which mints a new scratch dir; a read is a session opening another's output instead of asking for it.
+To hand a file between sessions, use SendMessage, the side-session notes folder, or git.
 The desktop app's shared notes are exempt for reads, and for writes inside a run folder (see [Side-session notes](#side-session-notes)).
+Under the short layout the desktop app turned on with Claude Code 2.1.335, `/tmp/claude-<uid>/s/<n>/scratchpad`, nothing in the path names a session, so the hook learns which scratchpads are this session's from its transcript.
 
 | Command                              | Decision |
 | ------------------------------------ | -------- |
@@ -108,8 +109,10 @@ The desktop app's shared notes are exempt for reads, and for writes inside a run
 | `cd "$(pwd)" && cat README.md`       | allow    |
 | `tail /tmp/claude-501/…/<this-session>/…` (own task output) | allow |
 | `echo x > /tmp/claude-501/…/<this-session>/scratchpad/f` (own scratch write) | allow |
-| `tail /tmp/claude-501/<this-project>/<sibling-session>/…` (sibling read) | allow |
+| `tail /tmp/claude-501/<this-project>/<sibling-session>/…` (sibling read) | **deny** |
 | `echo x > /tmp/claude-501/<this-project>/<sibling-session>/scratchpad/f` (sibling write) | **deny** |
+| `echo x > /tmp/claude-501/s/<this-session's n>/scratchpad/f` (own short-layout scratch) | allow |
+| `cat /tmp/claude-501/s/<another session's n>/scratchpad/f` (other short-layout scratch) | **deny** |
 | `cp in.txt ~/Library/Application\ Support/Claude/side-session-notes/<run>/n.md` | allow |
 | `cp a.txt b.txt ~/Library/Application\ Support/Claude/side-session-notes/<run>/` | allow |
 | `rm -rf ~/Library/Application\ Support/Claude/side-session-notes/<run>` (or `…/*`, or `…/<run>/*`) | **ask** |
@@ -721,19 +724,21 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
    The same `<session-uuid>` dir holds the `scratchpad/` Claude Code hands the session for temp files.
    Neither is the boundary this hook guards, so:
    - a path under `/tmp/claude-<uid>/` that carries the **current** session's id as a path segment is allowed for any guarded command, **read or write** — this check runs before the read/write split, so the session's whole scratch tree is writable, not just readable; and
-   - for **read-only** commands, a path under the current project's scratch dir (`/tmp/claude-<uid>/<encoded-project>/`) is allowed even when it belongs to a *different* session — the dispatcher-tails-workers pattern of parallel dispatch.
-     The hook finds that project dir by scanning the temp root for the slug that holds the current `session_id`, so it never depends on Claude's undocumented slug encoding (which differs between a worktree and the main checkout); if it can't be located, the read simply keeps prompting.
-     Because every worktree gets a slug of its own, the same read is allowed for a session that ran in any other checkout of this repository, so a dispatcher in one worktree can tail workers in others.
-     Where that session ran is the `cwd` Claude Code recorded in its transcript under `~/.claude/projects/`, and its repository is found by walking up from there to a `.git` — never by reading the slug, whose encoding collides (`other.repo` and `other-repo`).
-     A session with no transcript, or one that ran in another repository, still asks.
+   - a path under `/tmp/claude-<uid>/<encoded-project>/<session-uuid>/` for any **other** session id, in any project, is **denied** for reads and writes alike.
 
-   The write half of that second rule is **denied** rather than allowed, and the refusal names this session's own `scratchpad/`.
-   The usual cause is a path the agent carried across a resume or a compaction — each mints a new session id and a new scratch dir under the same project slug, so the remembered path now names a sibling's — and that is indistinguishable here from a deliberate cross-session write, which is what `WORKSPACE_GUARD_OVERRIDE=<reason>` is for.
+   The refusal names this session's own `scratchpad/`, found by scanning the temp root for the slug that holds the current `session_id`, and for a read it names SendMessage, the side-session notes folder, and git as the ways to hand a file across.
+   A write there is usually a path the agent carried across a resume or a compaction, which mints a new session id and a new scratch dir, and that is indistinguishable here from a deliberate cross-session access, which is what `WORKSPACE_GUARD_OVERRIDE=<reason>` is for.
    Where the session's own `scratchpad/` isn't on disk to steer at, the message falls back to the repo-local scratch dir.
+   A session with no `session_id` (older CLIs) can prove no tree its own, so every session tree is denied to it.
+
+   The desktop app's short layout, `/tmp/claude-<uid>/s/<n>/scratchpad` (seen from Claude Code 2.1.335, behind `CLAUDE_CODE_HOST_SHORT_SCRATCHPAD`), carries neither a session id nor a project slug.
+   Claude Code records each run's scratchpad in an `environment` attachment in the session transcript, the file the hook input names as `transcript_path`, so the hook reads every such record and allows the `s/<n>/` folder of each, read or write; a resumed session has one record per run.
+   Any other folder under `s/` is a different session's and is **denied** the same way.
+   A missing or unreadable transcript proves no ownership, so the session's own short-layout scratchpad is denied too rather than allowed.
 
    `/tmp/claude-<uid>` is the POSIX root; on Windows there is no per-UID suffix because the temp dir is already per-user, so the root is `%LOCALAPPDATA%\Temp\claude`.
 
-   Any access to a *different project's* scratch still prompts.
+   A path under the temp root that is in no session's tree, such as a stray file at its top, keeps the ordinary outside-workspace prompt.
    Because these allows match on the resolved `realpath` — and run *after* the `ln`-staging check — a symlink planted in the scratch dir that escapes the root is still flagged.
 10. **Allow reads of Claude-owned project data.** For read-only commands (`cat`, `head`, `tail`, `grep`, `rg`, `sed`, `awk`, `jq`, `yq`, `diff`, `sort`, `wc`, `file`, `hexdump`, `cut`, `base64`, and their aliases), a path whose resolved `realpath` is under `~/.claude/projects/` is allowed silently.
     That directory is written exclusively by the Claude Code harness (session metadata, sub-agent data, workflow journals) and reading it back is not the boundary this hook guards.
@@ -1261,9 +1266,10 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
   `shlex` discards the original spacing, so a guarded command reading a file literally *named* with digits right before a redirect (`cat 2 >out`, where `2` is a file) is indistinguishable from the fd form and won't be checked.
   Such a path resolves in-root (and is allowed) anyway except after a `cd` outside the root — a pathological combination.
 - The current session's own Claude-managed scratch tree (`/tmp/claude-<uid>/…/<session>/…` — task output *and* `scratchpad/`) is allowed silently for reads and writes alike, scoped to the session via the hook's `session_id`.
-  Read-only commands are additionally allowed on a *sibling* session's output under the same project's scratch dir (`/tmp/claude-<uid>/<encoded-project>/`), located by scanning the temp root for the slug directory that holds the current `session_id` — the dispatcher-tails-workers pattern.
+  Every other session's tree is denied, for reads as well as writes.
   The `/tmp/claude-<uid>/` prefix is an undocumented Claude Code convention inferred from the UID (on Windows, from the per-user temp dir instead — there is no UID); if Claude Code relocates the dir, these paths simply revert to `ask` (fail-safe — the allow never widens the boundary).
-  A session with no `session_id` (older CLIs) disables both allows entirely.
+  A session with no `session_id` (older CLIs) can prove no tree its own, so every session tree is denied to it.
+  Under the short layout, `/tmp/claude-<uid>/s/<n>/scratchpad`, ownership comes from the scratchpad records in the session transcript instead, read in full on each call that names such a path (about 25 ms for an 85 MB transcript).
 - In non-interactive / headless runs there is no one to answer an `ask` prompt, so an `ask` still **blocks** the command (re-verified on CLI 2.1.220 across all six permission modes — it does not silently allow).
   Under `--dangerously-skip-permissions` (`bypassPermissions`) the hook emits `deny` rather than `ask` for outside-workspace paths: equally blocking, but the agent receives the reason and can recover instead of stalling.
   See [Configuration](#configuration).
