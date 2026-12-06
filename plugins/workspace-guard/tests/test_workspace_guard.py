@@ -10461,6 +10461,34 @@ class ShortScratchE2ETests(unittest.TestCase):
         self._expect(f"cat {sh(os.path.join(self.other, 'x'))}", "ask",
                      env_extra={"WORKSPACE_GUARD_OVERRIDE": "seeding a worker"})
 
+    def test_copy_out_of_other_scratchpad_names_sharing_routes(self):
+        # A cp source is judged as a write, so the read flag never reaches the
+        # reason; the sharing routes have to be there anyway.
+        reason = self._expect(
+            f"cp {sh(os.path.join(self.other, 'x'))} ./x", "deny")
+        self.assertIn("SendMessage", reason)
+
+    def test_outside_ask_never_reads_the_transcript(self):
+        # Naming the scratchpad reads the transcript; only a host-temp hit
+        # uses that name, so nothing else may pay for it.
+        def boom(_path):
+            raise AssertionError("transcript read for a non-host-temp reason")
+        real = guard.transcript_scratchpads
+        guard.transcript_scratchpads = boom
+        try:
+            ctx = guard.Ctx(
+                proj=self.workspace, cwd=self.workspace, session_id="",
+                session_tmp_root=guard.claude_tmp_root(),
+                session_proj_dir=None, tmp_roots=(), tmp_allow=(),
+                tmp_action="deny", read_prefixes=(), session_wt=None,
+                override=None, kill_anchor=None,
+                transcript_path=self.transcript)
+            decision, _ = guard.decide(
+                [("/q428-fake-target", "outside", None)], ctx, False)
+        finally:
+            guard.transcript_scratchpads = real
+        self.assertEqual(decision, "ask")
+
     def test_newest_existing_scratchpad_is_named(self):
         # The newest record names a folder that is gone, so the older one
         # that still exists is the one to steer at.

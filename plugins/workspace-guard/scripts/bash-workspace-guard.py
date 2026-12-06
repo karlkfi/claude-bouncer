@@ -699,12 +699,14 @@ def session_scratchpad(session_id, session_proj_dir, transcript_path=''):
     the repo-local name: steering an agent at a directory that isn't there just
     trades a deny for a "no such file or directory". (Q56)
     """
-    candidates = []
-    if session_id and session_proj_dir:
-        candidates.append(
-            os.path.join(session_proj_dir, session_id, 'scratchpad'))
-    candidates.extend(reversed(transcript_scratchpads(transcript_path)))
-    for path in candidates:
+    def candidates():
+        if session_id and session_proj_dir:
+            yield os.path.join(session_proj_dir, session_id, 'scratchpad')
+        # Only when the old layout has none, so a session on it never pays
+        # for reading its transcript.
+        for p in reversed(transcript_scratchpads(transcript_path)):
+            yield p
+    for path in candidates():
         try:
             if os.path.isdir(path):
                 return path
@@ -4290,7 +4292,6 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
     to a prompt rather than blocked, so the wording adjusts. (Q97)
     """
     seen, parts, corrected = set(), [], None
-    reads = any(d.get('read') for _, d in crosses)
     for tok, d in crosses:
         corrected = corrected or d.get('corrected')
         if tok in seen:
@@ -4316,10 +4317,11 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
             fixes.append("use the repo-local scratch dir `./%s/` — this "
                          "session's own scratchpad isn't there to steer at."
                          % (scratch.rstrip('/') or 'tmp'))
-    if reads:
-        fixes.append("to get another session's output, ask it with "
-                     "SendMessage, have a side session leave it in its "
-                     "side-session notes folder, or share it through git.")
+    # Always, not only for a read: a `cp` source is judged as a write, so a
+    # copy out of another session's scratch arrives here without the flag.
+    fixes.append("to get another session's output, ask it with "
+                 "SendMessage, have a side session leave it in its "
+                 "side-session notes folder, or share it through git.")
     fix = "Fix: " + " And ".join(fixes)
     return (lead + body + " " + fix
             + override_hint("a deliberate cross-session access", prefixable))
@@ -4974,12 +4976,13 @@ def decide(offenders, ctx, bypass):
     # this shape first and its wording is left as it shipped.
     softened = (decision == "ask" and bool(cross_cats)
                 and ctx.override is None)
-    reason = build_reason(offenders,
-                          build_scratch_hint(
-                              ctx.proj, scratch_dir_name(),
-                              session_scratchpad(ctx.session_id,
-                                                 ctx.session_proj_dir,
-                                                 ctx.transcript_path)),
+    # Built only when a host-temp path will use it: naming the scratchpad can
+    # read the whole transcript, and every other ask and deny would pay for it.
+    scratch_hint = build_scratch_hint(
+        ctx.proj, scratch_dir_name(),
+        session_scratchpad(ctx.session_id, ctx.session_proj_dir,
+                           ctx.transcript_path)) if host_temp_hit else ''
+    reason = build_reason(offenders, scratch_hint,
                           override=ctx.override,
                           prefixable=ctx.prefixable)
     if softened:
