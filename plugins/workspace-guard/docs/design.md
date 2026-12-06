@@ -139,19 +139,23 @@ Q84 made it checkable without weakening it: `WORKSPACE_GUARD_POSTURE=supervise` 
 The default does not move, and the posture cannot turn a block into a run, since no permission mode auto-approves an `ask`.
 See "Supervising posture" in the README, and [`permission-modes.md`](permission-modes.md) for the mode measurement behind that last claim.
 
-### Why a write into another session's scratch denies while a read is allowed
+### Why another session's scratch denies, for reads as well as writes
 
-The scratch tree Claude Code hands each session sits under a project slug, one per checkout, so a dispatcher and its workers share a parent only when they share a checkout.
-Reads across that parent are allowed, and so are reads of a session whose transcript records a `cwd` in another checkout of the same repository (Q311) — tailing a worker's task output is the case they were opened for — and the write half stays blocked, because a session writing into a sibling's scratch clobbers work nobody asked it to touch.
+Each session's scratch is private to it, in both layouts: `/tmp/claude-<uid>/<slug>/<session-uuid>/` and the short `/tmp/claude-<uid>/s/<n>/scratchpad`.
+Through workspace-guard 1.17.0 a read of another session's tree was allowed when it shared this session's project or repository (#61, Q311), opened so a dispatcher could tail its workers' task output.
+The short layout names no project, so keeping a read exemption there would have meant allowing every session's scratchpad to every other, and once that one went, keeping the old layout's would have left the two layouts disagreeing about the same question.
+Claude Code describes the scratchpad as session-specific and gives no instruction to share one.
+One developer's transcripts held about 565 cross-session scratch reads over 30 days against about 55 writes, counted by a rough command match; the paths in a sample look like ones the reading session had seen in a message, which was not traced call by call.
+SendMessage, the side-session notes folder, and git are the channels meant for sharing, so the read deny names them.
 
-What makes it a `deny` with a rewrite rather than an `ask` is where those writes come from.
+What makes a write a `deny` with a rewrite rather than an `ask` is where those writes come from.
 A resume or a compaction mints a new session id and a new scratch dir under the same slug, while the path already in the agent's context still names the old one; the write is a stale reference rather than an intent.
 Measured over 30 days of one developer's transcripts: 41 such prompts, all writes, 40 of them naming a session other than the running one, and one session took nine in ninety minutes on a single path.
 An approved `ask` runs, so each of those writes landed and nothing told the agent its path was stale — the tenth was as likely as the first.
 A `deny` fails the write and carries the right path with it, which is the whole test for `deny` over `ask`: the hook knows the answer and can say it.
-Whether the reason attached to an `ask` reaches the agent at all is a separate question, unmeasured here and tracked against branch-guard; the argument does not rest on it, because an approval that succeeds teaches nothing either way.
+A read denies for the same reason: the hook can name the channel that replaces it, and a person at a prompt has nothing to add.
 
-A deliberate cross-session write — seeding a worker's scratch with a brief — is the case `WORKSPACE_GUARD_OVERRIDE` covers, and it is rare enough to be worth naming when it happens.
+A deliberate cross-session access — seeding a worker's scratch with a brief — is the case `WORKSPACE_GUARD_OVERRIDE` covers, and it is rare enough to be worth naming when it happens.
 
 ### Why a process kill is in scope, though it touches no file
 

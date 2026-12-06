@@ -87,6 +87,11 @@ class CategorizeTests(unittest.TestCase):
                  "Fix: write to `/fake-tmp/claude-0/-proj/sess-a/scratchpad`, "
                  "this session's own scratchpad.",
                  {'crosssession': []}),
+                ("workspace-guard: Cross-session scratch access blocked: "
+                 "each Claude Code session's scratch is private to it. "
+                 "`/fake-tmp/claude-0/s/222/scratchpad/x`. Fix: to get "
+                 "another session's output, ask it with SendMessage.",
+                 {'crosssession': []}),
                 ("workspace-guard: Unanchored process kill(s) blocked: a "
                  "pattern that names no path in this workspace matches the "
                  "same process in every checkout on this host. `pkill` "

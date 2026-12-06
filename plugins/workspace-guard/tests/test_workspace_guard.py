@@ -1573,7 +1573,7 @@ class MsysRootDiscoveryTests(unittest.TestCase):
 
 
 def run_hook(cmd, cwd, project_dir=None, permission_mode=None, session_id=None,
-             env_extra=None, tool_name=None):
+             env_extra=None, tool_name=None, transcript_path=None):
     """Invoke the hook as a subprocess. Returns parsed JSON or None on defer.
 
     `env_extra` overrides/adds environment variables for the subprocess — used
@@ -1598,6 +1598,8 @@ def run_hook(cmd, cwd, project_dir=None, permission_mode=None, session_id=None,
         data["permission_mode"] = permission_mode
     if session_id is not None:
         data["session_id"] = session_id
+    if transcript_path is not None:
+        data["transcript_path"] = transcript_path
     payload = json.dumps(data)
     result = subprocess.run(
         [sys.executable, str(SCRIPT)],
@@ -3585,27 +3587,28 @@ class HookEndToEndTests(unittest.TestCase):
         self._decision(f"echo hi | tee {sh(self._session_scratchpad(sess))}",
                        "allow", session_id=sess)
 
-    def test_claude_other_session_scratchpad_write_ask(self):
+    def test_claude_other_session_scratchpad_write_denied(self):
         # The read-write exemption stops at the session boundary.
         owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         current = "ffffffff-0000-1111-2222-333333333333"
         self._decision(f"cp in.txt {sh(self._session_scratchpad(owner))}",
-                       "ask", session_id=current)
+                       "deny", session_id=current)
 
-    def test_claude_other_session_tmp_ask(self):
-        # A path carrying a DIFFERENT session's uuid must still prompt — this is
-        # the cross-session leak the per-session scope prevents.
+    def test_claude_other_session_tmp_read_denied(self):
+        # A path carrying a DIFFERENT session's uuid is denied even for a read
+        # — the cross-session leak the per-session scope prevents.
         owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         current = "ffffffff-0000-1111-2222-333333333333"
-        out = self._decision(f"cat {sh(self._session_tmp(owner))}", "ask",
+        out = self._decision(f"cat {sh(self._session_tmp(owner))}", "deny",
                              session_id=current)
         self.assertIn(self._session_tmp(owner),
                       out["hookSpecificOutput"]["permissionDecisionReason"])
 
-    def test_claude_tmp_without_session_id_ask(self):
-        # No session_id field (older CLI) -> allow disabled -> still prompts.
+    def test_claude_tmp_without_session_id_denied(self):
+        # No session_id field (older CLI) -> nothing proves the tree is this
+        # session's, so it is another's and denied.
         sess = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        self._decision(f"cat {sh(self._session_tmp(sess))}", "ask")
+        self._decision(f"cat {sh(self._session_tmp(sess))}", "deny")
 
     def test_claude_session_tmp_symlink_escape_still_ask(self):
         # Defense-in-depth: an `ln` staging an OUTSIDE target to a link that
@@ -7089,15 +7092,18 @@ class HostTempDenyTests(unittest.TestCase):
 
     # --- interactions -------------------------------------------------------
 
-    def test_claude_managed_other_session_stays_ask_not_deny(self):
-        # Another session's task output under /tmp/claude-<uid> is a
-        # cross-session decision for a human (`ask`), NOT the host-temp deny —
-        # its "use ./tmp/" message would be wrong there.
+    def test_claude_managed_other_session_is_cross_session_not_host_temp(self):
+        # Another session's task output under /tmp/claude-<uid> is denied as
+        # cross-session scratch, NOT as host temp, whose "use ./tmp/" steer
+        # would be wrong for a read.
         owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         current = "ffffffff-0000-1111-2222-333333333333"
         path = os.path.join(guard.claude_tmp_root(), "-Users-me-proj",
                             owner, "tasks", "abc.output")
-        self._expect(f"cat {sh(path)}", "ask", session_id=current)
+        out = self._expect(f"cat {sh(path)}", "deny", session_id=current)
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("Cross-session scratch access", reason)
+        self.assertNotIn("Host-wide temp", reason)
 
     def test_deny_message_names_this_sessions_scratchpad(self):
         # Q56: the deny steers to two destinations, not one — an agent told only
@@ -10362,11 +10368,142 @@ class FindExecTests(unittest.TestCase):
         self._decision("cd - && find . -exec cat {} \\;", "deny")
 
 
+class ShortScratchE2ETests(unittest.TestCase):
+    """The short scratch layout, ``<tmp_root>/s/<n>/scratchpad``, names no
+    session, so ownership comes from the transcript's `environment` records and
+    every other session's scratchpad is denied for reads and writes alike.
+
+    Plants pid-tagged folders under the real Claude temp root, since the hook
+    computes the root itself; cleaned up in tearDown. The transcript is a temp
+    file the test writes."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = os.path.realpath(self._tmp.name)
+        with open(os.path.join(self.workspace, "in.txt"), "w") as f:
+            f.write("hello\n")
+        self.short = os.path.join(guard.claude_tmp_root(), "s")
+        tag = "guardtest%d" % os.getpid()
+        self.own_dir = os.path.join(self.short, tag + "own")
+        self.old_dir = os.path.join(self.short, tag + "old")
+        self.other_dir = os.path.join(self.short, tag + "other")
+        self.own = os.path.join(self.own_dir, "scratchpad")
+        self.old = os.path.join(self.old_dir, "scratchpad")
+        self.other = os.path.join(self.other_dir, "scratchpad")
+        for d in (self.own, self.other):
+            os.makedirs(d, exist_ok=True)
+        self.transcript = os.path.join(self.workspace, "t.jsonl")
+        self._write_transcript([self.own])
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        for d in (self.own_dir, self.old_dir, self.other_dir):
+            shutil.rmtree(d, ignore_errors=True)
+
+    @staticmethod
+    def _env_record(path):
+        return json.dumps({"type": "attachment", "attachment": {
+            "type": "environment",
+            "snapshot": {"scratchpadDirectory": path}}})
+
+    def _write_transcript(self, scratchpads, extra=()):
+        with open(self.transcript, "w") as f:
+            for line in list(extra) + [self._env_record(p)
+                                       for p in scratchpads]:
+                f.write(line + "\n")
+
+    def _expect(self, cmd, expected, transcript=True, **kw):
+        out = run_hook(cmd, self.workspace, project_dir=self.workspace,
+                       session_id="11111111-2222-3333-4444-555555555555",
+                       transcript_path=self.transcript if transcript else None,
+                       **kw)
+        self.assertIsNotNone(out, f"expected a decision, got defer for: {cmd!r}")
+        got = out["hookSpecificOutput"]["permissionDecision"]
+        self.assertEqual(got, expected, f"{cmd!r}: {out!r}")
+        return out["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def test_own_scratchpad_read_and_write_allowed(self):
+        f = os.path.join(self.own, "x.log")
+        self._expect(f"cat {sh(f)}", "allow")
+        self._expect(f"cat in.txt > {sh(f)}", "allow")
+
+    def test_earlier_run_scratchpad_is_still_own(self):
+        # A resumed session records a second scratchpad; both are its own.
+        self._write_transcript([self.old, self.own])
+        self._expect(f"cat {sh(os.path.join(self.old, 'x'))}", "allow")
+
+    def test_other_scratchpad_read_denied(self):
+        reason = self._expect(f"cat {sh(os.path.join(self.other, 'x'))}",
+                              "deny")
+        self.assertIn("SendMessage", reason)
+        self.assertNotIn("write to", reason)
+
+    def test_other_scratchpad_write_denied_names_own(self):
+        reason = self._expect(
+            f"cp ./in.txt {sh(os.path.join(self.other, 'x'))}", "deny")
+        self.assertIn(self.own, reason)
+        self.assertIn("this session's own scratchpad", reason)
+
+    def test_no_transcript_denies_own_path(self):
+        # Without a transcript nothing proves ownership, so the deny holds.
+        self._expect(f"cat {sh(os.path.join(self.own, 'x'))}", "deny",
+                     transcript=False)
+
+    def test_escaped_key_in_tool_output_is_not_a_record(self):
+        # A tool result that prints a record is a string inside JSON; its key
+        # is escaped and must not grant the path it names.
+        fake = json.dumps({"type": "user", "toolUseResult":
+                           self._env_record(self.other)})
+        self._write_transcript([self.own], extra=[fake])
+        self._expect(f"cat {sh(os.path.join(self.other, 'x'))}", "deny")
+
+    def test_override_downgrades_to_ask(self):
+        self._expect(f"cat {sh(os.path.join(self.other, 'x'))}", "ask",
+                     env_extra={"WORKSPACE_GUARD_OVERRIDE": "seeding a worker"})
+
+    def test_copy_out_of_other_scratchpad_names_sharing_routes(self):
+        # A cp source is judged as a write, so the read flag never reaches the
+        # reason; the sharing routes have to be there anyway.
+        reason = self._expect(
+            f"cp {sh(os.path.join(self.other, 'x'))} ./x", "deny")
+        self.assertIn("SendMessage", reason)
+
+    def test_outside_ask_never_reads_the_transcript(self):
+        # Naming the scratchpad reads the transcript; only a host-temp hit
+        # uses that name, so nothing else may pay for it.
+        def boom(_path):
+            raise AssertionError("transcript read for a non-host-temp reason")
+        real = guard.transcript_scratchpads
+        guard.transcript_scratchpads = boom
+        try:
+            ctx = guard.Ctx(
+                proj=self.workspace, cwd=self.workspace, session_id="",
+                session_tmp_root=guard.claude_tmp_root(),
+                session_proj_dir=None, tmp_roots=(), tmp_allow=(),
+                tmp_action="deny", read_prefixes=(), session_wt=None,
+                override=None, kill_anchor=None,
+                transcript_path=self.transcript)
+            decision, _ = guard.decide(
+                [("/q428-fake-target", "outside", None)], ctx, False)
+        finally:
+            guard.transcript_scratchpads = real
+        self.assertEqual(decision, "ask")
+
+    def test_newest_existing_scratchpad_is_named(self):
+        # The newest record names a folder that is gone, so the older one
+        # that still exists is the one to steer at.
+        self._write_transcript([self.own, self.old])
+        reason = self._expect(
+            f"cp ./in.txt {sh(os.path.join(self.other, 'x'))}", "deny")
+        self.assertIn(self.own, reason)
+        self.assertNotIn(self.old, reason)
+
+
 class SiblingSessionScratchE2ETests(unittest.TestCase):
-    """#61 end-to-end: read-only guarded commands on a SAME-project sibling
-    session's Claude scratch are allowed (the dispatcher-tails-worker case);
-    cross-project reads still prompt, and writes are denied with this session's
-    own scratchpad named (Q97).
+    """End-to-end: another session's Claude scratch under the same project slug
+    is denied for reads and writes alike, with this session's own scratchpad
+    named (Q97). The same-project read exemption (#61) is gone; another
+    project's scratch is denied the same way.
 
     Creates a synthetic ``<tmp_root>/<slug>/<session>/`` layout under the real
     Claude temp root so the hook's directory scan (claude_session_project_dir)
@@ -10416,13 +10553,15 @@ class SiblingSessionScratchE2ETests(unittest.TestCase):
             f"(reason: {out['hookSpecificOutput'].get('permissionDecisionReason')!r})")
         return out
 
-    def test_sibling_worker_tail_allow(self):
-        # The motivating case: a dispatcher tailing a worker's task output.
-        self._expect(f"tail -20 {sh(self._sibling(self.worker))}", "allow",
-                     session_id=self.current)
+    def test_sibling_worker_tail_denied(self):
+        # Once the #61 exemption: a dispatcher tailing a worker's task output.
+        out = self._expect(f"tail -20 {sh(self._sibling(self.worker))}", "deny",
+                           session_id=self.current)
+        self.assertIn("SendMessage",
+                      out["hookSpecificOutput"]["permissionDecisionReason"])
 
-    def test_sibling_worker_grep_allow(self):
-        self._expect(f'grep -q "EXIT=" {sh(self._sibling(self.worker))}', "allow",
+    def test_sibling_worker_grep_denied(self):
+        self._expect(f'grep -q "EXIT=" {sh(self._sibling(self.worker))}', "deny",
                      session_id=self.current)
 
     def test_own_session_read_allow(self):
@@ -10472,18 +10611,17 @@ class SiblingSessionScratchE2ETests(unittest.TestCase):
         self.assertIn("seeding a worker",
                       out["hookSpecificOutput"]["permissionDecisionReason"])
 
-    def test_no_session_id_still_ask(self):
-        # Without session_id the scan can't anchor -> exemption off -> ask.
-        self._expect(f"tail -20 {sh(self._sibling(self.worker))}", "ask")
+    def test_no_session_id_denied(self):
+        # Without session_id nothing proves any scratch is this session's.
+        self._expect(f"tail -20 {sh(self._sibling(self.worker))}", "deny")
 
-    def test_cross_project_sibling_still_ask(self):
-        # A different project slug (not holding the current session) is NOT
-        # exempt even for reads — Option 1 is same-project-scoped.
+    def test_cross_project_session_denied(self):
+        # A different project slug is denied the same way.
         other_proj = os.path.join(self.root, "-guardtest-other-%d" % os.getpid())
         other_path = os.path.join(other_proj, self.worker, "tasks", "out.output")
         try:
             os.makedirs(os.path.dirname(other_path), exist_ok=True)
-            self._expect(f"cat {sh(other_path)}", "ask", session_id=self.current)
+            self._expect(f"cat {sh(other_path)}", "deny", session_id=self.current)
         finally:
             shutil.rmtree(other_proj, ignore_errors=True)
 
@@ -10499,164 +10637,6 @@ class SiblingSessionScratchE2ETests(unittest.TestCase):
             session_id=self.current)
         self.assertIn(link,
                       out["hookSpecificOutput"]["permissionDecisionReason"])
-
-
-class SameRepoSessionScratchE2ETests(unittest.TestCase):
-    """Q311: Claude Code files each worktree's sessions under a slug of its own,
-    so the #61 read exemption has to reach every checkout of the repository —
-    and only those. Builds a real repo with two linked worktrees and an
-    unrelated repo, plants a session for each under the real Claude temp root,
-    and records where each ran in a transcript under a fake home. The slugs are
-    arbitrary on purpose: the hook must never read meaning into one."""
-
-    def _git(self, args, cwd):
-        env = os.environ.copy()
-        env.update({
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_SYSTEM": os.devnull,
-            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-            "GIT_TERMINAL_PROMPT": "0",
-        })
-        subprocess.run(["git"] + args, cwd=cwd, env=env,
-                       capture_output=True, text=True, check=True)
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        base = os.path.realpath(self._tmp.name)
-        self.base = base
-        self.main = os.path.join(base, "repo")
-        os.mkdir(self.main)
-        self._git(["init"], self.main)
-        with open(os.path.join(self.main, "in.txt"), "w") as f:
-            f.write("x\n")
-        self._git(["add", "."], self.main)
-        self._git(["commit", "-m", "init"], self.main)
-        self.wt = os.path.join(base, "repo", ".claude", "worktrees", "wt-a")
-        self._git(["worktree", "add", "-b", "feat-a", self.wt], self.main)
-        self.peer = os.path.join(base, "elsewhere", "wt-b")
-        self._git(["worktree", "add", "-b", "feat-b", self.peer], self.main)
-        self.other = os.path.join(base, "other-repo")
-        os.mkdir(self.other)
-        self._git(["init"], self.other)
-        self.home = os.path.join(base, "home")
-        self.root = guard.claude_tmp_root()
-        self.tag = "%012x" % os.getpid()
-        self.sessions = {}
-        self.planted = []
-        for name, path in (("main", self.main), ("wt", self.wt),
-                           ("peer", self.peer), ("other", self.other)):
-            self._plant(name, path)
-
-    def _plant(self, name, cwd, transcript=True):
-        sid = "%s-1111-2222-3333-%s" % (name[:8].ljust(8, "x"), self.tag)
-        slug = "-guardtest-q311-%s-%d" % (name, os.getpid())
-        slug_dir = os.path.join(self.root, slug)
-        os.makedirs(os.path.join(slug_dir, sid, "tasks"), exist_ok=True)
-        self.planted.append(slug_dir)
-        if transcript:
-            tdir = os.path.join(self.home, ".claude", "projects", slug)
-            os.makedirs(tdir, exist_ok=True)
-            with open(os.path.join(tdir, sid + ".jsonl"), "w") as f:
-                f.write('{"type":"summary"}\n')
-                f.write(json.dumps({"type": "user", "cwd": cwd}) + "\n")
-        self.sessions[name] = (sid, os.path.join(slug_dir, sid, "tasks",
-                                                 "out.output"))
-
-    def tearDown(self):
-        for d in self.planted:
-            shutil.rmtree(d, ignore_errors=True)
-        self._tmp.cleanup()
-
-    def _expect(self, cmd, expected, proj, session):
-        out = run_hook(cmd, proj, project_dir=proj,
-                       session_id=self.sessions[session][0],
-                       env_extra={"HOME": self.home, "USERPROFILE": self.home})
-        self.assertIsNotNone(out, f"expected a decision, got defer for: {cmd!r}")
-        got = out["hookSpecificOutput"]["permissionDecision"]
-        self.assertEqual(
-            got, expected,
-            f"expected {expected!r} for {cmd!r}; got {got!r} "
-            f"(reason: {out['hookSpecificOutput'].get('permissionDecisionReason')!r})")
-
-    def _out(self, session):
-        return sh(self.sessions[session][1])
-
-    @staticmethod
-    def _rewrite(path, text):
-        # git hides a worktree's .git file on Windows, where opening a hidden
-        # file for writing is refused and removing one is not.
-        os.remove(path)
-        with open(path, "w") as f:
-            f.write(text)
-
-    def test_worktree_session_reads_peer_worktree_scratch(self):
-        self._expect(f"tail -20 {self._out('peer')}", "allow", self.wt, "wt")
-
-    def test_worktree_session_reads_main_checkout_scratch(self):
-        self._expect(f"cat {self._out('main')}", "allow", self.wt, "wt")
-
-    def test_main_checkout_session_reads_worktree_scratch(self):
-        self._expect(f"grep -q EXIT= {self._out('wt')}", "allow",
-                     self.main, "main")
-
-    def test_other_repo_scratch_still_asks(self):
-        self._expect(f"cat {self._out('other')}", "ask", self.main, "main")
-        self._expect(f"cat {self._out('other')}", "ask", self.wt, "wt")
-
-    def test_worktree_whose_slug_collides_with_other_repo_claims_nothing(self):
-        # Review of #279: `other.repo` and `other-repo` share an encoding.
-        self._git(["worktree", "add", "-b", "c",
-                   os.path.join(self.base, "other.repo")], self.main)
-        self._expect(f"cat {self._out('other')}", "ask", self.main, "main")
-
-    def test_planted_worktree_metadata_claims_nothing(self):
-        # Review of #279: a gitdir file git never wrote, naming another repo.
-        zz = os.path.join(self.main, ".git", "worktrees", "zz")
-        os.makedirs(zz)
-        with open(os.path.join(zz, "gitdir"), "w") as f:
-            f.write(os.path.join(self.other, ".git") + "\n")
-        self._expect(f"cat {self._out('other')}", "ask", self.main, "main")
-
-    def test_forged_own_checkout_identity_claims_nothing(self):
-        # Review of #279 at 75b8ed4: this session's .git is inside its own
-        # root, so two silent writes could name another repo's common dir.
-        fake = os.path.join(self.wt, "fakeadmin")
-        os.mkdir(fake)
-        with open(os.path.join(fake, "commondir"), "w") as f:
-            f.write(os.path.join(self.other, ".git") + "\n")
-        self._rewrite(os.path.join(self.wt, ".git"), "gitdir: fakeadmin\n")
-        self._expect(f"cat {self._out('other')}", "ask", self.wt, "wt")
-
-    def test_forged_admin_with_its_own_backlink_claims_nothing(self):
-        # The gitdir backlink alone is writable too when the admin dir is
-        # in-root; only git's layout, <common>/worktrees/<name>, pins it.
-        fake = os.path.join(self.wt, "fakeadmin")
-        os.mkdir(fake)
-        with open(os.path.join(fake, "commondir"), "w") as f:
-            f.write(os.path.join(self.other, ".git") + "\n")
-        with open(os.path.join(fake, "gitdir"), "w") as f:
-            f.write(os.path.join(self.wt, ".git") + "\n")
-        self._rewrite(os.path.join(self.wt, ".git"), "gitdir: fakeadmin\n")
-        self._expect(f"cat {self._out('other')}", "ask", self.wt, "wt")
-
-    def test_main_checkout_with_linked_dotgit_claims_nothing(self):
-        linked = os.path.join(self.base, "linked")
-        os.mkdir(linked)
-        os.symlink(os.path.join(self.other, ".git"), os.path.join(linked, ".git"))
-        self._expect(f"cat {self._out('other')}", "ask", linked, "main")
-
-    def test_session_whose_cwd_is_gone_asks(self):
-        self._plant("gone", os.path.join(self.main, "removed-dir"))
-        self._expect(f"cat {self._out('gone')}", "ask", self.wt, "wt")
-
-    def test_session_without_transcript_asks(self):
-        self._plant("bare", self.peer, transcript=False)
-        self._expect(f"cat {self._out('bare')}", "ask", self.wt, "wt")
-
-    def test_write_into_peer_worktree_scratch_not_exempt(self):
-        self._expect(f"cp ./in.txt {self._out('peer')}", "ask", self.wt, "wt")
-        self._expect(f"cat in.txt > {self._out('peer')}", "ask", self.wt, "wt")
 
 
 class InstalledReadTreesE2ETests(unittest.TestCase):

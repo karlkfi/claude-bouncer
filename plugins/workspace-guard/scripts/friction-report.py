@@ -61,7 +61,7 @@ REASON_PATTERNS = {
     'hosttemp':  re.compile(r"Host-wide temp path\(s\): (.*?)\. "
                             r"Host-wide temp is shared"),
     'sibling':   re.compile(r"Sibling-checkout write\(s\)"),
-    'crosssession': re.compile(r"Cross-session scratch write\(s\)"),
+    'crosssession': re.compile(r"Cross-session scratch (?:write\(s\)|access)"),
     'kill':      re.compile(r"Unanchored process kill\(s\)"),
     'sedscript': re.compile(r"sed script read as a path: (.*?)\. Fix:"),
     'sedexpand': re.compile(r"sed script built from a value the hook cannot "
