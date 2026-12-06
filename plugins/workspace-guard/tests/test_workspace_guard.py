@@ -6693,14 +6693,27 @@ class DenyRepairOrderTests(unittest.TestCase):
         r = guard.build_crosssession_hint(self.CROSS, "tmp", prefixable=True)
         self.assertInOrder(r, "blocked", "`/claude/s/other/scratchpad/x`",
                            "Fix: write to `/claude/s/me/scratchpad/x`",
+                           "ask it with SendMessage",
                            "WORKSPACE_GUARD_OVERRIDE")
         self.assertNotIn("./tmp/", r)
+
+    def test_crosssession_read_offers_only_the_handoff_before_override(self):
+        # A read wants the other session's output, so there is no path of
+        # its own to redirect it to.
+        crosses = [("/claude/s/other/scratchpad/x",
+                    {"corrected": "/claude/s/me/scratchpad/x", "read": True})]
+        r = guard.build_crosssession_hint(crosses, "tmp", prefixable=True)
+        self.assertInOrder(r, "blocked", "`/claude/s/other/scratchpad/x`",
+                           "Fix: to get another session's output",
+                           "WORKSPACE_GUARD_OVERRIDE")
+        self.assertNotIn("write to", r)
 
     def test_crosssession_without_a_scratchpad_falls_back_before_override(self):
         crosses = [("/claude/s/other/scratchpad/x", {"corrected": None})]
         r = guard.build_crosssession_hint(crosses, "tmp", prefixable=True)
         self.assertInOrder(r, "`/claude/s/other/scratchpad/x`",
                            "Fix: use the repo-local scratch dir `./tmp/`",
+                           "ask it with SendMessage",
                            "WORKSPACE_GUARD_OVERRIDE")
 
     def test_crosssession_override_route_comes_last_for_every_tool(self):
@@ -6712,12 +6725,12 @@ class DenyRepairOrderTests(unittest.TestCase):
                                                   prefixable=prefixable)
                 self.assertInOrder(r, "Fix:", route)
                 self.assertTrue(r.endswith(guard.override_hint(
-                    "a deliberate cross-session write", prefixable)))
+                    "a deliberate cross-session access", prefixable)))
                 self.assertEqual(r.count("WORKSPACE_GUARD_OVERRIDE"), 1)
 
     def test_prompting_crosssession_offers_no_repair(self):
         r = guard.build_crosssession_hint(self.CROSS, "tmp", override="handoff")
-        self.assertTrue(r.startswith("Cross-session scratch write(s) — prompting"))
+        self.assertTrue(r.startswith("Cross-session scratch access — prompting"))
         self.assertNotIn("Fix:", r)
 
     def test_build_reason_keeps_each_hint_contiguous(self):
@@ -6727,7 +6740,7 @@ class DenyRepairOrderTests(unittest.TestCase):
              ("/claude/s/other/scratchpad/x", "crosssession", self.CROSS[0][1])],
             prefixable=True)
         self.assertInOrder(r, "Unanchored process kill", "Fix: run `pgrep -fl",
-                           "Cross-session scratch write", "Fix: write to")
+                           "Cross-session scratch access", "Fix: write to")
 
 
 class ReasonAdviceEndToEndTests(unittest.TestCase):
