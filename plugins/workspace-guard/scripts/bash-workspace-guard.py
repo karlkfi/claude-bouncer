@@ -794,7 +794,7 @@ def is_own_short_scratch(rp, ctx):
                if os.path.dirname(os.path.dirname(p)) == short)
 
 
-def build_scratch_hint(proj, scratch, scratchpad=None):
+def build_scratch_hint(proj, scratch, scratchpad=None, bypass=False):
     """One-line guidance steering off host temp toward a repo-local scratch dir.
 
     Names the dir concretely when it already exists under the project root
@@ -802,8 +802,9 @@ def build_scratch_hint(proj, scratch, scratchpad=None):
     user to create and gitignore it. When ``scratchpad`` is given (see
     :func:`session_scratchpad`) it is named as the other allowed destination,
     so an agent denied on ``/tmp`` doesn't infer the harness-managed scratchpad
-    is off-limits too and litter the worktree instead. Closes with the two
-    config knobs."""
+    is off-limits too and litter the worktree instead. Closes with the config
+    knobs; under ``bypass`` only the exemption, since a prompt has nobody to
+    answer it there."""
     name = scratch.rstrip('/') or 'tmp'
     rel = './' + name + '/'
     present = False
@@ -820,11 +821,13 @@ def build_scratch_hint(proj, scratch, scratchpad=None):
         where += (" This session's own scratchpad `%s` is allowed read-write "
                   "too — prefer it for a throwaway that shouldn't outlive the "
                   "session." % scratchpad)
+    knobs = (" To exempt a specific path set WORKSPACE_GUARD_TMP_ALLOW."
+             if bypass else
+             " To soften this to a prompt set WORKSPACE_GUARD_TMP_ACTION=ask; "
+             "to exempt a specific path set WORKSPACE_GUARD_TMP_ALLOW.")
     return ("Host-wide temp is shared across every session and worktree and "
             "lives outside the project root, so concurrent runs collide and the "
-            "write escapes the workspace. " + where
-            + " To soften this to a prompt set WORKSPACE_GUARD_TMP_ACTION=ask; "
-            "to exempt a specific path set WORKSPACE_GUARD_TMP_ALLOW.")
+            "write escapes the workspace. " + where + knobs)
 
 
 # --- Sibling-checkout (git worktree) detection --------------------------------
@@ -4179,13 +4182,30 @@ def override_hint(what, prefixable):
             % what)
 
 
-def build_sibling_hint(siblings, override=None, prefixable=False):
+def override_route(what, prefixable, override, bypass):
+    """The closing sentence of a cross-workspace deny: :func:`override_hint`,
+    or under ``bypassPermissions`` none, since the prompt the override
+    downgrades to has nobody to answer it there (Q333). An override already set
+    is named, so an operator who set it is not left reading the deny as the
+    override failing to load."""
+    if not bypass:
+        return override_hint(what, prefixable)
+    if override is None:
+        return ""
+    return (" WORKSPACE_GUARD_OVERRIDE is set (%s) but changes nothing under "
+            "bypassPermissions, which has nobody to answer a prompt."
+            % override)
+
+
+def build_sibling_hint(siblings, override=None, prefixable=False,
+                       bypass=False):
     """One-line guidance for writes into a sibling checkout of the same repo.
 
     `siblings` is a list of `(token, detail)` where `detail` carries the
     offending checkout `root`, its `branch`, and the `corrected` path under the
     session's own checkout (same relative path). When `override` is set the
-    write is downgraded to a prompt rather than blocked, so the wording adjusts.
+    write is downgraded to a prompt rather than blocked, so the wording adjusts
+    — except under `bypass`, which denies anyway (see :func:`override_route`).
     `prefixable` says whether this invocation has a command string the override
     can ride on; see :func:`override_hint`.
 
@@ -4211,21 +4231,27 @@ def build_sibling_hint(siblings, override=None, prefixable=False):
             % (tok, d.get('root'), d.get('branch') or '(unknown)',
                d.get('corrected')))
     body = "; ".join(parts) + "."
-    if override:
+    if override and not bypass:
         lead = ("Sibling-checkout write(s) — prompting because "
                 "WORKSPACE_GUARD_OVERRIDE is set (%s): " % override)
         tail = ""
     else:
         lead = ("Sibling-checkout write(s) blocked: writing into a different "
                 "checkout of this repo lands your change on the wrong branch. ")
-        tail = (" Which way out is right turns on which tree you meant. For "
-                "this session's own, write to the in-session path above."
-                + override_hint("a write meant to land in the other checkout",
-                                prefixable))
+        if bypass:
+            tail = (" For this session's own tree, write to the in-session "
+                    "path above; a write meant for the other checkout cannot "
+                    "go through under bypassPermissions.")
+        else:
+            tail = (" Which way out is right turns on which tree you meant. "
+                    "For this session's own, write to the in-session path "
+                    "above.")
+        tail += override_route("a write meant to land in the other checkout",
+                               prefixable, override, bypass)
     return lead + body + tail
 
 
-def build_kill_hint(kills, override=None, prefixable=False):
+def build_kill_hint(kills, override=None, prefixable=False, bypass=False):
     """One-line guidance for a process kill with no workspace anchor.
 
     `kills` is a list of `(token, detail)` where `detail` carries the kill
@@ -4234,7 +4260,7 @@ def build_kill_hint(kills, override=None, prefixable=False):
     workspace `root` to anchor to, and the `shell` whose rewrites to name. A
     `taskkill` names its own rewrite whichever shell ran it. When
     `override` is set the kill is downgraded to a prompt rather than blocked, so
-    the wording adjusts.
+    the wording adjusts — except under `bypass`, which denies anyway.
     """
     seen, parts, root, shell = set(), [], '', 'bash'
     for _, d in kills:
@@ -4251,7 +4277,7 @@ def build_kill_hint(kills, override=None, prefixable=False):
             parts.append("`%s` pattern `%s` names no path in this workspace"
                          % (d.get('cmd'), d.get('pattern')))
     body = "; ".join(parts) + "."
-    if override:
+    if override and not bypass:
         lead = ("Unanchored process kill(s) — prompting because "
                 "WORKSPACE_GUARD_OVERRIDE is set (%s): " % override)
         tail = ""
@@ -4275,12 +4301,13 @@ def build_kill_hint(kills, override=None, prefixable=False):
             fix = ("Fix: run `pgrep -fl <pattern>` and kill the pid(s) you "
                    "meant, or put this workspace's path in the pattern "
                    "(`%s/…`)." % root)
-        tail = " " + fix + override_hint(
-            "a deliberate cross-workspace kill", prefixable)
+        tail = " " + fix + override_route(
+            "a deliberate cross-workspace kill", prefixable, override, bypass)
     return lead + body + tail
 
 
-def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
+def build_crosssession_hint(crosses, scratch, override=None, prefixable=False,
+                            bypass=False):
     """One-line guidance for access to another session's scratch dir.
 
     `crosses` is a list of `(token, detail)` where `detail` carries the
@@ -4289,7 +4316,8 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
     concrete to steer at, so the repo-local `scratch` dir is named instead;
     pointing an agent at a scratchpad that isn't there just trades a deny for a
     "no such file or directory". When `override` is set the write is downgraded
-    to a prompt rather than blocked, so the wording adjusts. (Q97)
+    to a prompt rather than blocked, so the wording adjusts — except under
+    `bypass`, which denies anyway. (Q97)
     """
     seen, parts, corrected = set(), [], None
     for tok, d in crosses:
@@ -4299,7 +4327,7 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
         seen.add(tok)
         parts.append("`%s`" % tok)
     body = ", ".join(parts) + "."
-    if override:
+    if override and not bypass:
         lead = ("Cross-session scratch access — prompting because "
                 "WORKSPACE_GUARD_OVERRIDE is set (%s): " % override)
         return lead + body
@@ -4324,7 +4352,8 @@ def build_crosssession_hint(crosses, scratch, override=None, prefixable=False):
                  "side-session notes folder, or share it through git.")
     fix = "Fix: " + " And ".join(fixes)
     return (lead + body + " " + fix
-            + override_hint("a deliberate cross-session access", prefixable))
+            + override_route("a deliberate cross-session access", prefixable,
+                             override, bypass))
 
 
 def offender_display(tok, rp):
@@ -4340,8 +4369,12 @@ def offender_display(tok, rp):
     return '%s -> %s' % (tok, rp)
 
 
-def build_reason(offenders, scratch_hint='', override=None, prefixable=False):
+def build_reason(offenders, scratch_hint='', override=None, prefixable=False,
+                 bypass=False):
     """Build the permissionDecisionReason for a blocked command.
+
+    `bypass` is `bypassPermissions`, where every offender denies, so no
+    category may name a prompt as a way through (Q333).
 
     `offenders` is a list of `(token, category[, detail])` items from
     `check_file` / `handle_edit`. The message names the offending token(s) AND
@@ -4393,12 +4426,12 @@ def build_reason(offenders, scratch_hint='', override=None, prefixable=False):
 
     hints = []
     if siblings:
-        hints.append(build_sibling_hint(siblings, override, prefixable))
+        hints.append(build_sibling_hint(siblings, override, prefixable, bypass))
     if kills:
-        hints.append(build_kill_hint(kills, override, prefixable))
+        hints.append(build_kill_hint(kills, override, prefixable, bypass))
     if crosses:
         hints.append(build_crosssession_hint(crosses, scratch_dir_name(),
-                                             override, prefixable))
+                                             override, prefixable, bypass))
     if buckets['hosttemp']:
         hints.append(
             "Host-wide temp path(s): "
@@ -4408,10 +4441,13 @@ def build_reason(offenders, scratch_hint='', override=None, prefixable=False):
         hints.append(
             "Outside-workspace path(s): "
             + ", ".join(sorted(set(buckets['outside'])))
-            + ". Fix: use a path inside the project root. If you genuinely "
-            "need a file outside the root, approve this prompt — the native "
-            "Read/Grep/Glob tools run the same check, so switching tools "
-            "won't avoid it.")
+            + ". Fix: use a path inside the project root. "
+            + ("Under bypassPermissions there is no prompt to approve one "
+               "outside it" if bypass else
+               "If you genuinely need a file outside the root, approve this "
+               "prompt")
+            + " — the native Read/Grep/Glob tools run the same check, so "
+            "switching tools won't avoid it.")
     if buckets['expand']:
         hints.append(
             "Runtime-expanded arg(s) bash resolves but the hook can't: "
@@ -4454,8 +4490,10 @@ def build_reason(offenders, scratch_hint='', override=None, prefixable=False):
             + ". The target is a variable, a field or a concatenation, or the "
             "program is built from a shell expansion, so the file awk opens is "
             "decided when it runs. Fix: write the target as a string literal "
-            "(print > \"out.txt\") and the hook checks it; approve this prompt "
-            "if the name can only land inside the project root.")
+            "(print > \"out.txt\") and the hook checks it"
+            + ("." if bypass else
+               "; approve this prompt if the name can only land inside the "
+               "project root."))
     return " ".join(hints)
 
 
@@ -4981,10 +5019,11 @@ def decide(offenders, ctx, bypass):
     scratch_hint = build_scratch_hint(
         ctx.proj, scratch_dir_name(),
         session_scratchpad(ctx.session_id, ctx.session_proj_dir,
-                           ctx.transcript_path)) if host_temp_hit else ''
+                           ctx.transcript_path), bypass) if host_temp_hit else ''
     reason = build_reason(offenders, scratch_hint,
                           override=ctx.override,
-                          prefixable=ctx.prefixable)
+                          prefixable=ctx.prefixable,
+                          bypass=bypass)
     if softened:
         reason += (" This normally denies; it is a prompt because "
                    "WORKSPACE_GUARD_POSTURE or the category's own "
