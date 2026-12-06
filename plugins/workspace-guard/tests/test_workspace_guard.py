@@ -6659,6 +6659,8 @@ class DenyRepairOrderTests(unittest.TestCase):
             with self.subTest(prefixable=prefixable):
                 r = guard.build_kill_hint(self.KILL, prefixable=prefixable)
                 self.assertInOrder(r, "Fix:", route)
+                self.assertTrue(r.endswith(guard.override_hint(
+                    "a deliberate cross-workspace kill", prefixable)))
                 self.assertEqual(r.count("WORKSPACE_GUARD_OVERRIDE"), 1)
 
     def test_powershell_kill_leads_with_its_own_rewrite(self):
@@ -6709,6 +6711,8 @@ class DenyRepairOrderTests(unittest.TestCase):
                 r = guard.build_crosssession_hint(self.CROSS, "tmp",
                                                   prefixable=prefixable)
                 self.assertInOrder(r, "Fix:", route)
+                self.assertTrue(r.endswith(guard.override_hint(
+                    "a deliberate cross-session write", prefixable)))
                 self.assertEqual(r.count("WORKSPACE_GUARD_OVERRIDE"), 1)
 
     def test_prompting_crosssession_offers_no_repair(self):
