@@ -6636,6 +6636,113 @@ class BuildReasonTests(unittest.TestCase):
         self.assertIn("stuck harness", r)
 
 
+class DenyRepairOrderTests(unittest.TestCase):
+    """A deny's reason is all the agent gets, so the order of its parts is the
+    product: what was refused, then the repair the caller can apply, then the
+    override. These pin that order for the kill and cross-session hints."""
+
+    def assertInOrder(self, text, *needles):
+        at = [text.index(n) for n in needles]
+        self.assertEqual(at, sorted(at), "out of order: %r" % (needles,))
+
+    KILL = [("pkill", {"cmd": "pkill", "pattern": "ginkgo", "root": "/repo/wt"})]
+
+    def test_kill_states_the_offence_then_the_rewrite_then_the_override(self):
+        r = guard.build_kill_hint(self.KILL, prefixable=True)
+        self.assertInOrder(r, "blocked", "`ginkgo`", "Fix: run `pgrep -fl",
+                           "`/repo/wt/…`", "WORKSPACE_GUARD_OVERRIDE")
+
+    def test_kill_override_route_comes_last_for_every_tool(self):
+        for prefixable, route in ((True, "prefix the command"),
+                                  (False, "re-issue this through the Bash"),
+                                  (None, "the override is the operator's")):
+            with self.subTest(prefixable=prefixable):
+                r = guard.build_kill_hint(self.KILL, prefixable=prefixable)
+                self.assertInOrder(r, "Fix:", route)
+                self.assertTrue(r.endswith(guard.override_hint(
+                    "a deliberate cross-workspace kill", prefixable)))
+                self.assertEqual(r.count("WORKSPACE_GUARD_OVERRIDE"), 1)
+
+    def test_powershell_kill_leads_with_its_own_rewrite(self):
+        kills = [("Stop-Process", {"cmd": "Stop-Process", "pattern": "node",
+                                   "root": "C:\\repo\\wt", "shell": "powershell"})]
+        r = guard.build_kill_hint(kills, prefixable=None)
+        self.assertInOrder(r, "`node`", "Fix: run `Get-Process",
+                           "Where-Object", "the override is the operator's")
+        self.assertNotIn("pgrep", r)
+
+    def test_taskkill_leads_with_its_own_rewrite_whatever_the_shell(self):
+        kills = [("taskkill", {"cmd": "taskkill", "pattern": "node.exe",
+                               "root": "C:\\repo\\wt", "shell": "powershell"})]
+        r = guard.build_kill_hint(kills, prefixable=None)
+        self.assertInOrder(r, "`node.exe`", "Fix: run `tasklist",
+                           "the override is the operator's")
+        self.assertNotIn("pgrep", r)
+        self.assertNotIn("Get-Process", r)
+
+    def test_prompting_kill_offers_no_repair(self):
+        # The operator has already chosen the override; a rewrite after it
+        # would contradict the choice.
+        r = guard.build_kill_hint(self.KILL, override="stuck harness")
+        self.assertTrue(r.startswith("Unanchored process kill(s) — prompting"))
+        self.assertNotIn("Fix:", r)
+
+    CROSS = [("/claude/s/other/scratchpad/x", {"corrected": "/claude/s/me/scratchpad/x"})]
+
+    def test_crosssession_states_the_offence_then_own_scratchpad_then_override(self):
+        r = guard.build_crosssession_hint(self.CROSS, "tmp", prefixable=True)
+        self.assertInOrder(r, "blocked", "`/claude/s/other/scratchpad/x`",
+                           "Fix: write to `/claude/s/me/scratchpad/x`",
+                           "ask it with SendMessage",
+                           "WORKSPACE_GUARD_OVERRIDE")
+        self.assertNotIn("./tmp/", r)
+
+    def test_crosssession_read_offers_only_the_handoff_before_override(self):
+        # A read wants the other session's output, so there is no path of
+        # its own to redirect it to.
+        crosses = [("/claude/s/other/scratchpad/x",
+                    {"corrected": "/claude/s/me/scratchpad/x", "read": True})]
+        r = guard.build_crosssession_hint(crosses, "tmp", prefixable=True)
+        self.assertInOrder(r, "blocked", "`/claude/s/other/scratchpad/x`",
+                           "Fix: to get another session's output",
+                           "WORKSPACE_GUARD_OVERRIDE")
+        self.assertNotIn("write to", r)
+
+    def test_crosssession_without_a_scratchpad_falls_back_before_override(self):
+        crosses = [("/claude/s/other/scratchpad/x", {"corrected": None})]
+        r = guard.build_crosssession_hint(crosses, "tmp", prefixable=True)
+        self.assertInOrder(r, "`/claude/s/other/scratchpad/x`",
+                           "Fix: use the repo-local scratch dir `./tmp/`",
+                           "ask it with SendMessage",
+                           "WORKSPACE_GUARD_OVERRIDE")
+
+    def test_crosssession_override_route_comes_last_for_every_tool(self):
+        for prefixable, route in ((True, "prefix the command"),
+                                  (False, "re-issue this through the Bash"),
+                                  (None, "the override is the operator's")):
+            with self.subTest(prefixable=prefixable):
+                r = guard.build_crosssession_hint(self.CROSS, "tmp",
+                                                  prefixable=prefixable)
+                self.assertInOrder(r, "Fix:", route)
+                self.assertTrue(r.endswith(guard.override_hint(
+                    "a deliberate cross-session access", prefixable)))
+                self.assertEqual(r.count("WORKSPACE_GUARD_OVERRIDE"), 1)
+
+    def test_prompting_crosssession_offers_no_repair(self):
+        r = guard.build_crosssession_hint(self.CROSS, "tmp", override="handoff")
+        self.assertTrue(r.startswith("Cross-session scratch access — prompting"))
+        self.assertNotIn("Fix:", r)
+
+    def test_build_reason_keeps_each_hint_contiguous(self):
+        # A combined reason must not interleave one hint's repair into another.
+        r = guard.build_reason(
+            [("pkill", "kill", self.KILL[0][1]),
+             ("/claude/s/other/scratchpad/x", "crosssession", self.CROSS[0][1])],
+            prefixable=True)
+        self.assertInOrder(r, "Unanchored process kill", "Fix: run `pgrep -fl",
+                           "Cross-session scratch access", "Fix: write to")
+
+
 class ReasonAdviceEndToEndTests(unittest.TestCase):
     """The emitted reason carries actionable advice end-to-end (subprocess)."""
 
