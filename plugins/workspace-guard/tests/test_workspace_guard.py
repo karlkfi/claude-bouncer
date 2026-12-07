@@ -7340,6 +7340,74 @@ def _have_git():
         return False
 
 
+# Every wording by which a reason has promised a prompt. Under
+# bypassPermissions each offender denies, so none may appear there (Q333).
+PROMPT_PROMISES = ("prompting because", "downgrade", "approve this prompt",
+                   "soften this to a prompt")
+
+
+def assert_no_prompt_promise(tc, reason):
+    for phrase in PROMPT_PROMISES:
+        tc.assertNotIn(phrase, reason)
+
+
+class BypassReasonTests(unittest.TestCase):
+    """Under bypassPermissions no category's reason names a prompt (Q333)."""
+
+    CROSS = {
+        "sibling": ("/repo/main/x", "sibling",
+                    {"root": "/repo/main", "branch": "main",
+                     "corrected": "/repo/wt/x"}),
+        "kill": ("pkill", "kill",
+                 {"cmd": "pkill", "pattern": "node", "root": "/repo/wt"}),
+        "crosssession": ("/s/other/out", "crosssession",
+                         {"corrected": "/s/mine/scratchpad"}),
+    }
+
+    def test_cross_categories_under_bypass_promise_no_prompt(self):
+        for cat, off in self.CROSS.items():
+            for prefixable in (True, False, None):
+                with self.subTest(cat=cat, prefixable=prefixable):
+                    r = guard.build_reason([off], prefixable=prefixable,
+                                           bypass=True)
+                    assert_no_prompt_promise(self, r)
+                    self.assertNotIn("WORKSPACE_GUARD_OVERRIDE", r)
+
+    def test_override_under_bypass_says_it_changes_nothing(self):
+        for cat, off in self.CROSS.items():
+            with self.subTest(cat=cat):
+                r = guard.build_reason([off], override="stuck harness",
+                                       prefixable=True, bypass=True)
+                assert_no_prompt_promise(self, r)
+                self.assertIn("WORKSPACE_GUARD_OVERRIDE is set (stuck harness) "
+                              "but changes nothing under bypassPermissions", r)
+                self.assertIn("blocked", r)
+
+    def test_without_bypass_the_routes_are_still_named(self):
+        # The inversion: the same builders outside bypass keep both wordings.
+        for cat, off in self.CROSS.items():
+            with self.subTest(cat=cat):
+                self.assertIn("downgrade",
+                              guard.build_reason([off], prefixable=True))
+                self.assertIn("prompting because",
+                              guard.build_reason([off], override="r",
+                                                 prefixable=True))
+
+    def test_outside_and_awk_under_bypass_promise_no_prompt(self):
+        for off in (("/q333/x", "outside"), ("$f", "awktarget")):
+            with self.subTest(cat=off[1]):
+                assert_no_prompt_promise(
+                    self, guard.build_reason([off], bypass=True))
+                self.assertIn("approve this prompt", guard.build_reason([off]))
+
+    def test_hosttemp_hint_under_bypass_drops_the_soften_knob(self):
+        hint = guard.build_scratch_hint("/q333", "tmp", bypass=True)
+        assert_no_prompt_promise(self, hint)
+        self.assertIn("WORKSPACE_GUARD_TMP_ALLOW", hint)
+        self.assertIn("WORKSPACE_GUARD_TMP_ACTION=ask",
+                      guard.build_scratch_hint("/q333", "tmp"))
+
+
 @unittest.skipUnless(_have_git(), "git not available")
 class SiblingCheckoutTests(unittest.TestCase):
     """Worktree-aware sibling-checkout deny (issue 62).
@@ -7895,6 +7963,25 @@ class SiblingCheckoutTests(unittest.TestCase):
         self.assertIn(os.path.join(self.wt, "root.txt"), r)     # still named
         self.assertNotIn("instead", r)
 
+    def test_bypass_reason_promises_no_prompt(self):
+        # Q333: Bash and the native-tool frontend, with and without override.
+        target = os.path.join(self.main, "root.txt")
+        calls = (("bash", lambda **kw: self._run(
+                     {"tool_input": {"command": "cp root.txt %s" % sh(target)},
+                      "permission_mode": "bypassPermissions"}, **kw)),
+                 ("edit", lambda **kw: self._run(
+                     {"tool_name": "Edit", "tool_input": {"file_path": target},
+                      "permission_mode": "bypassPermissions"}, **kw)))
+        for name, call in calls:
+            for env in ({"WORKSPACE_GUARD_OVERRIDE": None},
+                        {"WORKSPACE_GUARD_OVERRIDE": "porting"}):
+                with self.subTest(frontend=name, env=env):
+                    out = call(env_extra=env)
+                    self.assertEqual(self._decision(out), "deny")
+                    r = self._reason(out)
+                    assert_no_prompt_promise(self, r)
+                    self.assertIn(os.path.join(self.wt, "root.txt"), r)
+
     # --- Bash: the inline prefix the deny advertises (Q156) -----------------
 
     def test_bash_inline_override_prefix_downgrades_deny_to_ask(self):
@@ -8396,6 +8483,16 @@ class UnanchoredKillEndToEndTests(unittest.TestCase):
     def test_bypass_mode_still_denies(self):
         self._decision('pkill -f ginkgo', "deny",
                        permission_mode="bypassPermissions")
+
+    def test_bypass_reason_promises_no_prompt(self):
+        # Q333: with or without the override, bypass denies, so the reason
+        # names no prompt as a way through.
+        for env in ({"WORKSPACE_GUARD_OVERRIDE": None},
+                    {"WORKSPACE_GUARD_OVERRIDE": "stuck harness"}):
+            with self.subTest(env=env):
+                assert_no_prompt_promise(self, self._decision(
+                    'pkill -f node', "deny",
+                    permission_mode="bypassPermissions", env_extra=env))
 
 
 class TaskkillEndToEndTests(unittest.TestCase):
@@ -10717,6 +10814,18 @@ class SiblingSessionScratchE2ETests(unittest.TestCase):
                                       "seeding a worker"})
         self.assertIn("seeding a worker",
                       out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_bypass_reason_promises_no_prompt(self):
+        # Q333: with or without the override, bypass denies.
+        for env in ({"WORKSPACE_GUARD_OVERRIDE": None},
+                    {"WORKSPACE_GUARD_OVERRIDE": "seeding a worker"}):
+            with self.subTest(env=env):
+                out = self._expect(
+                    f"cp ./in.txt {sh(self._sibling(self.worker))}", "deny",
+                    session_id=self.current, env_extra=env,
+                    permission_mode="bypassPermissions")
+                assert_no_prompt_promise(
+                    self, out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_no_session_id_denied(self):
         # Without session_id nothing proves any scratch is this session's.
@@ -13283,6 +13392,14 @@ class PowerShellUnanchoredKillEndToEndTests(PowerShellKillFixture,
     def test_bypass_mode_still_denies(self):
         self._decision("Stop-Process -Name node", "deny",
                        permission_mode="bypassPermissions")
+
+    def test_bypass_reason_promises_no_prompt(self):
+        # Q333, PowerShell frontend.
+        for env in ({}, {"WORKSPACE_GUARD_OVERRIDE": "stuck harness"}):
+            with self.subTest(env=env):
+                assert_no_prompt_promise(self, self._decision(
+                    "Stop-Process -Name node", "deny",
+                    permission_mode="bypassPermissions", env_extra=env))
 
     # --- Q59: a clean guarded cmdlet never speaks for the kill ---------------
 

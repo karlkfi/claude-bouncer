@@ -1085,7 +1085,7 @@ One name tunes both, and it is read from two places:
 
 | Where | Reaches | Effect |
 | --- | --- | --- |
-| `WORKSPACE_GUARD_OVERRIDE=<reason>` as a command prefix | that one Bash call | Downgrades the sibling-checkout deny, the cross-session scratch-write deny, and the unanchored-kill deny to `ask`, for work that deliberately reaches another checkout or session. It downgrades the wrapper and kill escalation deny the same way (see [Suppression escalation](#suppression-escalation-in-pre-approving-modes)). The reason is echoed back in the prompt. |
+| `WORKSPACE_GUARD_OVERRIDE=<reason>` as a command prefix | that one Bash call | Downgrades the sibling-checkout deny, the cross-session scratch-write deny, and the unanchored-kill deny to `ask`, for work that deliberately reaches another checkout or session; under `bypassPermissions`, which has nobody at a prompt, all three still deny and the reason says the override changed nothing. It downgrades the wrapper and kill escalation deny the same way (see [Suppression escalation](#suppression-escalation-in-pre-approving-modes)). The reason is echoed back in the prompt. |
 | `WORKSPACE_GUARD_OVERRIDE` in the hook's own environment | every call in the session | The same downgrade, held open for as long as it is set. |
 
 `WORKSPACE_GUARD_OVERRIDE` is the one knob that *loosens* this guard, so it's empty by default and opt-in.
