@@ -10,7 +10,7 @@
     {
       "name": "workspace-guard",
       "description": "Prompt before grep/sed/jq/awk/cat/head/tail touch files outside the workspace; deny blind process kills.",
-      "version": "1.17.0",
+      "version": "1.18.0",
       "author": {
         "name": "Karl Isenberg",
         "url": "https://github.com/karlkfi"
