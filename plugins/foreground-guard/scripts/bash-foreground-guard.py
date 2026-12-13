@@ -771,11 +771,33 @@ def _where(cfg):
     return 'in the background' if cfg.get('backgrounded') else 'in the foreground'
 
 
+# A `gh` word anywhere in the call, quoted bodies included: the same loose
+# test pr-sentinel 0.13.0 applies before refusing a poll loop, so it predicts
+# that refusal. It only picks the wording of the fixes.
+GH_COMMAND_RE = re.compile(r'(?:\A|[\s;|&(`!\'"])(?:[^\s;|&(`\'"]*/)?gh\s')
+
+
 # Monitor is the sanctioned way to wait on a condition that flips elsewhere:
 # the event arrives dated and no Bash task slot is held for the wait (#22).
 # A hook on a bare "Bash" matcher sees a Monitor as a foreground Bash call and
 # may refuse it, so (3) is spelled out as the form that gets through.
-def _fixups(alt):
+#
+# pr-sentinel refuses a Monitor that polls `gh`, so for a CI wait the forms
+# that pass both guards come first: its watcher for a pull request, and
+# a `timeout` bound for a run with none. Neither assumes pr-sentinel is there.
+def _fixups(alt, cfg):
+    if cfg.get('polls_gh'):
+        return ('Instead: (1) %s; (2) to wait on a pull request\'s checks with '
+                'pr-sentinel installed, launch its watcher with '
+                'run_in_background: true, `bash <pr-sentinel plugin '
+                'root>/scripts/pr-sentinel-watch.sh <PR>` — it wakes the '
+                'session on a failure, a conflict or green; or (3) otherwise, '
+                'bound the wait with `timeout` and run that with '
+                'run_in_background: true, as `timeout <seconds> gh run watch '
+                '<run-id> --exit-status` or `timeout <seconds> bash -c '
+                '\'<loop>\'` — unbounded, it is refused in the background too. '
+                'pr-sentinel refuses a Monitor that polls `gh`, so arm one '
+                'only where it is not installed.' % alt)
     return ('Instead: (1) %s; (2) arm a Monitor whose script exits when the '
             'condition flips — it wakes the session with a dated event and '
             'holds no Bash task slot; or (3) bound the wait explicitly with '
@@ -790,7 +812,7 @@ def finding_a(cfg, what, alt):
             'cannot be dated' if cfg.get('backgrounded')
             else 'blocks the session\'s main thread for the whole wait')
     msg = ('foreground-guard: %s — this %s. %s'
-           % (what, cost, _fixups(alt)))
+           % (what, cost, _fixups(alt, cfg)))
     if cfg['hint']:
         msg += ' This repo: %s' % cfg['hint']
     msg += ' ' + CONFIG_HINT
@@ -1233,6 +1255,7 @@ def main():
     # Backgrounding answers Class B and only Class B (see below); Class A
     # findings read it to word themselves for a detached wait.
     cfg['backgrounded'] = tool_input.get('run_in_background') is True
+    cfg['polls_gh'] = bool(GH_COMMAND_RE.search(command))
     # Class A analysis always runs: it is also the only place the
     # FOREGROUND_GUARD_OVERRIDE=<reason> prefix is parsed, and the override
     # must still clear a Class B block when poll is disabled.

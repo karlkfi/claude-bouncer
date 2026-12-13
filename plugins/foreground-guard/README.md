@@ -52,6 +52,8 @@ The hook produces one of three outcomes per Bash call:
   The reason is fed back to the agent as the blocked call's error, and it carries the fix: take ONE non-blocking snapshot (`gh pr checks <n>` without `--watch`, `tail -n 100` instead of `tail -f`), arm a Monitor whose script exits when the condition flips, or bound the wait explicitly with `timeout N ...` (a loop goes inside it as `timeout N bash -c '<loop>'`).
   The `timeout` form is also the way through when another hook refuses the Monitor: a hook registered on a bare `Bash` matcher sees a Monitor as a foreground Bash call.
   Backgrounding is not among them — a detached poll blocks too, so a Class A reason that offered it would be routing the agent into a second block.
+  A wait that calls `gh` is the exception, because pr-sentinel refuses a Monitor that polls `gh`: its fixes name pr-sentinel's watcher for a pull request's checks, then a `timeout`-bounded wait run in the background, and arm a Monitor only where pr-sentinel is not installed.
+  Each of those passes both guards.
   Class B names the exact minimum: "set `timeout: 600000` on this Bash call, or run it in the background."
   Cleared for one call with a `FOREGROUND_GUARD_OVERRIDE=<reason>` prefix.
 - **ask** — Claude Code's standard permission prompt, carrying the same reason.
