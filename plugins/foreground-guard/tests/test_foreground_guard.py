@@ -728,12 +728,20 @@ class ExemptionTests(unittest.TestCase):
             d, _ = run_hook(cmd, run_in_background=True)
             self.assertEqual(d, "deny", "expected deny for backgrounded %r" % cmd)
 
+    NON_GH_POLLS = tuple(c for c in POLLS if "gh " not in c)
+    GH_POLLS = tuple(c for c in POLLS if "gh " in c) + (
+        "until s=$(gh pr view 731 --json statusCheckRollup --jq "
+        "'[.statusCheckRollup[]|select(.status!=\"COMPLETED\")]|length') "
+        "&& [ \"$s\" = 0 ]; do sleep 20; done",
+        "bash -c 'while true; do gh run view 5; sleep 30; done'",
+    )
+
     def test_class_a_fixes_name_monitor_and_never_backgrounding(self):
-        # A poll prompts backgrounded or not, so no Class A reason may offer
+        # A poll is denied backgrounded or not, so no Class A reason may offer
         # run_in_background as the way out — foreground included, where it
         # used to send the agent straight into a second prompt. Monitor is
         # the wait that holds no task slot and returns a dated event.
-        for cmd in self.POLLS:
+        for cmd in self.NON_GH_POLLS:
             for bg in (None, True):
                 d, r = run_hook(cmd, run_in_background=bg)
                 self.assertEqual(d, "deny",
@@ -741,11 +749,34 @@ class ExemptionTests(unittest.TestCase):
                 self.assertIn("arm a Monitor", r)
                 self.assertNotIn("run_in_background", r)
 
+    def test_gh_wait_fixes_lead_with_forms_pr_sentinel_passes(self):
+        # pr-sentinel refuses a Monitor that polls `gh`, so a CI wait's
+        # fixes name its watcher and the `timeout` bound ahead of Monitor, and
+        # every rewrite they offer with run_in_background must pass this guard.
+        for cmd in self.GH_POLLS:
+            for bg in (None, True):
+                d, r = run_hook(cmd, run_in_background=bg)
+                self.assertEqual(d, "deny",
+                                 "expected deny for %r (bg=%s)" % (cmd, bg))
+                self.assertIn("scripts/pr-sentinel-watch.sh <PR>", r)
+                self.assertIn("`timeout <seconds> bash -c '<loop>'`", r)
+                self.assertNotIn("arm a Monitor", r)
+                self.assertLess(r.index("pr-sentinel-watch.sh"),
+                                r.index("refuses a Monitor"))
+        for rewrite in (
+                "bash /p/pr-sentinel/0.13.0/scripts/pr-sentinel-watch.sh 731",
+                "timeout 1800 gh run watch 5 --exit-status",
+                "timeout 1800 bash -c 'until gh pr checks 731; do "
+                "sleep 30; done'"):
+            for bg in (None, True):
+                d, _ = run_hook(rewrite, run_in_background=bg)
+                self.assertIsNone(d, "rewrite %r denied (bg=%s)" % (rewrite, bg))
+
     def test_class_a_fixes_spell_out_the_bounded_loop(self):
         # A hook on a bare "Bash" matcher sees a Monitor as a foreground Bash
         # call and may refuse it, so the bounded form must be pasteable and
         # must itself pass this guard.
-        d, r = run_hook("while true; do gh run list; sleep 30; done")
+        d, r = run_hook("while true; do curl -s localhost:8080; sleep 30; done")
         self.assertEqual(d, "deny")
         self.assertIn("`timeout <seconds> bash -c '<loop>'`", r)
         self.assertIn("If another hook refuses the Monitor, use (3)", r)
@@ -1679,7 +1710,7 @@ class PermissionModeTests(unittest.TestCase):
         # A backgrounded poll still blocks (Class A is not exempted by
         # run_in_background), and the deny cannot advise the fix the call
         # already applied.
-        d, r = run_hook("gh run watch 123", run_in_background=True,
+        d, r = run_hook("tail -f x.log", run_in_background=True,
                         permission_mode="auto")
         self.assertEqual(d, "deny")
         self.assertNotIn("run_in_background", r)
