@@ -76,6 +76,21 @@ _spec = util.spec_from_file_location("workspace_guard", SCRIPT)
 guard = util.module_from_spec(_spec)
 _spec.loader.exec_module(guard)
 
+# `git_toplevel` gives up while any of these is set, so a caller's shell that
+# sets one would fail every test expecting a toplevel. Tests that want one set
+# it themselves.
+_GIT_DISCOVERY_ENV = mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _GIT_DISCOVERY_ENV.start()
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"):
+        os.environ.pop(var, None)
+
+
+def tearDownModule():
+    _GIT_DISCOVERY_ENV.stop()
+
 
 class SpecShapeTests(unittest.TestCase):
     """Guard against silent removal of guarded commands."""
