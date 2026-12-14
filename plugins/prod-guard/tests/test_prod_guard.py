@@ -4145,6 +4145,22 @@ class SpecialCaseTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(run_hook(cmd, home=home)[0])
 
+    def test_a_backslash_ending_the_command_is_text(self):
+        # bash 5.3.15 runs each of these, reading the final `\` as itself;
+        # the lexer raised on it and the command went unjudged (Q349).
+        home = make_home(kubeconfig=KUBECONFIG_PROD)
+        d = "kubectl --context gke_acme_prod-us delete ns x"
+        for cmd in (d + ' \\', d + 'x\\', d + ' # \\',
+                    'echo \\\\`%s\\\\`' % d, 'echo `%s\\\\`' % d,
+                    'echo "`%s\\\\`"' % d,
+                    'bash -c "echo \\\\`%s\\\\`"' % d,
+                    'bash -c "echo \\\\\\\\\\`%s\\\\\\\\\\`"' % d,
+                    'bash -c "echo \\\\\\\\\\\\`%s\\\\\\\\\\\\`"' % d):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], "deny")
+        # In a quote that never closes, bash rejects it too.
+        self.assertIsNone(run_hook('echo "%s \\' % d, home=home)[0])
+
     # --- Q269: what `env` hands the child reaches its `sh -c` body ----------
 
     def test_env_operands_reach_a_single_quoted_body(self):

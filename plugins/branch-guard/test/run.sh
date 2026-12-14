@@ -3987,6 +3987,21 @@ for c in "cat <(echo \${ cd $SUB_FEAT; }); git commit -m x" "cat <(echo \"\${ cd
 done
 check "[funsub] main: cat <(true) \${ cd <feature>; }; git commit -> none" none \
   "$(decision_for "$(bash_payload "cat <(true) \${ cd $SUB_FEAT; }; git commit -m x")" "$SUB")"
+
+# 33. A backslash ending the command (Q349). bash 5.3.15 reads it as itself and
+#     runs each of these; the lexer raised on it and the command deferred. The
+#     `#` case reached the lexer because this guard strips no comment (Q381).
+for c in 'git commit -m x \' 'git commit -m x\' 'git commit -m x # \' \
+         'echo \\`git commit -m x\\`' 'echo `git commit -m x\\`' \
+         'echo "`git commit -m x\\`"' 'bash -c "echo \\`git commit -m x\\`"' \
+         'bash -c "echo \\\\\`git commit -m x\\\\\`"' \
+         'bash -c "echo \\\\\\`git commit -m x\\\\\\`"'; do
+  check "[trailing \\] on main: $c -> ask" ask \
+    "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+#     In a quote that never closes, bash rejects it too.
+check "[trailing \\] on main: an unclosed quote ending in \\ -> none" none \
+  "$(decision_for "$(bash_payload 'echo "git commit -m x \')" "$SUB")"
 rm -rf "$SUB" "$SUB.feat"
 
 # The friction report's own suite, run here so every caller of this harness

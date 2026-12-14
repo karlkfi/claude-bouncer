@@ -710,6 +710,21 @@ class LoopAndSleepTests(unittest.TestCase):
                 self.assertEqual(run_hook(cmd)[0], "deny")
         self.assertIsNone(run_hook('echo "\\`tail -f x.log\\`"')[0])
 
+    def test_a_backslash_ending_the_command_is_text(self):
+        # bash 5.3.15 runs each of these, reading the final `\` as itself;
+        # the lexer raised on it and the command went unjudged (Q349).
+        d = "sleep 600"
+        for cmd in (d + ' \\', d + ' # \\',
+                    'echo \\\\`%s\\\\`' % d, 'echo `%s\\\\`' % d,
+                    'echo "`%s\\\\`"' % d,
+                    'bash -c "echo \\\\`%s\\\\`"' % d,
+                    'bash -c "echo \\\\\\\\\\`%s\\\\\\\\\\`"' % d,
+                    'bash -c "echo \\\\\\\\\\\\`%s\\\\\\\\\\\\`"' % d):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd)[0], "deny")
+        # In a quote that never closes, bash rejects it too.
+        self.assertIsNone(run_hook('echo "%s \\' % d)[0])
+
 
 # ---------------------------------------------------------------------------
 # Class A end-to-end: exemptions

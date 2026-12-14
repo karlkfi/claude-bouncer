@@ -2847,6 +2847,21 @@ class HookEndToEndTests(unittest.TestCase):
         # outside write the user may approve.
         self._decision('echo `cat a; rm /etc/q274-target`', "ask")
 
+    def test_a_backslash_ending_the_command_is_text(self):
+        # bash 5.3.15 runs each of these, reading the final `\` as itself;
+        # the lexer raised on it and the command went unjudged (Q349).
+        d = "rm /q349-fake/target"
+        for cmd in (d + ' \\', d + 'x\\', d + ' # \\',
+                    'echo \\\\`%s\\\\`' % d, 'echo `%s\\\\`' % d,
+                    'echo "`%s\\\\`"' % d,
+                    'bash -c "echo \\\\`%s\\\\`"' % d,
+                    'bash -c "echo \\\\\\\\\\`%s\\\\\\\\\\`"' % d,
+                    'bash -c "echo \\\\\\\\\\\\`%s\\\\\\\\\\\\`"' % d):
+            with self.subTest(cmd=cmd):
+                self._decision(cmd, "ask")
+        # In a quote that never closes, bash rejects it too.
+        self._defer('echo "%s \\' % d)
+
     # --- ln -s symlink staging (Q8) -----------------------------------------
     #
     # The synthetic targets here sit at the filesystem root rather than under

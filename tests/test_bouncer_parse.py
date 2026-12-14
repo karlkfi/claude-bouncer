@@ -272,6 +272,24 @@ class LexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bp.lex('echo "unclosed')
 
+    def test_a_backslash_ending_the_input_is_itself(self):
+        # bash 5.3.15 runs `rm x \` with a last argument of `\`, where shlex
+        # raised `No escaped character` and every guard deferred (Q349).
+        for cmd, words in (('rm x \\', ['rm', 'x', '\\']),
+                           ('rm x\\', ['rm', 'x\\']),
+                           ('rm x \\\\\\', ['rm', 'x', '\\\\']),
+                           ('rm x \\\\', ['rm', 'x', '\\']),
+                           ('a |\\', ['a', '|', '\\'])):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(words, self.lex(cmd))
+        # Inside a quote that never closes it stays unreadable, as in bash.
+        # A backslash before a newline is not the last character, so it lexes
+        # as it did; `strip_comments` is what joins a continuation.
+        for cmd in ('echo "a \\', "echo 'a \\"):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                bp.lex(cmd)
+        self.assertEqual(['rm', 'x', '\ny'], self.lex('rm x \\\ny'))
+
     def test_a_word_knows_whether_an_operator_followed_it_directly(self):
         self.assertTrue(bp.lex('echo 2>f')[1].glued)
         self.assertFalse(bp.lex('echo 2 > f')[1].glued)
