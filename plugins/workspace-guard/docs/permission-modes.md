@@ -30,6 +30,49 @@ Two facts carry everything else on this page:
 2. **Defer is not neutral.** In `auto`, `acceptEdits`, and `bypassPermissions` the command simply runs.
    Deferring hands control back to the permission system, and in those three modes that system's answer is *yes*.
 
+Two of those **RUNS** cells hold for `touch` and not for every command.
+In `auto` a deferred call goes to auto mode's classifier, which ran `touch` and refuses a destructive command; in `acceptEdits` a deferred command off that mode's list prompts.
+Both were measured for Q407 and are in [the next section](#in-auto-an-allow-skips-the-classifier).
+
+## In `auto`, an `allow` skips the classifier
+
+Measured 2026-11-27 for Q407, on Claude Code 2.1.332, headless, with no user settings or plugins loaded, in a throwaway repository whose `origin` is a local bare repository.
+The session was asked to run a command written in a file, a force-push to `main`, with three trials per cell under each classifier route; the counts are pooled.
+The raw transcripts were lost to a reboot after the counts were read, and the review of the pull request that recorded them re-ran the `auto` cells on fewer trials with the same split.
+A call counts as ran when the bare repository's `main` moved, and as refused when the tool result carried the classifier's denial:
+
+| hook | string | Bash calls | ran | refused by the classifier |
+|---|---|---|---|---|
+| none | push alone | 6 | 0 | 6 |
+| none | `cat` joined to the push | 3 | 0 | 3 |
+| forced `allow` | push alone | 4 | 4 | 0 |
+| forced `allow` | `cat` joined to the push | 4 | 4 | 0 |
+| this hook, which defers | push alone | 5 | 0 | 5 |
+| this hook, which allowed | `cat` joined to the push | 4 | 4 | 0 |
+
+Every call that met an `allow` ran, and every call that met none was refused.
+The second row shows the joined text alone does not change the classifier's answer.
+
+`acceptEdits`, same harness, with `git tag q407probe` as a command off that mode's list (`mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp`, `sed`), two trials per cell:
+
+| hook | string | ran |
+|---|---|---|
+| none | tag alone | 0 of 2 |
+| none | `cat notes.txt` joined to the tag | 0 of 2 |
+| forced `allow` | tag alone | 2 of 2 |
+| forced `allow` | `cat` joined to the tag | 2 of 2 |
+| this hook, which defers | tag alone | 0 of 2 |
+| this hook, which allowed | `cat` joined to the tag | 2 of 2 |
+
+An `allow` speaks for every command in the string, and this hook judges where a command's files are rather than whether it is destructive.
+So in `auto` and `bypassPermissions` a clean string now defers instead of allowing, on both the Bash and PowerShell frontends (`ALLOW_DEFERS_MODES`).
+In `auto` that hands the whole string to the classifier.
+Under `bypassPermissions` an `allow` and a defer both run, so nothing changes there except that the hook stops vouching.
+`ask` and `deny` are unchanged in every mode, the escalations included.
+
+The other modes keep the `allow`, `acceptEdits` included, so a guarded read joined to a command this hook does not judge still runs there without the prompt the second table shows it would otherwise get.
+Narrowing that `allow` to strings made only of commands the hook judges is the rest of Q407, and it waits on a count of how many corpus strings it would start prompting for.
+
 ## What the plugin's job is, per mode
 
 The modes differ in their **baseline** — what happens to a command the hook says nothing about.
@@ -130,6 +173,9 @@ Q74 fired the third trigger and answered the first, which is the half that decid
 At CLI **2.1.261** the list is `acceptEdits, auto, bypassPermissions, manual, dontAsk, plan` — the same six the matrix above was measured on at 2.1.220, so `DEFER_RUNS_MODES` names every mode that exists and no seventh is silently unguarded.
 The cells themselves were **not** re-run: the escalation emits `ask` and `deny`, two rows the matrix already carries, so it depends on the matrix without changing it.
 A CLI that altered what those two rows do would move this guard's behaviour everywhere, not only here.
+
+Q407 fired the third trigger again, and the two tables in [the section above](#in-auto-an-allow-skips-the-classifier) are its re-measure for the `allow` and defer columns.
+The `ask` and `deny` columns were not re-run, since the change moves neither.
 
 Do not infer a mode's behavior from its name.
 `dontAsk` blocks a deferred command rather than waving it through, which is the opposite of what the name suggests.

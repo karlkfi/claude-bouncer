@@ -41,6 +41,8 @@ A path is the main way out of that boundary but not the only one, so the same ru
 The hook produces one of four outcomes:
 
 - **allow** — the command runs without a prompt.
+  Not in `auto` or `bypassPermissions`: there a clean string defers instead.
+  An `allow` speaks for every command in the string, and in `auto` it skips the classifier that would have judged the ones this hook does not, such as a `git push` joined to an in-repo `cat` (see [Permission modes](docs/permission-modes.md)).
 - **ask** — Claude Code shows its standard permission prompt for the command (as above).
   You approve or reject.
 - **deny** — the command is blocked with a constructive reason.
@@ -74,6 +76,9 @@ A write there is usually a path the agent carried across a resume or a compactio
 To hand a file between sessions, use SendMessage, the side-session notes folder, or git.
 The desktop app's shared notes are exempt for reads, and for writes inside a run folder (see [Side-session notes](#side-session-notes)).
 Under the short layout the desktop app turned on with Claude Code 2.1.335, `/tmp/claude-<uid>/s/<n>/scratchpad`, nothing in the path names a session, so the hook learns which scratchpads are this session's from its transcript.
+
+Every `allow` in the tables below is the decision in `manual`, `default`, `plan`, `dontAsk` and `acceptEdits`.
+In `auto` and `bypassPermissions` each of those cells is a defer.
 
 | Command                              | Decision |
 | ------------------------------------ | -------- |

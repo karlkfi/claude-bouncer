@@ -1,7 +1,7 @@
 # workspace-guard
 
 A Claude Code plugin that adds a `PreToolUse` hook for `Bash`.
-When a guarded command (`grep`, `sed`, `jq`, `awk`, `cat`, `head`, `tail`) is about to read or write a file outside `$CLAUDE_PROJECT_DIR`, the hook returns `ask` so the user can confirm; in-workspace files and pure pipelines are allowed silently.
+When a guarded command (`grep`, `sed`, `jq`, `awk`, `cat`, `head`, `tail`) is about to read or write a file outside `$CLAUDE_PROJECT_DIR`, the hook returns `ask` so the user can confirm; in-workspace files and pure pipelines are allowed silently, except in `auto` and `bypassPermissions`, where they defer (Q407).
 See `README.md` for the user-facing overview and the decision table.
 
 The load-bearing piece is `scripts/bash-workspace-guard.py` — a stdlib-only Python script that tokenizes the command with `shlex`, classifies tokens against a per-command `SPEC` table, resolves file arguments with `realpath`, and emits a `PreToolUse` decision.
@@ -165,7 +165,7 @@ When working on specific tasks, read the relevant doc before starting:
 | Picking the next task, tracking progress, adding new items | [`docs/queue/`](../../docs/queue/README.md) at the repo root — also run `gh pr list` and skip any item already covered by an open PR |
 | Editing the backlog (any change under `docs/queue/`) | [`maintaining-backlog.md`](../../docs/development/maintaining-backlog.md) at the repo root |
 | Changing parsing behavior or the `SPEC` table | `scripts/bash-workspace-guard.py` + `README.md` decision table |
-| Choosing or changing a decision (`allow`/`ask`/`deny`/defer) | `docs/permission-modes.md` — defer is a no-op in `auto`/`acceptEdits`/`bypassPermissions`; a suppression there escalates (`WORKSPACE_GUARD_ESCALATE`) rather than protecting nothing. Never collapse those three: only `bypassPermissions` has no human at the prompt |
+| Choosing or changing a decision (`allow`/`ask`/`deny`/defer) | `docs/permission-modes.md` — defer is not a block in `auto`/`acceptEdits`/`bypassPermissions`, and an `allow` in `auto` skips the classifier; a suppression there escalates (`WORKSPACE_GUARD_ESCALATE`) rather than protecting nothing. Never collapse those three: only `bypassPermissions` has no human at the prompt |
 | Plugin packaging / marketplace listing | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` |
 | Cutting a release (version bump, notes file, tag, GitHub Release) | `docs/development/release-process.md` |
 | Measuring where prompts accumulate (friction review) | `docs/development/measuring-friction.md` + `scripts/friction-report.py` |

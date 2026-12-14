@@ -4812,6 +4812,15 @@ UNPARSED_CATS = frozenset({'expand', 'untracked', 'sedscript', 'sedexpand'})
 # in here. (Q74)
 DEFER_RUNS_MODES = frozenset({'auto', 'acceptEdits', 'bypassPermissions'})
 
+# Modes where a clean string defers instead of allowing (Q407). An `allow`
+# speaks for the whole string, and in `auto` it also skips the classifier that
+# would have judged the commands this guard does not: a force-push joined to an
+# in-repo `cat` ran on the allow and was refused without it. The guard judges
+# where files are, not whether a command is destructive, so it leaves that
+# call to the classifier. Under `bypassPermissions` an `allow` and a defer both
+# run, so the hook stops vouching there too.
+ALLOW_DEFERS_MODES = frozenset({'auto', 'bypassPermissions'})
+
 # The one suppression `scoped` — the default — leaves alone. `sh -c` and every
 # kill spelling name shell-level constructs this guard already judges (it
 # recurses into `-c` bodies and anchors kills), so putting a prompt back where
@@ -6952,7 +6961,7 @@ def handle_bash(data):
     outside, guarded = analyze_command(cmd, ctx, ctx.cwd, suppressed=suppressed)
     # Emit only when there's something to say. A real offender (`outside`
     # non-empty) blocks; a guarded command whose targets are all clean emits an
-    # explicit `allow`; a string with neither — an unguarded command and no
+    # explicit `allow`, outside `ALLOW_DEFERS_MODES`; a string with neither — an unguarded command and no
     # offending redirect — defers so normal permissions apply. `outside` can be
     # non-empty even when `guarded` is False: a redirect target is a shell-level
     # write the hook resolves regardless of the command word, so `echo secret >
@@ -7007,6 +7016,8 @@ def handle_bash(data):
         # deliberate cross-workspace work.
         bypass = data.get("permission_mode") == "bypassPermissions"
         decision, reason = decide(outside, ctx, bypass)
+    elif data.get("permission_mode") in ALLOW_DEFERS_MODES:
+        return
     else:
         decision, reason = "allow", "Guarded commands target workspace/pipe only"
     finish(decision, reason, outside, data)
@@ -8415,6 +8426,8 @@ def handle_powershell(data):
     if outside:
         bypass = data.get("permission_mode") == "bypassPermissions"
         decision, reason = decide(outside, ctx, bypass)
+    elif data.get("permission_mode") in ALLOW_DEFERS_MODES:
+        return
     else:
         decision, reason = "allow", "Guarded cmdlets target workspace only"
     finish(decision, reason, outside, data)
