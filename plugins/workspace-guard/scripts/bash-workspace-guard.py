@@ -5545,9 +5545,11 @@ def loop_assigned(span, names, varmap):
     return set(names) - probe.keys()
 
 
-# Loops nested deeper than this are taken to move the cwd, which bounds the
-# recursion in `LoopPasses.drift`.
+# Past either of these a loop is taken to move the cwd: the nesting bounds the
+# recursion in `LoopPasses.drift`, and the count of commands it walks bounds the
+# time, since a hook that times out enforces nothing.
 MAX_LOOP_NESTING = 50
+MAX_LOOP_WORK = 20000
 
 
 class LoopPasses(object):
@@ -5564,6 +5566,7 @@ class LoopPasses(object):
     def __init__(self, loops, groups, scopes, moves, lastpipe):
         self.groups, self.scopes, self.moves = groups, scopes, moves
         self.lastpipe, self.steps, self.found = lastpipe, {}, {}
+        self.work = 0
         self.starting = {}
         for loop in sorted(loops, key=lambda lp: (lp[0], -lp[1])):
             self.starting.setdefault(loop[0], []).append(loop)
@@ -5623,7 +5626,7 @@ class LoopPasses(object):
         """``(again, after)`` for a ``loop`` entered in ``cwd``: whether a later
         pass can start anywhere else, and whether the loop can end anywhere
         else. ``words`` fills in the names a `cd` target may be read through."""
-        if depth > MAX_LOOP_NESTING:
+        if depth > MAX_LOOP_NESTING or self.work > MAX_LOOP_WORK:
             return True, True
         if not depth:
             # ``words`` may read more names by now, which can clear a loop that
@@ -5643,6 +5646,7 @@ class LoopPasses(object):
         shells = self.shells(loop)                # a `cd` in a deeper one is undone
         here, unknown, saved, ended, after = cwd, False, [], set(), False
         for k in range(first, last):
+            self.work += 1
             unknown = unknown or k - 1 in ended
             here, unknown = enter_shell(saved, scopes[k][0], here, unknown)
             unknown = unknown or self.runs_on(k, ended)

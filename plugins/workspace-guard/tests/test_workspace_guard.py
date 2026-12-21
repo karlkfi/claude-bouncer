@@ -6074,6 +6074,17 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
         self.assertEqual("deny", self._decision(
             nested(guard.MAX_LOOP_NESTING + 10)))
 
+    def test_the_work_a_string_can_ask_for_is_bounded(self):
+        # No answer is reused between these loops, so the work grows as a cube.
+        root = sh(self.workspace)
+
+        def cubic(n):
+            return ("for i in 1 2; do cd %s/sub; break; " % root * n
+                    + "cd %s; done; " % root * n
+                    + "cd %s; for i in 1 2; do cat x; done" % root)
+        self.assertEqual("allow", self._decision(cubic(5)))
+        self.assertEqual("deny", self._decision(cubic(45)))
+
     def test_a_relative_cd_from_an_unknown_cwd_stays_unknown(self):
         for cmd in ("cd \"$Q\"; cd sub; cat x",
                     "cd \"$Q\"; cd sub; echo \"$(cat x)\""):
