@@ -131,6 +131,7 @@ from bouncer_parse import (                                   # noqa: E402
 )
 from bouncer_grants import load_grants, record_grants         # noqa: E402
 from bouncer_session import claude_tmp_root, is_session_tmp_path  # noqa: E402
+from bouncer_stdin import shell_stdin_as_c  # noqa: E402
 from bouncer_wrappers import WRAPPER_VALUE_OPTS as _VALUE_OPTS, wrapper_option  # noqa: E402
 
 # Branch names protected no matter what the environment says. Configuration only
@@ -3857,7 +3858,7 @@ def judged_body(body, env, seg_cwd, cwd, head_base, ctx, depth):
     body never grants an allow."""
     if seg_cwd is not None:
         head_base = seg_cwd
-    text = strip_heredocs(body)
+    text = strip_heredocs(shell_stdin_as_c(body))
     masked, funsubs = mask_funsubs(text)
     try:
         tokens = tokenize(masked)
@@ -4091,7 +4092,7 @@ def main():
         # Drop heredoc bodies before lexing so their (data) contents aren't
         # parsed as command segments — a large heredoc would otherwise split
         # into foreign segments and defer an all-git chain (see strip_heredocs).
-        cmd = strip_heredocs(cmd)
+        cmd = strip_heredocs(shell_stdin_as_c(cmd))
         # The segments read each funsub as one word, so the cwd walk can
         # follow it; the raw tokens still show it to `has_shell_substitution`.
         masked, funsubs = mask_funsubs(cmd)

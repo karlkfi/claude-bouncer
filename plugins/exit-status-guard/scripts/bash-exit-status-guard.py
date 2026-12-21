@@ -52,6 +52,7 @@ from bouncer_parse import (                                    # noqa: E402
     note_discarded_writes, split_operator_runs, strip_comments,
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords,
 )
+from bouncer_stdin import shell_stdin_as_c  # noqa: E402
 from bouncer_wrappers import WRAPPER_VALUE_OPTS, wrapper_option  # noqa: E402
 
 # --- Ported from claude-workspace-guard (scripts/bash-workspace-guard.py) ----
@@ -211,7 +212,8 @@ def tokenize(cmd):
     expanded = []
     # Heredoc bodies go first so an unbalanced quote inside one cannot throw off
     # strip_comments' own quote tracking for the rest of the command.
-    cleaned = strip_comments(strip_heredoc_bodies(cmd, expanded))
+    cleaned = strip_comments(
+        strip_heredoc_bodies(shell_stdin_as_c(cmd), expanded))
     try:
         # `\n` is made a punctuation char so a newline command boundary surfaces
         # as a token; it is otherwise eaten as whitespace, merging the commands

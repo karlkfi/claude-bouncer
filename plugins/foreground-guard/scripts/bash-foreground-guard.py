@@ -105,6 +105,7 @@ from bouncer_parse import (                                    # noqa: E402
     is_assignment, note_discarded_writes, split_assignment, strip_comments,
     split_operator_runs, strip_heredoc_bodies,
 )
+from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
 from bouncer_wrappers import (                                 # noqa: E402
     WRAPPER_GRAMMAR, WRAPPER_VALUE_OPTS, wrapper_option)
 
@@ -889,6 +890,7 @@ def analyze_class_a(raw, cfg, depth=0, piped=False):
     state = {'override': None, 'slept': False}
     if depth > 3:
         return findings, None, False
+    raw = shell_stdin_as_c(raw)
 
     expanded = []
     raw, bodies, marker_re = mask_substitutions(
@@ -1111,6 +1113,7 @@ def simple_commands(raw, depth=0):
     the string does not tokenize — the caller defers rather than guess."""
     if depth > 3:
         return []
+    raw = shell_stdin_as_c(raw)
     expanded = []
     masked, bodies, marker_re = mask_substitutions(
         strip_heredoc_bodies(raw, expanded), raw)

@@ -86,6 +86,7 @@ from bouncer_parse import (                                    # noqa: E402
     split_assignment, strip_comments, strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_grants import grants_path, load_grants, record_grants  # noqa: E402
+from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
 from bouncer_wrappers import (                                 # noqa: E402
     WRAPPER_GRAMMAR, WRAPPER_VALUE_OPTS, wrapper_option)
 import time
@@ -469,7 +470,8 @@ def _tokenize(raw, depth=0):
     Returns None on unbalanced quotes (caller defers: fail-open on parse
     errors)."""
     expanded, unterminated, deep = [], [], []
-    raw = _strip_comments(strip_heredoc_bodies(raw, expanded, unterminated))
+    raw = _strip_comments(strip_heredoc_bodies(
+        shell_stdin_as_c(raw), expanded, unterminated))
     spans = []
     bodies = command_substitutions(raw, spans=spans)[:_SUBST_MAX]
     sentinels = _subst_sentinels(raw)
