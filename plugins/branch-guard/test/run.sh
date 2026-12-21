@@ -3626,9 +3626,27 @@ for x in 'mkdir -p "$((S=5))"' 'rm -f "$[S=6]"' 'ls ${A[S=7]}' 'ls "${T:0:S=1}"'
          'printf "$F" S' 'unset S' 'read -r S </dev/null' 'export S=x' 'eval S=x' '. ./env.sh' 'S+=x' \
          'f() { S=x; }; f' '{ S=x; }' 'for S in x; do :; done' 'S="$(date)"' 'true && S=x' 'S=x || true' \
          'IFS=/' 'mkcd x' 'let S=5' 'git log -n "$((S=1))"' "printf -- '%n' S" '((S=5))' 'S=(x)' \
-         'rm() { S=x; }; rm' '(S=x)' 'echo "\$S"'; do
+         'rm() { S=x; }; rm' '(S=x)' 'echo "\$S"' \
+         '((T=S=5))' 'echo x {S[0]}>/dev/null' 'echo ${?:S=1}' 'echo ${#:S=1}' 'echo ${-:S=0}' 'echo ${T@P}' \
+         'printf {-v,S,x}' 'printf {-v,"S",x}' $'printf \\\n-v S x' "printf \$X'-v' S x" 'printf [-]v S x' \
+         $'echo $\\\n{A[S=5]}'; do
   check "[cd-cross] feature: S=<itself>; $x; cd \"\$S\" -> ask" ask \
     "$(decision_for "$(bash_payload "$CROSS_F; $x; cd \"\$S\" && git commit -m x")" "$WRAP")"
+done
+for x in 'printf "{%s}\n" x' "printf '\$S'" 'echo "${T:-x}${T%/*}${#T}${T[0]}${T:0:7}${T@Q}${?}${#}"'; do
+  check "[cd-cross] feature: S=<itself>; $x; cd \"\$S\" -> allow" allow \
+    "$(decision_for "$(bash_payload "$CROSS_F; $x; cd \"\$S\" && git commit -m x")" "$WRAP")"
+done
+#      A quote or an escape inside a reference makes it another one or none, and
+#      the lexer joins what it split: `$"S"` is the word `S`, and `$S"x"` is `$S`
+#      with an `x` after it.
+for t in '$"S"' '$\S' '"$"S' '$""S' '$"{S}"' '\$S' '"\$S"' '$T"S"' '$T\S'; do
+  check "[cd-cross] main: S=<feature>; cd $t -> ask" ask \
+    "$(decision_for "$(bash_payload "$CROSS_F; TS=\$S; ls; cd $t; git commit -m x")" "$WRAP_MAIN")"
+done
+for t in '"$S"' '${S}""' '"$S"/.' '"$S/"."/"'; do
+  check "[cd-cross] main: S=<feature>; cd $t -> none" none \
+    "$(decision_for "$(bash_payload "$CROSS_F; TS=\$S; ls; cd $t; git commit -m x")" "$WRAP_MAIN")"
 done
 
 #     29i. A `cd` the hook can't follow leaves the branch unread, as a repository
@@ -3637,13 +3655,21 @@ done
 #     through from a feature branch wherever `$X` pointed.
 for c in 'cd "$X"' 'cd -' 'cd' 'cd "$(dirname "$X")"' 'cd ~nobody/x' '{ cd "$X"; }' 'cd "$X" || exit' \
          'if true; then cd "$X"; fi' 'cd "$X"; cd sub'; do
-  for g in 'git commit -m x' 'git merge y' 'git push' 'echo "$(git commit -m x)"' "sh -c 'git commit -m x'"; do
+  for g in 'git commit -m x' 'git merge y' 'git push' 'git branch -m y' 'echo "$(git commit -m x)"' "sh -c 'git commit -m x'"; do
     check "[unfollowed] feature: $c; $g -> ask" ask \
       "$(decision_for "$(bash_payload "$c; $g")" "$WRAP")"
   done
 done
 check "[unfollowed] feature: sh -c 'cd \"\$X\" && git commit' -> ask" ask \
   "$(decision_for "$(bash_payload "sh -c 'cd \"\$X\" && git commit -m x'")" "$WRAP")"
+#      `-m <new>` renames the branch checked out, so it is one of them; `-m <old>
+#      <new>` names its own, and a detached HEAD has none to rename.
+for c in 'cd - && git branch --move y' 'git -C "$X" branch -m y'; do
+  check "[unfollowed] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$WRAP_MAIN")"
+done
+for c in 'cd "$X" && git branch -m z y' 'cd new && git branch -m y' 'cd "$X" && git branch -c y'; do
+  check "[unfollowed] feature: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$WRAP")"
+done
 check_text "[unfollowed] the ask says the repository can't be named" has "can't name" \
   "$(reason_for "$(bash_payload 'cd "$X" && git commit -m x')" "$WRAP")"
 check "[unfollowed][dontAsk] cd \"\$X\" && git commit -> deny" deny \
@@ -3677,7 +3703,12 @@ for c in 'cd ~' 'cd ~/.' 'cd ~ && cd .'; do
   check "[tilde] HOME=<itself>, feature: $c; git commit -> allow" allow \
     "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP" HOME="$(nat "$WRAP")")"
 done
-for c in 'cd "~"' "cd '~/.'" 'cd \~' 'cd ~"/."' 'HOME=/x; cd ~' 'unset HOME; cd ~'; do
+for c in 'cd ~/"."' "cd ~/'.'" 'T=.; cd ~/$T'; do
+  check "[tilde] HOME=<itself>, main: $c; git commit -> none" none \
+    "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP_MAIN" HOME="$(nat "$WRAP")")"
+done
+for c in 'cd "~"' "cd '~/.'" 'cd \~' 'cd ~"/."' 'cd ~\/.' 'cd ~""/.' 'T=/.; cd ~$T' 'T=.; cd "~/$T"' \
+         'HOME=/x; cd ~' 'unset HOME; cd ~'; do
   check "[tilde] HOME=<itself>, feature: $c; git commit -> ask" ask \
     "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP" HOME="$(nat "$WRAP")")"
 done

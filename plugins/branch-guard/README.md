@@ -102,7 +102,7 @@ The table below assumes the worktree is on a feature branch (`claude/x`) under t
 | `git commit -m "fix"` *(on `main`)* | **ask** |
 | `echo "$(git commit -m x)"` / ``echo `git commit -m x` `` / `echo "${ git commit -m x; }"` *(on `main`: a command substitution's body, quoted or not)* | **ask** |
 | `cat <(git commit -m x)` / `tee >(git commit -m x)` *(on `main`: an unquoted process substitution's body)* | **ask** |
-| `git --git-dir=../x/.git commit` / `GIT_DIR=../x/.git git merge y` / `git -C "$X" push` *(any branch: a commit, merge, rebase, pull or push into a repository the hook can't name, whose branch it can't read)* | **ask** |
+| `git --git-dir=../x/.git commit` / `GIT_DIR=../x/.git git merge y` / `git -C "$X" push` / `git -C "$X" branch -m new` *(any branch: a commit, merge, rebase, pull, push or rename of the current branch in a repository the hook can't name, whose branch it can't read)* | **ask** |
 | `cd "$X" && git commit` / `cd - && git push` *(any branch: the same, after a `cd` whose target only the shell can compute; name the directory literally and it is judged where it lands)* | **ask** |
 | editing a file whose repo is on `main` *(Edit/Write/MultiEdit/NotebookEdit)* | **ask** |
 | editing a symlink in a gitignored dir that points at a tracked file, on `main` *(the write lands on branch contents)* | **ask** |
@@ -254,7 +254,7 @@ The match is **structural**: the command inside the substitution must tokenize t
 A non-git segment still can't ride along beside one, so `ls "$(pwd)" && git status` keeps deferring — the registry lifts the substitution guard, not the segment.
 
 A fourth relaxation covers the habit sessions here lead with most: a `cd` before the real command.
-A `cd` counts as recognized-safe when its target is a literal path — no `$VAR`, no other `$(…)`, no glob or `~`, and neither a bare `cd` nor `cd -` — **and** resolves into the same worktree the command is already being judged against, compared by `git rev-parse --show-toplevel`.
+A `cd` counts as recognized-safe when its target is a literal path or an unquoted `~/…` — no `$VAR`, no other `$(…)`, no glob or `~user`, and neither a bare `cd` nor `cd -` — **and** resolves into the same worktree the command is already being judged against, compared by `git rev-parse --show-toplevel`.
 A target opening with a double-quoted `$(git rev-parse --show-toplevel)` or `$(pwd)` counts as literal, because the hook computes the directory it prints, the way bash would; single-quoted, escaped or unquoted it does not.
 So `cd . && git status`, `cd <this worktree>/sub && git status` and `cd "$(git rev-parse --show-toplevel)" && git status` auto-approve, and `cd "$(git rev-parse --show-toplevel)/../main-checkout" && git commit` is judged on that checkout's branch.
 

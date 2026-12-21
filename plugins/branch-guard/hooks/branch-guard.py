@@ -634,12 +634,14 @@ VARIABLE_KEEPERS = frozenset({
 # A `printf` format that stores into the variable an argument names.
 PRINTF_N_RE = re.compile(r"%[-+ #0-9.*'hlLjzt]*n")
 # An expansion that can set a variable, which bash does in the shell itself
-# whatever program the word is for: arithmetic, in `$(( ))` or in a subscript
-# or substring offset that is not a plain number, `${N:=x}`, a funsub, `${!N}`,
-# and `{N}>file`.
+# whatever program the word is for: arithmetic, `{N}>file`, and every `${…}`
+# but the forms listed here as setting none. Those are a plain `${N}`,
+# `${#N}` or `${N[0]}`, a default, an alternative, a trim, a replacement, a
+# case change, a substring at plain numbers, and each `@` operator but `@P`.
 ASSIGNING_RE = re.compile(
-    r'\$\(\(|\$\[|\$\{[\s|(!]|\{[A-Za-z_]\w*\}[<>]'
-    r'|\$\{#?[\w@*]+(?:\[(?![\d@*]+\]\})|:?=|:(?![-?+]|\d+(?::\d+)?\}))')
+    r'\(\(|\$\[|\{[A-Za-z_]\w*(?:\[[^\n]*?\])?\}[<>]'
+    r'|\$\{(?!#?(?:\w+|[@*#?$!-])(?:\[[\d@*]+\])?'
+    r'(?:\}|:?[-+?]|[#%/^,]|:\d+(?::\d+)?\}|@[AEKLQUaku]\}))')
 # The name after an escaped `$`, and an escaped `$(` opening one of
 # CD_SUBSTITUTIONS. The lexer drops the backslash, so either reads afterwards
 # as the expansion it is not.
@@ -1684,11 +1686,12 @@ def is_cd_substitution(inner):
 
 def cd_target(token, cwd):
     """A `cd` operand as `cd_substitution` computes it, with a leading `~` or
-    `~/` replaced by the home directory. bash expands that only where no part
-    of the word is quoted. One in a command that names HOME any other way than
-    by reading it, or that holds an escaped `~`, is left unread."""
-    if token.split('/', 1)[0] == '~' and not getattr(token, 'quotes', None) \
-            and '\\~' not in _bash_command \
+    `~/` replaced by the home directory. bash expands that only where neither
+    character is quoted. One in a command that names HOME any other way than
+    by reading it is left unread."""
+    quoted_from = getattr(token, 'quoted_from', None)
+    if token.split('/', 1)[0] == '~' \
+            and (quoted_from is None or quoted_from > 1) \
             and not re.search(r'(?<![$\w{])HOME\b', _bash_command):
         return (os.environ.get('HOME') or '~') + token[1:]
     return cd_substitution(token, cwd)
@@ -2068,11 +2071,20 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
 def expand_bound(tok, values):
     """`tok` with each `$NAME`/`${NAME}` that `values` holds replaced by its
     value. A word with any single-quoted part is left alone: inside one `$` is
-    a literal, and posix shlex has already stripped the quotes that said so."""
-    if not values or '$' not in tok or "'" in getattr(tok, 'quotes', ()):
+    a literal, and posix shlex has already stripped the quotes that said so.
+    So is a reference that a quote or an escape splits, since bash reads none
+    in `$"S"` and `$S` alone in `$S"x"`, and so is `~$NAME`, which would come
+    out as a `~/` bash never expands."""
+    if not values or '$' not in tok or "'" in getattr(tok, 'quotes', ()) \
+            or tok.startswith('~') and tok[1:2] != '/':
         return tok
-    out = VAR_REF_RE.sub(lambda m: values.get(m.group(1) or m.group(2),
-                                              m.group(0)), tok)
+    cuts = {p for a, b, _ in getattr(tok, 'quoted_runs', ()) for p in (a, b)}
+
+    def value(m):
+        whole = not any(m.start() < p < m.end() for p in cuts)
+        return (values if whole else {}).get(m.group(1) or m.group(2), m.group(0))
+
+    out = VAR_REF_RE.sub(value, tok)
     if out == tok:
         return tok
     word = QuotedStr(out)
@@ -2112,14 +2124,21 @@ def bind_assignments(seg, values, sure, escaped=frozenset()):
 
 def keeps_variables(seg):
     """True for a segment that runs one of VARIABLE_KEEPERS. `printf -v NAME`
-    and a `%n` set a variable, and so may a format the shell computes."""
+    and a `%n` set a variable, and so may a format the shell computes or a
+    brace or glob expands to several words. An escaped newline is no part of
+    the word, though the lexer keeps it."""
     prog = seg[0].rsplit('/', 1)[-1] if seg else ''
     if prog != 'printf':
         return prog in VARIABLE_KEEPERS
-    fmt = (seg[2:3] if seg[1:2] == ['--'] else seg[1:2]) or ['']
-    computed = getattr(fmt[0], 'quotes', None) != {"'"} and set(fmt[0]) & {'$', '`'}
-    return not (computed or PRINTF_N_RE.search(fmt[0])
-                or seg[1:2] != ['--'] and fmt[0].startswith('-'))
+    dashed = seg[1:2] == ['--']
+    fmt = (seg[2:3] if dashed else seg[1:2]) or ['']
+    runs = getattr(fmt[0], 'quoted_runs', ())
+    for i, c in enumerate(fmt[0]):
+        how = next((q for a, b, q in runs if a <= i < b), None)
+        if c in '$`' and how not in ("'", '\\') or c in '{*?[' and how is None:
+            return False
+    return not (PRINTF_N_RE.search(fmt[0])
+                or not dashed and fmt[0].lstrip('\n').startswith('-'))
 
 
 def bind_literal_vars(cmd, segments, tail):
@@ -2141,9 +2160,9 @@ def bind_literal_vars(cmd, segments, tail):
     needed it, because the `benign` would otherwise let an arm read `$B` as an
     opaque name: `B=main; git branch -f "$B"` must be judged on `main`. A name
     that follows a `\\$` anywhere never binds, since the lexer cannot say which
-    `$` it escaped, and an expansion that can assign stops the walk, since the
-    shell runs it whichever command holds it."""
-    if ASSIGNING_RE.search(cmd):
+    `$` it escaped inside double quotes, and an expansion that can assign stops
+    the walk, since the shell runs it whichever command holds it."""
+    if ASSIGNING_RE.search(cmd.replace('\\\n', '')):
         return segments, frozenset()
     flat, apart = compound_layout(segments, tail)
     out, values, bound, depth = list(segments), {}, set(), 0
@@ -2769,6 +2788,9 @@ def classify_branch(flags, short, pos, current, cwd, probe):
     for name, reason in protected_targets(delete, move, copy, force, pos, current):
         if is_protected(name):
             return ('ask-shared', reason)
+    # `-m <new>` renames whichever branch is checked out.
+    if move and len(pos) == 1 and current is None and not probe:
+        return ('ask', UNNAMED_REPO)
 
     # Recoverable, per form. Everything below may assume no target is shared.
     if delete:
