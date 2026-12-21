@@ -105,8 +105,8 @@ This is the only fail mode that doesn't surprise the user:
 - Defer is net-neutral: the user is no worse off than without the hook.
 
 **That last point is weaker than it reads, and the difference is measured.** Defer hands control back to the permission system, so it is protective only where that system would stop something.
-In `auto`, `acceptEdits`, and `bypassPermissions` a deferred command simply runs — so every "the hook declines to vouch, so it defers" mechanism in this plugin is inert in exactly the modes that pre-approve the most.
-"No worse off than without the hook" is true; in a pre-approving mode it means unprotected.
+In `bypassPermissions` a deferred command simply runs, and in `auto` and `acceptEdits` it runs unless the classifier refuses it or it is off that mode's list — so every "the hook declines to vouch, so it defers" mechanism in this plugin is weakest in exactly the modes that pre-approve the most.
+"No worse off than without the hook" is true; in a pre-approving mode it means protected only by what that mode still checks.
 See [`permission-modes.md`](permission-modes.md) for the full matrix, and treat it as a precondition when choosing any decision.
 
 This is the asymmetry behind the "secure by default" principle the plugin holds itself to: adding friction is cheap, removing it requires sign-off.
@@ -241,7 +241,7 @@ And locality is decided exactly as `shell_c_bodies` decides it: `kubectl exec p 
 Both are the same lesson as the `ps` correction above — key the rule on the thing that produces the hazard, and be precise about whose disk a path names.
 
 A suppression is only as good as what it falls back to, and Q74 is where that was cashed.
-Withholding `allow` hands the string to the operator's own rules, which prompt in `manual`, `dontAsk` and `plan` and pre-approve in `auto`, `acceptEdits` and `bypassPermissions` — so in exactly the three modes a defer runs, the suppression above achieved nothing.
+Withholding `allow` hands the string to the operator's own rules, which prompt in `manual`, `dontAsk` and `plan` and pre-approve in `auto`, `acceptEdits` and `bypassPermissions` — so in exactly the three modes where a defer can run, the suppression above added no check of its own.
 The two suppressions naming a construct this guard already judges now escalate there instead (`ask` where a person is at the prompt, `deny` under `bypassPermissions`, which has none; Q310 later made the wrapper and kill signals deny in all three, since their refusal carries the rewrite, and the `sh -c` signal followed once the split was seen to be its rewrite too).
 The interpreter suppression does not, by default, and the split is a cost reading rather than a taste: replaying 89,133 commands from local transcripts on 2026-09-09, 4,243 carry a withheld `allow` and 4,160 of them are the interpreter signal — 4.67% of every command against 0.09% for the other two.
 Guarding an interpreter is a non-goal below, and a bare `python3 -c` runs unprompted in every mode, so escalating that signal would fire only where such code happens to share a string with a guarded command.

@@ -53,7 +53,7 @@ The hook produces one of four outcomes:
   `allow` reasons stay bare: they reach neither a prompt nor the agent.
 - **defer** — the hook stays silent; your normal permission settings apply.
   That is protection only where those settings prompt.
-  In `auto`, `acceptEdits` and `bypassPermissions` they pre-approve, so a defer runs — which is why a silence the hook chose *because it could not read the command* escalates in those three instead (see [Suppression escalation](#suppression-escalation-in-pre-approving-modes)).
+  In `bypassPermissions` nothing else checks a deferred command, in `acceptEdits` a list of commands is pre-approved, and in `auto` the classifier decides, so a defer can run in all three — which is why a silence the hook chose *because it could not read the command* escalates in those three instead (see [Suppression escalation](#suppression-escalation-in-pre-approving-modes)).
 
 Guarded commands: `grep` (and `egrep`, `fgrep`), `rg`, `sed` (and `gsed`), `awk` (and `gawk`, `mawk`), `jq`, `yq`, `cat`, `head`, `tail`, `sort`, `wc`, `diff`, `file`, `hexdump`, `cut`, `base64` (whose BSD `-o OUT` is treated as a write, like `sort -o`), `uniq`, `xxd` (whose optional second positional is an *output* file and is treated as a write), plus the cat-shape readers `less`, `more`, `tac`, `rev`, `nl`, `od`, `strings`, `cmp`, and `zcat`/`gzcat`/`bzcat`/`xzcat`.
 On the write side: `cp`, `mv`, `tee`, `rm`, `unlink`, `ln` (both its source and the link it creates), `dd`, and `mktemp` (whose default location is host temp — see below).
@@ -1112,7 +1112,7 @@ The `PowerShell` tool's denies name only the environment route: the Bash handler
 The hook has two ways of saying nothing, and only one of them means it found nothing to catch.
 The other is that it read a construct it admits it cannot parse — an `sh -c` body under a container or remote wrapper, a kill it could not scope to this workspace, interpreter code — and **withheld** the `allow` it would otherwise have given the string.
 Withholding hands the question to your own permission rules, which is protection in `manual`, `dontAsk` and `plan`, where those rules prompt.
-In `auto`, `acceptEdits` and `bypassPermissions` they pre-approve, so the command simply runs (see [`docs/permission-modes.md`](docs/permission-modes.md)).
+In `auto`, `acceptEdits` and `bypassPermissions` the command can run: only `auto`'s classifier, or a prompt for a command off `acceptEdits`' list, stands in its way (see [`docs/permission-modes.md`](docs/permission-modes.md)).
 
 In those three modes the hook now puts the decision back.
 The verdict turns on whether the refusal can carry a rewrite the agent applies itself:
@@ -1208,7 +1208,7 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
   The script is found by reading each interpreter's own options, so `bash -o errexit <path>` and `python3 -W ignore <path>` check `<path>` rather than the option's argument, and an option the hook does not know makes every later word a checked read and withholds the `allow`.
   Installed extension code is read-exempt (see [Allowed read prefixes](#allowed-read-prefixes)), which is what keeps a hook launching its own script quiet.
   Separately, interpreter code suppresses the blanket `allow` a clean guarded command in the same string would otherwise earn, so the hook never vouches for code it cannot read.
-  Note the asymmetry: the path check produces a real decision that blocks in every permission mode, while the suppression only withholds `allow` and so protects nothing under `auto`, `acceptEdits`, or `bypassPermissions` — see [`docs/permission-modes.md`](docs/permission-modes.md).
+  Note the asymmetry: the path check produces a real decision that blocks in every permission mode, while the suppression only withholds `allow`, which protects nothing under `bypassPermissions` and leaves the call to that mode's own checks under `auto` and `acceptEdits` — see [`docs/permission-modes.md`](docs/permission-modes.md).
   An in-workspace script vouches only when nothing in the string writes it; the writes counted are the ones the hook reads anyway — redirect targets and the write operands of guarded commands, in any order and inside `$(…)` or `sh -c` bodies, with a write to a directory covering every script under it.
   Residuals, all erring toward silence: inline code (`python3 -c`, `python3 -m`, a heredoc) carries no path to check; a write by a command the hook does not guard (`curl -o t.sh`, `git checkout`, `tar x`) is not seen, so `cat README.md; curl -o t.sh URL; bash t.sh` still allows; and the PowerShell tool does not apply the same-string write check.
 - A leading `~`/`~/…` is expanded to your home directory (bash does this deterministically), so a home path inside the root is allowed.
@@ -1279,8 +1279,8 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
   Under `--dangerously-skip-permissions` (`bypassPermissions`) the hook emits `deny` rather than `ask` for outside-workspace paths: equally blocking, but the agent receives the reason and can recover instead of stalling.
   See [Configuration](#configuration).
 - **How much the hook protects you depends on your permission mode.** No mode auto-approves an `ask` or a `deny`, so neither runs on the hook's decision alone.
-  But a *deferred* command — one the hook declines to judge — runs silently under `auto`, `acceptEdits`, and `bypassPermissions`, and is blocked only under `manual`, `dontAsk`, and `plan`.
-  So the mechanisms that work by declining to vouch (the suppressions described in step 16) add protection only in the latter group; in a pre-approving mode they hand the decision back to rules that already said yes.
+  But a *deferred* command — one the hook declines to judge — runs silently under `bypassPermissions`, runs under `auto` unless the classifier refuses it and under `acceptEdits` when it is on that mode's list, and is always blocked only under `manual`, `dontAsk`, and `plan`.
+  So the mechanisms that work by declining to vouch (the suppressions described in step 16) reliably protect only in the latter group; in the other three modes they leave the decision to whatever that mode still checks.
   The measured matrix, and which decision is the right one per mode, are in [`docs/permission-modes.md`](docs/permission-modes.md).
 - The host-temp `deny` covers guarded-command file arguments, redirect targets from any command (`go test > /tmp/log`), a `cd` into host temp followed by a relative write, `mktemp` (its default location is host temp), and — as of the substitution recursion (step 14) — guarded commands inside `"$(…)"`/backtick bodies (`echo "$(mktemp -d)"`, `` x=`mktemp` ``).
   A literal inline `TMPDIR=<dir>` prefix is honored for `mktemp`'s default location (`TMPDIR=./scratch mktemp` → allow; a `$`-bearing value can't be trusted and degrades to the host-temp default), and combined `mktemp` short flags (`-dp DIR`) are decoded precisely (`-d -p DIR`).
