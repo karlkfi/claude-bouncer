@@ -136,7 +136,7 @@ def pulumi_workspace_path(home, cwd, name, ext=".yaml", pulumi_home=None):
 
 
 def run_hook(command, home=None, env_extra=None, cwd=None,
-             permission_mode=None, payload=None):
+             permission_mode=None, payload=None, timeout=30):
     """Invoke the hook as a subprocess; return the decision string or None
     (defer). Uses a minimal, controlled environment so the developer's real
     kubeconfig / cloud configs can never leak into a test verdict."""
@@ -158,7 +158,7 @@ def run_hook(command, home=None, env_extra=None, cwd=None,
     r = subprocess.run(
         [sys.executable, str(SCRIPT)],
         input=json.dumps(payload) if isinstance(payload, dict) else payload,
-        capture_output=True, text=True, env=env, cwd=home, timeout=30)
+        capture_output=True, text=True, env=env, cwd=home, timeout=timeout)
     if r.returncode != 0:
         raise AssertionError("hook crashed: %s" % r.stderr)
     if not r.stdout.strip():
@@ -4631,6 +4631,37 @@ class SpecialCaseTests(unittest.TestCase):
                 self.assertEqual(run_hook(cmd, home=home)[0], "ask")
         self.assertIsNone(run_hook("C=kind-ci; export D=$C; " + d,
                                    home=home)[0])
+
+    def test_a_source_behind_a_list_operator_does_not_stall(self):
+        # Each inherited name has two readings after `x && . f`. Building every
+        # combination took 173s with a session's 74 variables (Q460).
+        home = make_home(kubeconfig=KUBECONFIG_PROD)
+        many = {"V%d" % i: "x" for i in range(80)}
+        for op in ("&&", "||"):
+            for src in (". f", "source f"):
+                for sep in ("; ", "\n"):
+                    head = "x %s %s%s" % (op, src, sep)
+                    with self.subTest(head=head):
+                        self.assertIsNone(run_hook(
+                            head + "echo done", home=home, env_extra=many,
+                            timeout=10)[0])
+                        self.assertEqual(run_hook(
+                            head + "kubectl --context gke_acme_prod-us "
+                            "delete ns x", home=home, env_extra=many,
+                            timeout=10)[0], "deny")
+
+    def test_the_readings_cap_is_unchanged(self):
+        # Nine combinations are judged and ten are not.
+        def env(*sizes):
+            return {"N%d" % i: guard.Readings.of("a", {"b%d" % j
+                                                     for j in range(n - 1)})
+                    for i, n in enumerate(sizes)}
+        for sizes, want in (((9,), 8), ((3, 3), 8), ((2, 2, 2), 7),
+                            ((10,), None), ((2, 5), None), ((2,) * 10, None)):
+            with self.subTest(sizes=sizes):
+                e = env(*sizes)
+                got = guard._alternatives(e, sorted(e))
+                self.assertEqual(None if got is None else len(got), want)
 
     def test_a_function_body_is_judged_again_where_it_is_called(self):
         # The call's prefix, and a value assigned after the definition, are

@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-python-hook.cmd\" bash-workspace-guard.py",
-            "timeout": 10000
+            "timeout": 60
           }
         ]
       },
@@ -17,7 +17,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-python-hook.cmd\" bash-workspace-guard.py",
-            "timeout": 10000
+            "timeout": 60
           }
         ]
       },
@@ -27,7 +27,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-python-hook.cmd\" bash-workspace-guard.py",
-            "timeout": 10000
+            "timeout": 60
           }
         ]
       }
@@ -39,7 +39,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-python-hook.cmd\" bash-workspace-guard.py",
-            "timeout": 10000
+            "timeout": 60
           }
         ]
       },
@@ -49,7 +49,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-python-hook.cmd\" bash-workspace-guard.py",
-            "timeout": 10000
+            "timeout": 60
           }
         ]
       },
@@ -59,7 +59,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/run-python-hook.cmd\" bash-workspace-guard.py",
-            "timeout": 10000
+            "timeout": 60
           }
         ]
       }
