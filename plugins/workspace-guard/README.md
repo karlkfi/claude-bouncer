@@ -1209,6 +1209,7 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
 
 - **A runner this hook does not peel reads as a plain command past a substitution.** `ssh $(host) cat /outside/f`, `docker exec $(id) cat /outside/f`, `watch $(x) cat /outside/f`, `parallel $(x) cat /outside/f` and `busybox $(x) cat /outside/f` defer, the same answer each gets spelled without the substitution.
   The last three do read the local file.
+- **A command name bash builds at run time is not judged.** `$(echo rm) /outside/f` runs `rm`, and the hook sees only a name it cannot read. The word after an unquoted `$(…)` is judged, so `$(prefix) rm /outside/f` asks; after `"$(…)"`, a backtick substitution or a `$X`, it is not. A variable holding one literal word is read as that word, so `C=rm; $C /outside/f` asks; `C="rm -f"; $C /outside/f` does not.
 - **An interpreter's own file access is invisible to the hook.** `python3`, `node`, `perl`, `ruby` and friends are not guarded commands: a `PreToolUse` hook on the shell sees the command line, and whatever the interpreter then opens happens inside its own process.
   So `python3 -c 'open("/etc/passwd")'` is not checked against the boundary, and neither is any file a script it runs touches.
   This is the [documented threat model](docs/design.md) rather than an oversight — the plugin closes a granularity gap in *pre-approved file readers*, and it does not try to model every program that can open a file.

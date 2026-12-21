@@ -857,6 +857,7 @@ The categories are branch-guard's, so another guard's reasons show there as `oth
 - Auto-approval is only ever withheld, never granted, by the shell-construct check: a command carrying a command/process substitution (`` `…` ``, `$(…)`, `${ …; }`, `<(…)`/`>(…)`) or an unrecognized operator run **defers** instead of auto-approving, since those run code the classifier can't see.
   The one exception is a tiny hardcoded registry of provably pure, read-only substitutions (`$(git rev-parse --show-toplevel)`, `$(git branch --show-current)`, `$(pwd)`), matched structurally so nothing else rides in.
   It is a best-effort lexical check, not a sandbox — the filesystem boundary is workspace-guard's job, and a hard guarantee belongs in a git `pre-push` hook or server-side branch protection.
+- A command name bash builds at run time is not judged: `$(echo git) push origin main` runs `git`, and the guard sees only a name it cannot read. The word after an unquoted `$(…)` is judged, so `$(prefix) git push origin main` asks; after `"$(…)"`, a backtick substitution or a `$X`, it is not.
 - Command wrappers are read from a fixed list.
   One outside it (`xargs`, whose arguments arrive on stdin, or a site-specific launcher) hides the `git` behind it, and the command defers to the normal permission flow.
   A shell is read through its `-c` string and through a script written out on its stdin: a here-string, a heredoc, or a literal `echo` or `printf` piped in.

@@ -392,6 +392,7 @@ All failure directions follow from the guard's job:
 - `bash some-script.sh` is opaque: a poll loop inside a script file is not seen (same policy as the sibling guards — no file inspection).
 - Watch modes reached through uncovered wrappers or aliases (`k logs -f ...`) need an `extra_watch_patterns` entry.
 - Class B matches the command text as written; a slow command constructed at runtime (`make $TARGET`) won't match, and neither will one reached through a wrapper the segmenter doesn't peel.
+- A command name bash builds at run time is not judged: `$(echo sleep) 600` runs `sleep`, and the guard sees only a name it cannot read. A command behind one, as in `$(prefix) sleep 600`, is not judged either.
 - The guard cannot take the snapshot or arm the Monitor for you — it can only teach the fix and let the agent retry.
   Monitor is a Claude Code tool; on a surface that doesn't offer it the other two fixes still stand.
 - A `Monitor` call is never judged: it waits off the main thread, and the hook's matcher names it so Claude Code does not hand it over as `Bash`.
