@@ -98,6 +98,7 @@ Claude Code names the plugin in neither the permission prompt nor the error text
 | `ansible prod-db -m ping` (read-only module) | defer |
 | `echo done && kubectl --context prod-us delete ns x` | **deny** |
 | `bash -c 'kubectl --context prod-us delete ns x'` | **deny** |
+| `bash <<< 'kubectl --context prod-us delete ns x'` | **deny** |
 | `kubectl delete pod x` (ambient kind context, no `--context`) | **deny** (pin `--context`) |
 | `kubectl --kubeconfig /work/kc apply -f m.yaml` (that file's current-context is `kind-ci`) | defer |
 | `export KUBECONFIG=/work/kc; kubectl apply -f m.yaml` (same file) | defer |
@@ -402,6 +403,8 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
   Pinning the target with a flag — which the unpinned-mutation deny steers toward — is the real fix; the deny exists to force that choice before the command can run.
 - Command parsing is intentionally conservative: an operator inside a quoted string can split a segment and produce a spurious prompt (never a missed one).
   Heredoc bodies are the one exception, and only when the delimiter is **quoted** (`<<'EOF'`, `<<"EOF"`, `<<\EOF`): the shell expands nothing and runs nothing from such a body, so it is skipped — which is what lets a commit message or doc edit quote `helm upgrade` without being blocked.
+  A body that a shell reads as its script (`bash <<'EOF'`) does run, and is judged as a `-c` body is; so are a here-string and a literal `echo` or `printf` piped into a shell.
+  Any other pipe into a shell (`curl … | sh`) is not read.
   The skip needs the closing delimiter to actually appear; an unterminated heredoc, and any unquoted `<<EOF` (which does expand), keep their bodies under inspection.
 - Variable expansion covers simple `$VAR`/`${VAR}` references only.
   A target assembled with a `${VAR:-default}` operator, command substitution (`--context $(kubectl config current-context)`), or an indirection is left unexpanded and classified as its literal text — which errs toward a prompt, except in the corner case where that literal happens to contain a prod/nonprod word.

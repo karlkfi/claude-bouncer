@@ -216,6 +216,7 @@ The guard cannot always tell the two apart, so it judges the operand's value bes
 
 Everywhere else the splitter errs toward *more* segments to inspect: a crude split costs a spurious prompt, a missed one costs an outage.
 Quoted heredocs are the single exception, and only because the shell's own rule is unambiguous — a delimiter carrying any quoting (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) makes the body literal text on the command's stdin, with no expansion and no execution of any kind.
+(Where that command is a shell, the text is its script, and `shell_stdin_as_c` has made it a `-c` string before any body is removed.)
 There is no shell behavior for the guard to miss, so scanning the body can only produce false positives.
 
 Those false positives were not hypothetical: prose about infrastructure work quotes infrastructure commands.

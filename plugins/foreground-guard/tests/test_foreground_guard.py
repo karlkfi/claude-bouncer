@@ -725,6 +725,28 @@ class LoopAndSleepTests(unittest.TestCase):
         # In a quote that never closes, bash rejects it too.
         self.assertIsNone(run_hook('echo "%s \\' % d)[0])
 
+    def test_a_script_on_a_shells_stdin_is_judged(self):
+        # Each runs its script as `bash -c` would, and went unjudged (Q378).
+        d = "sleep 600"
+        for cmd in ("bash <<< '%s'" % d, 'sh <<< "%s"' % d,
+                    "bash <<'EOF'\n%s\nEOF\n" % d,
+                    "bash <<EOF\necho a\n%s\nEOF\n" % d,
+                    "echo '%s' | bash" % d,
+                    "printf '%%s\\n' '%s' | sh -s" % d,
+                    "A=1 env B=2 bash -s -- x <<< '%s'" % d,
+                    "x=$(bash <<< '%s')" % d,
+                    "bash -c \"bash <<< '%s'\"" % d,
+                    "bash <<'A'\nbash <<< '%s'\nA\n" % d):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd)[0], "deny")
+        # Not run by a shell, or a pipe whose text the guard cannot see.
+        for cmd in ("bash -n <<< '%s'" % d, "bash f.sh <<< '%s'" % d,
+                    "bash -c true <<< '%s'" % d,
+                    "echo 'bash <<< %s'" % d,
+                    "bash <<< 'true'", 'cat f | bash'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_hook(cmd)[0])
+
 
 # ---------------------------------------------------------------------------
 # Class A end-to-end: exemptions

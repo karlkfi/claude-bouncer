@@ -4067,6 +4067,30 @@ done
 #     In a quote that never closes, bash rejects it too.
 check "[trailing \\] on main: an unclosed quote ending in \\ -> none" none \
   "$(decision_for "$(bash_payload 'echo "git commit -m x \')" "$SUB")"
+
+# 34. A script fed to a shell on stdin (Q378). bash runs each as it would a
+#     `-c` body, and each deferred. The body is judged as a `-c` body is.
+for c in "bash <<< 'git commit -m x'" 'sh <<< "git commit -m x"' \
+         $'bash <<\'EOF\'\ngit commit -m x\nEOF\n' \
+         $'bash <<EOF\necho a\ngit commit -m x\nEOF\n' \
+         "echo 'git commit -m x' | bash" "printf '%s\n' 'git commit -m x' | sh -s" \
+         "A=1 env B=2 bash -s -- a <<< 'git commit -m x'" \
+         "x=\$(bash <<< 'git commit -m x')" "bash -c \"bash <<< 'git commit -m x'\"" \
+         "bash <<< 'cd $SUB_MAIN && git commit -m x'"; do
+  check "[sh stdin] on main: $c -> ask" ask \
+    "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+check "[sh stdin] feature: cd <main> && bash <<< commit -> ask" ask \
+  "$(decision_for "$(bash_payload "cd $SUB_MAIN && bash <<< 'git commit -m x'")" "$SUB.feat")"
+check "[sh stdin] feature: bash <<< commit -> none" none \
+  "$(decision_for "$(bash_payload "bash <<< 'git commit -m x'")" "$SUB.feat")"
+#     Not run by a shell, or a pipe whose text the guard cannot see.
+for c in "bash -n <<< 'git commit -m x'" "bash f.sh <<< 'git commit -m x'" \
+         "bash -c true <<< 'git commit -m x'" "echo 'bash <<< git commit -m x'" \
+         'cat f | bash'; do
+  check "[sh stdin] on main: $c -> none" none \
+    "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
 rm -rf "$SUB" "$SUB.feat"
 
 # The friction report's own suite, run here so every caller of this harness

@@ -96,6 +96,7 @@ The test suite drives every row through the hook; a row whose command cell is an
 | `sleep 30 && make build &` | defer (the `&` detaches the whole `&&` list) |
 | `sleep 300; ls &` | **deny** (the `&` detaches only `ls`) |
 | `bash -c 'while true; do sleep 5; done'` | **deny** (recursed) |
+| `bash <<< 'while true; do sleep 5; done'` | **deny** (a script on a shell's stdin, read as its `-c` form) |
 | `bash poll-forever.sh` | defer (script files stay opaque) |
 | `cat <<EOF` … `tail -f x` … `EOF` | defer (heredoc body is data) <!-- check: {"command": "cat <<EOF\ntail -f x\nEOF"} --> |
 | `X="$(gh run watch 456)"` | **deny** (the substitution runs first, quoted or not) |
@@ -236,6 +237,7 @@ These pass untouched, by design:
 - **A `FOREGROUND_GUARD_OVERRIDE=<reason>` prefix** — the agent asserting the wait is intended.
   See [the override](#the-override-escape-hatch).
 - **Heredoc bodies** are stripped before analysis — `tail -f` inside a document you're writing is data, not a command.
+  A body a shell reads as its script (`bash <<'EOF'`) is judged as a `-c` body is.
   A `$(...)` in a body whose delimiter is unquoted (`<<EOF`, not `<<'EOF'`) is the exception: bash runs it, so it is judged like any other command.
 
 ## Configuration
