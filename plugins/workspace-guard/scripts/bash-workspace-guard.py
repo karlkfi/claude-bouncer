@@ -2885,7 +2885,7 @@ def eval_body(tokens):
 
     `eval` joins its operands with spaces and runs the result in this shell,
     so the body is read the way a `-c` body is (Q399), expansions included.
-    What `eval "$X"` and `eval "$(…)"` print is Q279's.
+    The command `eval "$X"` or `eval "$(…)"` expands to gets no verdict.
     """
     if not tokens or tokens[0] != 'eval':
         return None
@@ -4855,12 +4855,14 @@ UNPARSED_CATS = frozenset({'expand', 'untracked', 'sedscript', 'sedexpand'})
 
 # Modes where a defer RUNS the command (`docs/permission-modes.md`). A
 # suppression — the hook withholding `allow` for a string it admits it cannot
-# read — hands the decision back to the operator's own permission rules, and in
-# these three those rules say yes. So the one class of string the guard has
-# DECLARED it cannot vouch for is the class it stays silent on, exactly where
-# silence runs. Named for the measured property rather than for the mode names:
-# `dontAsk` blocks a deferred command despite its name, and is deliberately not
-# in here. (Q74)
+# read — hands the decision back to the mode, and in these three the command can
+# run: `bypassPermissions` checks nothing more, `auto` runs what its classifier
+# does not refuse, and `acceptEdits` runs the commands on its list. So the one
+# class of string the guard has DECLARED it cannot vouch for is the class it
+# stays silent on, exactly where silence can run. Named for the measured
+# property rather than for the mode names: `dontAsk` refuses a command the
+# operator's rules do not already permit, despite its name, and is deliberately
+# not in here. (Q74)
 DEFER_RUNS_MODES = frozenset({'auto', 'acceptEdits', 'bypassPermissions'})
 
 # Modes where a clean string defers instead of allowing (Q407). An `allow`
@@ -5021,7 +5023,7 @@ def escalate_suppression(signal, mode, override=None, prefixable=True):
             ATTRIBUTION + lead + "This command mixes a guarded command with "
             "%s, so the hook will not vouch for the whole string. Withholding "
             "`allow` normally hands the question to your own permission rules; "
-            "in `%s` those pre-approve it, so the hook puts the decision back. "
+            "in `%s` it can still run, so the hook puts the decision back. "
             "%s%s" % (what, mode, fix, knob))
 
 
