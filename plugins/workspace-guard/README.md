@@ -133,6 +133,8 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `yq -o json /etc/hosts`              | **ask**  |
 | `wc --files0-from=/etc/list`         | **ask**  |
 | `cut -f1 /etc/passwd`                | **ask**  |
+| `grep -nf/etc/pats notes.md` · `grep -epat /etc/passwd` (value attached to a short flag) | **ask** |
+| `cp -rt ~/leaked .env` · `cp -rt/etc notes.md` (clustered `-r -t`) | **ask** |
 | `base64 /etc/hosts` · `base64 -i /etc/hosts` (BSD) | **ask** |
 | `diff --from-file=/etc/hosts in.txt` | **ask**  |
 | `mv .env ~/leaked`                   | **ask**  |
@@ -688,6 +690,7 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
 
    Lists with a non-literal item (a `$` the hook can't resolve, command substitution, or brace like `{a,b}` — brace-expanded by bash, so the literal string isn't a stand-in for the real paths), the `for VAR; do …` ("$@") form, the `for ((…))` arithmetic form, and a loop variable reassigned in the body all keep today's poison behavior.
 5. **Classify** each token using a per-command spec table that knows which flags take values (`grep -e PAT`), which flag-values are themselves files (`grep -f`, `jq --slurpfile`), and how many leading positionals are the program/pattern to skip.
+   A short flag's value is read attached or detached and at the end of a cluster, so `cp -rt/x f` and `cp -rt /x f` are judged like `cp -r -t /x f`.
    A `sed` script is read for the files it names itself: `w`/`W` and an `s` command's `w` flag write one and `r`/`R` read one, so `sed '/x/w ../leak' f` is judged like `cp f ../leak`.
    GNU and BSD sed disagree about which word is the script after `-i` or `-l` and about whether a `[…]` hides the delimiter, so the script and the operands are read every way and the files unioned.
    A double-quoted script is read with the literals the same command assigns substituted in, a loop variable's once per value.

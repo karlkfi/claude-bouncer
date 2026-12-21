@@ -886,6 +886,109 @@ class FilesInCommandTests(unittest.TestCase):
         # Short opts with `=` are not parsed as inline.
         self.assertEqual(guard.split_eq("-fx"), ("-fx", None))
 
+    # --- short options with the value attached or in a cluster (Q446) --------
+
+    def _files(self, *cases):
+        for cmd, want in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(guard.files_in_command(cmd.split()),
+                                 want.split())
+
+    def test_short_file_flag_value_attached(self):
+        self._files(
+            ("cp -t/x a", "/x a"),
+            ("cp -rt/x a", "/x a"),
+            ("mv -vt/x a", "/x a"),
+            ("grep -f/x a", "/x a"),
+            ("rg -nf/x a", "/x a"),
+            ("sed -nf/x a", "/x a"),
+            ("awk -F, -f/x a", "/x a"),
+            ("sort -uo/x a", "/x a"),
+            ("file -bf/x", "/x"),
+            ("hexdump -vf/x a", "/x a"),
+            ("base64 -Di/x -o/y", "/x /y"),
+        )
+
+    def test_short_file_flag_ending_a_cluster_takes_the_next_word(self):
+        self._files(
+            ("cp -rt /x a", "/x a"),
+            ("grep -nf /x a", "/x a"),
+            ("sed -nf /x a", "/x a"),
+            ("jq -rf /x a", "/x a"),
+            ("yq -rf /x a", "/x a"),
+            ("sort -uo /x a", "/x a"),
+        )
+
+    def test_attached_pattern_leaves_every_operand_a_file(self):
+        self._files(
+            ("grep -ex /x", "/x"),
+            ("grep -nex /x", "/x"),
+            ("grep -ne x /x", "/x"),
+            ("rg -nex /x", "/x"),
+            ("sed -nes/a/b/ /x", "/x"),
+        )
+
+    def test_clustered_value_is_not_an_operand(self):
+        self._files(
+            ("grep -nC 1 pat a", "a"),
+            ("tail -fn 5 a", "a"),
+            ("sort -ut / a", "a"),
+            ("diff -rx pat a b", "a b"),
+            ("cut -sd / -f1 a", "a"),
+            ("uniq -cf 1 in out", "in out"),
+        )
+
+    def test_attached_value_is_not_read_as_more_flags(self):
+        # Each value holds a letter that is a value-taking flag in its row, so
+        # reading on would swallow an operand or name a file nobody wrote.
+        self._files(
+            ("cp -S.t a /x", "a /x"),
+            ("cp -bS.t a /x", "a /x"),
+            ("sed -i.f p /x", "/x"),
+            ("sed -i.e p /x", "/x"),
+            ("sort -kot a", "a"),
+            ("cut -dc -f1 a", "a"),
+            ("awk -safe prog /x", "/x"),
+            ("file -Me /x", "/x"),
+            ("hexdump -Lalways /x", "/x"),
+            ("jq -Lf prog /x", "/x"),
+            ("yq -Lf prog /x", "/x"),
+            *(("gawk -%sF prog /x" % ch, "/x") for ch in "dDeEilLopW"),
+        )
+
+    def test_old_count_form_takes_no_value(self):
+        # `tail -3c f` prints f's last 3 bytes.
+        self._files(("tail -3c /x", "/x"), ("head -20c /x", "/x"),
+                    ("tail -5 /x", "/x"))
+
+    def test_expansion_in_a_short_word_ends_the_read(self):
+        # `$n` is a count there, not a `-n` that would take the file.
+        self._files(("tail -$n /x", "/x"), ("tail -${n}c /x", "/x"),
+                    ("head -{n,c} /x", "/x"))
+
+    def test_xxd_does_not_cluster(self):
+        self._files(("xxd -ps /x", "/x"), ("xxd -c16 in out", "in out"))
+
+    def test_clustered_sed_l_is_read_both_ways(self):
+        self._files(("sed -nl p /x", "/x"), ("sed -nl 5 p /x", "/x p"),
+                    ("gsed -nl 5 p /x", "/x"), ("sed -lf/x a", "/x a"))
+
+    def test_copy_into_reads_letters_not_the_value(self):
+        # The `T` of a path or a suffix is not `-T`.
+        self.assertEqual(guard.copy_into_operands(["cp", "-t/T", "a"]),
+                         (0, ["a"]))
+        self.assertEqual(guard.copy_into_operands(["cp", "-S.T", "a", "d"]),
+                         (1, ["a"]))
+        self.assertIsNone(guard.copy_into_operands(["cp", "-rT", "a", "d"]))
+
+    def test_ln_target_directory_attached(self):
+        for cmd in ("ln -t/x a", "ln -st/x a", "ln -st /x a"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(guard.ln_operands(cmd.split()),
+                                 (["a"], "/x", False))
+        self.assertEqual(guard.ln_operands("ln -sbS .t a b".split()),
+                         (["a"], "b", True))
+
 
 class StripEnvPrefixTests(unittest.TestCase):
     """POSIX command-prefix assignments are dropped before SPEC lookup (Q6)."""
@@ -3101,6 +3204,25 @@ class HookEndToEndTests(unittest.TestCase):
         # `-t DIR` names the destination; the positionals are all sources.
         self._decision("ln -s -t /q80-fake-dir in.txt", "ask")
         self._decision("ln -s -t ./sub /q80-fake-target", "ask")
+        self._decision("ln -st/q446-fake-dir in.txt", "ask")
+        self._decision("ln -st. in.txt", "allow")
+
+    def test_attached_and_clustered_short_values_are_judged(self):
+        # Q446: getopt reads `-f/x`, `-nf/x` and `-nf /x` as `-f /x`.
+        for cmd, want in (("grep -f/q446-fake pat in.txt", "ask"),
+                          ("grep -nf/q446-fake in.txt", "ask"),
+                          ("grep -nf /q446-fake in.txt", "ask"),
+                          ("grep -epat /q446-fake", "ask"),
+                          ("sed -es/a/b/ /q446-fake", "ask"),
+                          ("cp -rt/q446-fake in.txt", "ask"),
+                          ("cp -t../../q446-fake in.txt", "ask"),
+                          ("sort -uo/tmp/q446-fake in.txt", "deny"),
+                          ('grep -f"$X" in.txt', "deny"),
+                          ("cp -rt. in.txt", "allow"),
+                          ("grep -nfin.txt in.txt", "allow"),
+                          ("cut -sd / -f1 in.txt", "allow")):
+            with self.subTest(cmd=cmd):
+                self._decision(cmd, want)
 
     def test_ln_multi_source_form_is_checked(self):
         # 3+ positionals — classify_ln declines to stage this form, so before
