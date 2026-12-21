@@ -948,13 +948,60 @@ class FilesInCommandTests(unittest.TestCase):
             ("sed -i.e p /x", "/x"),
             ("sort -kot a", "a"),
             ("cut -dc -f1 a", "a"),
+            ("cut -f1 -Of /x", "/x"),
+            ("sort -yk /x", "/x"),
             ("awk -safe prog /x", "/x"),
-            ("file -Me /x", "/x"),
             ("hexdump -Lalways /x", "/x"),
             ("jq -Lf prog /x", "/x"),
             ("yq -Lf prog /x", "/x"),
             *(("gawk -%sF prog /x" % ch, "/x") for ch in "dDeEilLopW"),
         )
+
+    def test_option_values_that_are_files_are_judged(self):
+        self._files(
+            ("file -m /x a", "/x a"),
+            ("file -bm /x a", "/x a"),
+            ("file -m/x a", "/x a"),
+            ("file --magic-file=/x a", "/x a"),
+            ("file -M/x a", "/x a"),
+            ("diff -X /x a b", "/x a b"),
+            ("diff -rX /x a b", "/x a b"),
+            ("diff --exclude-from=/x a b", "/x a b"),
+            ("sort -T /x a", "/x a"),
+            ("sort -uT /x a", "/x a"),
+            ("sort --temporary-directory=/x a", "/x a"),
+            ("sort --random-source=/x a", "/x a"),
+        )
+
+    def test_awk_word_with_an_unknown_first_letter_takes_no_value(self):
+        # macOS awk ignores the whole word, so what follows is the program.
+        self._files(
+            ("awk -nF prog /x", "/x"),
+            ("awk -sv prog /x", "/x"),
+            ("awk -F, prog /x", "/x"),
+            ("awk -vx=1 prog /x", "/x"),
+        )
+        for cmd, want in (("awk -nF p a", ["a", "p"]),
+                          ("awk -F , p a", ["p"]),
+                          ("awk -F, p a", ["p"]),
+                          ("awk -f p a", []),
+                          ("awk -fp a", [])):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(guard.awk_program_words(cmd.split()), want)
+
+    def test_grep_pattern_operands_reads_short_words(self):
+        for cmd, want in (("grep -nf wt/pats", [guard.UNREADABLE_PATTERN]),
+                          ("grep -nfwt/pats", [guard.UNREADABLE_PATTERN]),
+                          ("grep -nf pats wt", [guard.UNREADABLE_PATTERN]),
+                          ("grep -ewt a", ["wt"]),
+                          ("grep -ie wt a", ["wt"]),
+                          ("grep -A1 wt", ["wt"]),
+                          ("grep -nA 1 wt", ["wt"]),
+                          ("grep -ve wt", [guard.UNREADABLE_PATTERN]),
+                          ("grep -i wt", ["wt"])):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(guard.grep_pattern_operands(cmd.split()),
+                                 want)
 
     def test_old_count_form_takes_no_value(self):
         # `tail -3c f` prints f's last 3 bytes.
@@ -3217,6 +3264,13 @@ class HookEndToEndTests(unittest.TestCase):
                           ("cp -rt/q446-fake in.txt", "ask"),
                           ("cp -t../../q446-fake in.txt", "ask"),
                           ("sort -uo/tmp/q446-fake in.txt", "deny"),
+                          ("sort -T /tmp in.txt", "deny"),
+                          ("sort -T. in.txt", "allow"),
+                          ("diff -rX /q446-fake . .", "ask"),
+                          ("file -bm /q446-fake in.txt", "ask"),
+                          ("awk -sF '{print}' ../../q446-fake", "ask"),
+                          ("awk -sF '{print > \"/q446-fake\"}' in.txt", "ask"),
+                          ("awk -nF, '{print $1}' in.txt", "allow"),
                           ('grep -f"$X" in.txt', "deny"),
                           ("cp -rt. in.txt", "allow"),
                           ("grep -nfin.txt in.txt", "allow"),

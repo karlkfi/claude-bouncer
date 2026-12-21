@@ -136,7 +136,7 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `grep -nf/etc/pats notes.md` · `grep -epat /etc/passwd` (value attached to a short flag) | **ask** |
 | `cp -rt ~/leaked .env` · `cp -rt/etc notes.md` (clustered `-r -t`) | **ask** |
 | `base64 /etc/hosts` · `base64 -i /etc/hosts` (BSD) | **ask** |
-| `diff --from-file=/etc/hosts in.txt` | **ask**  |
+| `diff --from-file=/etc/hosts in.txt` · `diff -rX /etc/excludes a b` | **ask** |
 | `mv .env ~/leaked`                   | **ask**  |
 | `tee /etc/hosts`                     | **ask**  |
 | `unlink ~/notes.md`                  | **ask**  |
@@ -164,6 +164,7 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `cat /tmp/claude-501/<other-project>/…` (cross-project read) | **ask** |
 | `sed '/x/w /etc/leak' notes.md` (the script writes a file) | **ask** |
 | `sed -l p /etc/hosts` (macOS `-l` takes no argument) | **ask** |
+| `awk -nF '{print}' /etc/hosts` (macOS awk ignores the whole `-nF`) | **ask** |
 | `p='w /etc/leak'; sed "$p" notes.md` (the value adds a `w`) | **ask** |
 | `awk '{print > "/etc/leak"}' notes.md` (the program writes a file) | **ask** |
 | `awk '{print > $1 ".txt"}' notes.md` (a target the hook cannot name) | **ask** |
@@ -172,7 +173,7 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `sed -i '' '/^#/d' notes.md` (script or path?) | **deny** |
 | `sed "$(cat prog)" notes.md` · `sed "${p:-w /etc/x}" notes.md` (script the hook cannot read) | **deny** |
 | `grep foo data.txt > /tmp/out.txt`   | **deny** |
-| `sort -o /tmp/out.txt data.txt`      | **deny** |
+| `sort -o /tmp/out.txt data.txt` · `sort -T /tmp data.txt` | **deny** |
 | `base64 -o /tmp/out.b64 data.bin` (BSD) | **deny** |
 | `cp ./secret.txt /tmp/exfil`         | **deny** |
 | `rm -rf /tmp/foo`                    | **deny** |
