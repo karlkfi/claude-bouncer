@@ -456,6 +456,7 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
 - **A `-c` body is read only where it is written out.** `bash -c "$CMD"` is one word whose value the guard never sees, and a body behind `env -S`, `xargs` or `find -exec` is not read at all. A double-quoted body is also read as written, before the calling shell expands its `$` words, so a status re-raise inside one can be credited when the caller has already emptied it.
 - **Gate-then-gate with `;` is not denied.** `make lint; make test` really does lose `make lint`'s status, but rule 3 is scoped to state-changing commands, where the consequence is a publish rather than a misreported check.
   Widening it would deny a very common and mostly harmless shape, which trains the override reflex.
+- **A command name bash builds at run time is not judged.** `$(echo make) check | tail` runs `make`, and the guard sees only a name it cannot read. The word after an unquoted `$(…)` is judged, so `$(prefix) make check | tail` denies; after `"$(…)"`, a backtick substitution or a `$X`, it is not.
 - **A command the tokenizer cannot parse gets silence, not a guess.** Unbalanced quotes, `| |`, and similar defer to normal permissions.
 - **The PR check's line numbers are approximate.** A pull request's diff is numbered from its own merge base rather than this branch's, so a long-lived PR's ranges drift.
   Close enough to tell an edit in the same function from one at the other end of the file, which is the question being asked.

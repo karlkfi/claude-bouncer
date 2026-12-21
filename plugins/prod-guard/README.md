@@ -384,6 +384,8 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
 
 - **False negatives are possible; treat the guard as a net, not a wall.** Only the listed tools are covered — a mutation through an uncovered CLI (a vendor CLI, `pulumi env`, `ansible-pull`) or through a script/Makefile that the command merely names (`make deploy`, `./scripts/release.sh`) is invisible to the hook.
   Wrapped commands that resolve their own targets are usually the *safe* path — the guard exists for the ad-hoc commands.
+- **A command name bash builds at run time is not judged.** `$(echo kubectl) delete ns payments` runs `kubectl`, and the guard sees only a name it cannot read, so it defers to your permission settings. A command behind a substitution, `$(prefix) kubectl delete …`, defers too.
+  [The design notes](docs/design.md#alternatives-considered-and-rejected) record why it is neither denied nor read past.
 - **Classification is by name — plus, for kube-contexts, the cluster's server URL.** A production context charmingly named `blue-cluster-2` is caught if its kubeconfig `server:` URL matches a prod pattern (e.g.
   `https://api.prod-us.example.com`); if the URL is also unremarkable it stays UNKNOWN (prompted, not denied) until you add a pattern.
   The fail-closed default means unknown never silently passes, but the hard block needs your patterns to know what "prod" means in your org.

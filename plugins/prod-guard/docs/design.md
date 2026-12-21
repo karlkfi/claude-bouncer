@@ -274,3 +274,19 @@ This is purely additive coverage — ssh was previously uncovered (always deferr
   The hook is the client-side, cross-tool complement, installable by the person running Claude.
 - **Blocking parallel sessions from sharing configs** (per-session `KUBECONFIG`).
   Solves threat model 2 elegantly where you control the launcher, but it's an environment-management discipline this plugin can't impose; the deny-with-pin-hint enforces the equivalent habit per command.
+- **Denying a command word the guard cannot read, or judging the word after it.** Considered for all five guards in this repository, for commands such as `$(echo kubectl) delete ns x`, `"$(command -v bash)" run.sh` and `$X run.sh`.
+  Neither is built, so such a command gets no verdict from this guard and falls to the user's permission settings.
+  - *What was read:* every Bash call in one machine's session transcripts from 2026-07-26 to 2026-12-20, 320,031 calls, including those a hook refused.
+    Other machines and deleted transcripts are not in it.
+  - *Denying* would have caught nothing there.
+    No call hid a name behind a literal `echo` or `printf`.
+    700 calls opened a command with a word the guards cannot read: 373 with one repository's `$(scripts/agent/local-throttle.sh prefix) go …`, 29 with another substitution, and 298 with a variable that has no literal assignment. The other substitutions were read by hand, and all but one of the real ones named the program itself (`"$(git rev-parse --show-toplevel)/bin/tool"`).
+    The variables were not read one by one.
+    A deny would be cheap because the shape is rare, which is not evidence that it helps.
+  - *Judging the next word* was replayed over those 700 through all five guards at `a0cdfb4a`, as written and with the unreadable word removed.
+    It added 5 denies, all from foreground-guard, and none from the other four, with this guard given an ambient prod context.
+    Of the 5, 4 had finished inside their timeouts and workspace-guard had refused the fifth, so none would have prevented a stall.
+    It also moved 17 workspace-guard defers to an `allow`, 11 of them where the unread word was the program and the next word only its argument.
+    88 of the 700 ran in directories that no longer exist, so a verdict that reads the repository is weaker for those.
+  - *What is already read past:* workspace-guard, branch-guard and exit-status-guard judge the word after an unquoted `$(…)`. 49 of exit-status-guard's denies in the replay depend on it, so a change to how those guards split at `$(` has to keep it.
+  - *What would reopen this:* a real command whose hidden name a guard would have stopped.
