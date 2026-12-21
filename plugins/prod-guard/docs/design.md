@@ -274,8 +274,7 @@ This is purely additive coverage — ssh was previously uncovered (always deferr
   The hook is the client-side, cross-tool complement, installable by the person running Claude.
 - **Blocking parallel sessions from sharing configs** (per-session `KUBECONFIG`).
   Solves threat model 2 elegantly where you control the launcher, but it's an environment-management discipline this plugin can't impose; the deny-with-pin-hint enforces the equivalent habit per command.
-- **Denying a command word the guard cannot read, or judging the word after it.** Considered for all five guards in this repository, for commands such as `$(echo kubectl) delete ns x`, `"$(command -v bash)" run.sh` and `$X run.sh`.
-  Neither is built, so such a command gets no verdict from this guard and falls to the user's permission settings.
+- **Denying a command word the guard cannot read, or judging the word after it.** Considered for all five guards in this repository, for commands such as `$(echo kubectl) delete ns x`, `"$(command -v bash)" run.sh` and `$X run.sh`. Neither is built, so a command whose name the guard cannot read gets no verdict and falls to the user's permission settings. The same holds in a `bash -c` body that opens with a word the child expands to nothing: `bash -c "$(echo '$X') kubectl --context=<prod> delete pod x"` defers, and so do the backtick and `${X+\$X}` spellings.
   - *What was read:* every Bash call in one machine's session transcripts from 2026-07-26 to 2026-12-20, 320,031 calls, including those a hook refused.
     Other machines and deleted transcripts are not in it.
   - *Denying* would have caught nothing there.
@@ -285,8 +284,12 @@ This is purely additive coverage — ssh was previously uncovered (always deferr
     A deny would be cheap because the shape is rare, which is not evidence that it helps.
   - *Judging the next word* was replayed over those 700 through all five guards at `a0cdfb4a`, as written and with the unreadable word removed.
     It added 5 denies, all from foreground-guard, and none from the other four, with this guard given an ambient prod context.
-    Of the 5, 4 had finished inside their timeouts and workspace-guard had refused the fifth, so none would have prevented a stall.
+    Each said the call's timeout was too short, but 4 had finished inside theirs and workspace-guard had refused the fifth, so none would have prevented a timeout.
     It also moved 17 workspace-guard defers to an `allow`, 11 of them where the unread word was the program and the next word only its argument.
+    Removing the word also cost 30 exit-status-guard denies: 29 had judged the throttle script inside the substitution, and one is a quoting fault filed separately.
+    Another 1,196 calls open every such command with a variable given a literal value earlier (`K="kubectl …"; $K get pods`), which this guard and workspace-guard follow and the other three do not. Replayed apart, next-word judging added 5 workspace-guard denies, all wrong: each unread word was a formatter, and its argument `.` was read as `source`. It cost 6 of this guard's denies and added 34 workspace-guard allows. One removal ran past 120 seconds in this guard and gave no verdict. Writing the value in place of the variable, possible for 1,084 of them because the rest hold an expansion of their own, added one exit-status-guard deny, on a `$PIPESTATUS` that was valid in its `bash -c` body.
     88 of the 700 ran in directories that no longer exist, so a verdict that reads the repository is weaker for those.
   - *What is already read past:* workspace-guard, branch-guard and exit-status-guard judge the word after an unquoted `$(…)`. 49 of exit-status-guard's denies in the replay depend on it, so a change to how those guards split at `$(` has to keep it.
+    This guard reads past an unquoted `$X` that the command never gives a value, since bash drops the empty word: `$X kubectl --context=<prod> delete pod x` denies.
+    It defers on `"$X"` there, and on `X=foo; $X kubectl …`.
   - *What would reopen this:* a real command whose hidden name a guard would have stopped.
