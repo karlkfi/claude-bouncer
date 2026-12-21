@@ -86,25 +86,45 @@ def _apply(text, edits):
 
 def _rewrite_substitutions(text, depth):
     """``text`` with the bodies of its outermost substitutions rewritten. A
-    changed backtick body comes back as `$(…)`, since the scan unescaped it."""
+    heredoc's body is data, so one there counts only where its delimiter is
+    unquoted and bash expands it."""
+    commands = _scan(text)
+    if commands is None:
+        return text
+    masked, edits = text, []
+    for r in (r for c in commands for r in c.redirects if r.span):
+        start, end = r.span
+        masked = masked[:start] + re.sub('[^\n]', ' ', text[start:end]) \
+            + masked[end:]
+        if not r.quoted:
+            edits += _body_edits(text, text[start:end], start, depth, False)
+    return _apply(text, edits + _body_edits(text, masked, 0, depth, True))
+
+
+def _body_edits(text, scanned, at, depth, quotes):
+    """The edits rewriting each substitution in ``scanned``, which sits at
+    ``at`` in ``text``. A changed backtick body comes back as `$(…)`, since
+    the scan unescaped it."""
     spans, edits = [], []
-    for body, (start, end) in zip(command_substitutions(text, spans=spans),
-                                  spans):
+    for body, (start, end) in zip(
+            command_substitutions(scanned, quotes=quotes, spans=spans), spans):
         new = shell_stdin_as_c(body, depth + 1)
         if new == body:
             continue
+        start, end = start + at, end + at
         if text.startswith('${', start):
             edits.append((_funsub_body_start(text, start), end - 1, new))
         else:
             edits.append((start, end, '$(%s)' % new))
-    text = _apply(text, edits)
-    spans, edits = [], []
-    for body, (start, end) in zip(process_substitutions(text, spans=spans),
-                                  spans):
+    spans = []
+    for body, (start, end) in zip(
+            process_substitutions(scanned, spans=spans) if quotes else (),
+            spans):
         new = shell_stdin_as_c(body, depth + 1)
         if new != body:
+            edits = [e for e in edits if not start < e[0] < end]
             edits.append((start + 2, end - 1, new))
-    return _apply(text, edits)
+    return edits
 
 
 # ------------------------------------------------------------------ scanning
@@ -247,6 +267,8 @@ def _command_word(toks):
 
 def _edits(text, command):
     """The edits that turn ``command`` into its `-c` form, or ()."""
+    if not command.redirects and command.before not in PIPE_OPS:
+        return ()
     toks = _tokens(text, command.words)
     at = _command_word(toks) if toks else None
     if at is None or os.path.basename(toks[at]) not in SHELLS:
@@ -338,28 +360,25 @@ def _heredoc_word(body):
     two alike, but a `"` in the body is text, and so is a backslash ahead of
     anything but `$`, a backtick, a backslash or a newline.
 
-    A `"` inside a `$(…)` can make `lex` read that word as several. The body
-    is then single-quoted with those backslashes gone, which has the child
-    run the substitutions the caller would have."""
+    A `$(…)` keeps its own quotes as written, unless they make `lex` read the
+    word as several. Then they are escaped too, which still gives the child
+    the script as it would have received it."""
     spans = []
     command_substitutions(body, quotes=False, spans=spans)
-    ends, out, i = dict(spans), [], 0
-    while i < len(body):
-        c = body[i]
-        if i in ends:
-            out.append(body[i:ends[i]])
-            i = ends[i]
-        elif c == '\\' and body[i+1:i+2] and body[i+1] in '$`\\\n':
-            out.append(body[i:i+2])
-            i += 2
-        else:
-            out.append('\\' + c if c in '\\"' else c)
-            i += 1
-    word = '"%s"' % ''.join(out)
-    if len(_lexed(word)) == 1:
-        return word
-    return _quote(re.sub(r'\\([$`\\\n])', lambda m: m.group(1).strip('\n'),
-                         body))
+    for ends in (dict(spans), {}):
+        out, i = [], 0
+        while i < len(body):
+            c, end = body[i], ends.get(i, i + 1)
+            if c == '\\' and body[i+1:i+2] and body[i+1] in '$`\\\n':
+                end = i + 2
+            elif i not in ends and c in '\\"':
+                out.append('\\')
+            out.append(body[i:end])
+            i = end
+        word = '"%s"' % ''.join(out)
+        if len(_lexed(word)) == 1:
+            break
+    return word
 
 
 # ------------------------------------------------- what echo and printf write
@@ -379,7 +398,8 @@ def _written(text, command):
         while words and re.fullmatch('-[neE]+', words[0][0]):
             flags = words.pop(0)[0].replace('n', '')
             escapes = flags[-1] == 'e' if flags != '-' else escapes
-        return '\\ '.join(_piece(w, escapes) for w in words) or None
+        return '\\ '.join(_piece(w, _decode if escapes else None)
+                         for w in words) or None
     if name == 'printf':
         if words and words[0][0] == '--':
             words.pop(0)
@@ -396,21 +416,32 @@ def _live(tok):
     return any(c in '$`' and k not in held for k, c in enumerate(tok))
 
 
-def _piece(word, escapes):
-    """A word echo or printf writes, its escapes decoded where they are."""
+def _piece(word, decode):
+    """A word echo or printf writes, its escapes read by ``decode``, or as
+    they are written where that is None."""
     tok, raw = word
-    if not escapes or '\\' not in tok:
+    if not decode or '\\' not in tok:
         return raw
-    if _live(tok):                                 # keep the expansion; only
-        return re.sub(r'\\\\?n', '\n', raw)        # a newline splits commands
-    return _quote(_ansi_c_decode(tok))
+    if _live(tok):                 # keep the expansion for the guard to read
+        return re.sub(r'\\\\\\\\|\\\\?n',
+                      lambda m: '\n' if m.group().endswith('n') else '\\\\', raw)
+    return _quote(decode(tok))
+
+
+def _decode(text):
+    """``text`` with the escapes `echo -e` and `%b` read decoded: the `$'…'`
+    ones, except that a backslash ahead of a quote stays. A printf format
+    drops that one, as `$'…'` does."""
+    return _ansi_c_decode(re.sub(
+        r'(?s)\\(.)', lambda m: '\\' * (m.group(1) in '\'"?') + m.group(),
+        text))
 
 
 def _printf(fmt, args):
     """What `printf` writes for ``fmt`` and ``args``, or None where a
     conversion's output is not in the text."""
     if _live(fmt[0]):
-        return None if args else _piece(fmt, True)
+        return None if args else _piece(fmt, _ansi_c_decode)
     parts, last = [], 0
     for m in _CONVERSION_RE.finditer(fmt[0]):
         parts += [(None, fmt[0][last:m.start()]), (m.group(1), m.group())]
@@ -424,7 +455,8 @@ def _printf(fmt, args):
         for kind, piece in parts:
             if kind:
                 if args:
-                    out.append(_piece(args.pop(0), kind == 'b'))
+                    out.append(_piece(args.pop(0),
+                                      _decode if kind == 'b' else None))
             elif piece:
                 out.append(_quote('%' if piece == '%%'
                                   else _ansi_c_decode(piece)))
