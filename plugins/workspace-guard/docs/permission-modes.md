@@ -30,9 +30,9 @@ Two facts carry everything else on this page:
 2. **Defer is not neutral.** In `auto`, `acceptEdits`, and `bypassPermissions` the deferred `touch` ran.
    Deferring hands control back to the permission system, and in those three modes that system's answer to `touch` was *yes*.
 
-Two of those **RUNS** cells hold for `touch` and not for every command.
+The defer column is about `touch`, not every command: with no hook loaded, a `cat` of a workspace file ran unprompted in `manual`, `dontAsk` and `plan` (measured 2026-12-20 on Claude Code 2.1.348).
 In `auto` a deferred call goes to auto mode's classifier, which ran `touch` and refuses a destructive command; in `acceptEdits` a deferred command off that mode's list prompts.
-Both were measured for Q407 and are in [the next section](#in-auto-an-allow-skips-the-classifier).
+The `auto` and `acceptEdits` cases were measured for Q407 and are in [the next section](#in-auto-an-allow-skips-the-classifier).
 
 ## In `auto`, an `allow` skips the classifier
 
@@ -80,11 +80,11 @@ That baseline decides which lever does any work.
 
 | Baseline | Modes | The plugin's job | Levers that work |
 |---|---|---|---|
-| Everything prompts | `manual`, `dontAsk`, `plan` | **Reduce friction.** `allow` in-workspace work so the operator isn't approving every in-repo `grep`. | `allow` (friction), `ask`/`deny` (safety) |
+| Most commands stop | `manual`, `dontAsk`, `plan` | **Reduce friction.** `allow` in-workspace work so the operator isn't approving every in-repo `grep`. | `allow` (friction), `ask`/`deny` (safety) |
 | Bash is pre-approved | `auto`, `acceptEdits` | **Downgrade the auto-approval.** The operator has opted out of prompts; the hook is the only thing that can put one back. | `ask`, `deny` only |
 | Everything runs, no human | `bypassPermissions` | **Block and explain.** No one can answer a prompt, so the decision has to steer the agent. | `deny` (and `ask`, which blocks but strands the agent) |
 
-The consequence worth internalizing: **`defer` blocks every command only in `manual`, `dontAsk`, and `plan`.** Every "the hook declines to vouch, so it defers" mechanism — the signalling-command suppression, the shell `-c` suppression, the interpreter suppression, the wrapper suppression — restores the operator's own permission rules, which is worth exactly what those rules are worth in that mode.
+The consequence worth internalizing: **a `defer` protects most in `manual`, `dontAsk`, and `plan`, where only a command the mode already permits, such as a read-only one, still runs.** Every "the hook declines to vouch, so it defers" mechanism — the signalling-command suppression, the shell `-c` suppression, the interpreter suppression, the wrapper suppression — restores the operator's own permission rules, which is worth exactly what those rules are worth in that mode.
 In `bypassPermissions` they are worth nothing, and in `auto` and `acceptEdits` they are worth only what the classifier refuses or that mode's list leaves out, with neither told that this hook could not read the string.
 
 Q74 closed that for the two suppressions naming a construct this guard already judges.
@@ -178,4 +178,4 @@ Q407 fired the third trigger again, and the two tables in [the section above](#i
 The `ask` and `deny` columns were not re-run, since the change moves neither.
 
 Do not infer a mode's behavior from its name.
-`dontAsk` blocks a deferred command rather than waving it through, which is the opposite of what the name suggests.
+`dontAsk` blocks a deferred `touch` rather than waving it through, which is the opposite of what the name suggests.
