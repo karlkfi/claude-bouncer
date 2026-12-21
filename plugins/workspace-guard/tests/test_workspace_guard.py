@@ -3022,6 +3022,11 @@ class HookEndToEndTests(unittest.TestCase):
                     "bash <<'EOF'\n%s\nEOF\n" % d,
                     "bash <<EOF\necho a\n%s\nEOF\n" % d,
                     "bash <<'EOF'\n# note\n%s\nEOF\n" % d,
+                    # Quotes in a `$(…)` in the body, and one that never closes.
+                    'bash <<E\necho "$(bash -c "%s")"\nE\n' % d,
+                    'bash <<E\nx=$(eval "%s")\nE\n' % d,
+                    '%s; bash <<E\necho $((1\nE\n' % d,
+                    '%s; bash <<E\necho `a\nE\n' % d,
                     "echo '%s' | bash" % d,
                     "printf '%%s\\n' '%s' | sh -s" % d,
                     "A=1 env B=2 bash -s -- x <<< '%s'" % d,

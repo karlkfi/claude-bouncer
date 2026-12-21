@@ -45,6 +45,10 @@ _OPS = tuple(sorted(SEPARATORS | REDIR | DUP | {'<>'}, key=len, reverse=True))
 _STDIN_OPS = frozenset({'<', '<<', '<<<', '<&', '<>'})
 _FD_RE = re.compile(r'[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}')
 _CANDIDATE_RE = re.compile(r'\b(?:%s)\b' % '|'.join(sorted(SHELLS)))
+# An expansion that holds text of its own, and what a heredoc's body needs
+# escaped to say the same in double quotes: group 1 is an escape already.
+_NESTED_RE = re.compile(r'`|\$[({\[](?!\w+\})')
+_HEREDOC_ESCAPE_RE = re.compile(r'(\\[$`\\\n])|["\\]')
 _CONVERSION_RE = re.compile(r'%(?:%|[-+ #0]*[0-9]*(?:\.[0-9]+)?([A-Za-z]))')
 
 
@@ -89,46 +93,34 @@ def _apply(text, edits):
 
 
 def _rewrite_substitutions(text, depth):
-    """``text`` with the bodies of its outermost substitutions rewritten. A
-    heredoc's body is data, so one there counts only where its delimiter is
-    unquoted and bash expands it."""
+    """``text`` with the bodies of its outermost substitutions rewritten. One
+    in a heredoc is left: a guard judges that body as a command of its own.
+    A changed backtick body comes back as `$(…)`, since the scan unescaped
+    it."""
     commands = _scan(text)
     if commands is None:
         return text
-    masked, edits = text, []
-    for r in (r for c in commands for r in c.redirects if r.span):
-        start, end = r.span
+    masked, spans, edits = text, [], []
+    for start, end in (r.span for c in commands for r in c.redirects if r.span):
         masked = masked[:start] + re.sub('[^\n]', ' ', text[start:end]) \
             + masked[end:]
-        if not r.quoted:
-            edits += _body_edits(text, text[start:end], start, depth, False)
-    return _apply(text, edits + _body_edits(text, masked, 0, depth, True))
-
-
-def _body_edits(text, scanned, at, depth, quotes):
-    """The edits rewriting each substitution in ``scanned``, which sits at
-    ``at`` in ``text``. A changed backtick body comes back as `$(…)`, since
-    the scan unescaped it."""
-    spans, edits = [], []
     for body, (start, end) in zip(
-            command_substitutions(scanned, quotes=quotes, spans=spans), spans):
+            command_substitutions(masked, spans=spans), spans):
         new = shell_stdin_as_c(body, depth + 1)
         if new == body:
             continue
-        start, end = start + at, end + at
         if text.startswith('${', start):
             edits.append((_funsub_body_start(text, start), end - 1, new))
         else:
             edits.append((start, end, '$(%s)' % new))
     spans = []
     for body, (start, end) in zip(
-            process_substitutions(scanned, spans=spans) if quotes else (),
-            spans):
+            process_substitutions(masked, spans=spans), spans):
         new = shell_stdin_as_c(body, depth + 1)
         if new != body:
             edits = [e for e in edits if not start < e[0] < end]
             edits.append((start + 2, end - 1, new))
-    return edits
+    return _apply(text, edits)
 
 
 # ------------------------------------------------------------------ scanning
@@ -344,8 +336,13 @@ def _script(text, command):
     if source.strip_tabs:
         body = re.sub(r'(?m)^\t+', '', body)
     body = body.strip('\n')
-    return (_quote(body) if source.quoted else _heredoc_word(body),
-            edits + [source.span + ('',)])
+    if source.quoted:
+        return _quote(body), edits + [source.span + ('',)]
+    # The parent expands this one, so it stays for the guard to scan as any
+    # other. A word holding a `$(…)` can be misread, or never end, so there
+    # the script is written out as text instead.
+    return ('"%s"' % _HEREDOC_ESCAPE_RE.sub(_escape, body)
+            if not _NESTED_RE.search(body) else _quote(_script_text(body)), [])
 
 
 def _lexed(text):
@@ -359,30 +356,27 @@ def _quote(text):
     return "'%s'" % text.replace("'", "'\\''")
 
 
-def _heredoc_word(body):
-    """An unquoted heredoc's body as a double-quoted word. bash expands the
-    two alike, but a `"` in the body is text, and so is a backslash ahead of
-    anything but `$`, a backtick, a backslash or a newline.
+def _escape(m):
+    """A `"`, or a backslash the heredoc leaves alone, escaped for the
+    double-quoted word that says the same."""
+    return m.group() if m.group(1) else '\\' + m.group()
 
-    A `$(…)` keeps its own quotes as written, unless they make `lex` read the
-    word as several. Then they are escaped too, which still gives the child
-    the script as it would have received it."""
+
+def _script_text(body):
+    """An unquoted heredoc's body with the escapes bash removes from it gone,
+    outside the substitutions it runs, which stay as they are written."""
     spans = []
     command_substitutions(body, quotes=False, spans=spans)
-    for ends in (dict(spans), {}):
-        out, i = [], 0
-        while i < len(body):
-            c, end = body[i], ends.get(i, i + 1)
-            if c == '\\' and body[i+1:i+2] and body[i+1] in '$`\\\n':
-                end = i + 2
-            elif i not in ends and c in '\\"':
-                out.append('\\')
+    ends, out, i = dict(spans), [], 0
+    while i < len(body):
+        end = ends.get(i, i + 1)
+        if body[i] == '\\' and body[i+1:i+2] and body[i+1] in '$`\\\n':
+            out.append(body[i+1].strip('\n'))
+            end = i + 2
+        else:
             out.append(body[i:end])
-            i = end
-        word = '"%s"' % ''.join(out)
-        if len(_lexed(word)) == 1:
-            break
-    return word
+        i = end
+    return ''.join(out)
 
 
 # ------------------------------------------------- what echo and printf write
@@ -402,7 +396,7 @@ def _written(text, command):
         while words and re.fullmatch('-[neE]+', words[0][0]):
             flags = words.pop(0)[0].replace('n', '')
             escapes = flags[-1] == 'e' if flags != '-' else escapes
-        return '\\ '.join(_piece(w, _decode if escapes else None)
+        return '\\ '.join(_piece(w, _decode_echo if escapes else None)
                          for w in words) or None
     if name == 'printf':
         if words and words[0][0] == '--':
@@ -432,20 +426,35 @@ def _piece(word, decode):
     return _quote(decode(tok))
 
 
-def _decode(text):
-    """``text`` with the escapes `echo -e` and `%b` read decoded: the `$'…'`
-    ones, except that a backslash ahead of a quote stays. A printf format
-    drops that one, as `$'…'` does."""
-    return _ansi_c_decode(re.sub(
-        r'(?s)\\(.)', lambda m: '\\' * (m.group(1) in '\'"?') + m.group(),
-        text))
+def _decode(text, kept=''):
+    """``text`` with the escapes a printf format reads decoded: the `$'…'`
+    ones, less a backslash ahead of a character in ``kept``. A surrogate
+    `\\u` names is not a character a guard can print back."""
+    if kept:                                       # `\0nnn` holds four digits
+        text = re.sub(
+            r'(?s)\\(0[0-7]{0,3}|.)',
+            lambda m: '\\%03o' % (int(m.group(1), 8) & 255)
+            if m.group(1)[0] == '0'
+            else '\\' * (m.group(1) in kept) + m.group(), text)
+    return re.sub('[\ud800-\udfff]', '\ufffd', _ansi_c_decode(text))
+
+
+def _decode_b(text):
+    """The escapes `printf %b` reads."""
+    return _decode(text, '\'"?')
+
+
+def _decode_echo(text):
+    """The escapes `echo -e` reads, which take an octal digit only after a
+    `\\0`."""
+    return _decode(text, '\'"?1234567')
 
 
 def _printf(fmt, args):
     """What `printf` writes for ``fmt`` and ``args``, or None where a
     conversion's output is not in the text."""
     if _live(fmt[0]):
-        return None if args else _piece(fmt, _ansi_c_decode)
+        return None if args else _piece(fmt, _decode)
     parts, last = [], 0
     for m in _CONVERSION_RE.finditer(fmt[0]):
         parts += [(None, fmt[0][last:m.start()]), (m.group(1), m.group())]
@@ -460,9 +469,9 @@ def _printf(fmt, args):
             if kind:
                 if args:
                     out.append(_piece(args.pop(0),
-                                      _decode if kind == 'b' else None))
+                                      _decode_b if kind == 'b' else None))
             elif piece:
                 out.append(_quote('%' if piece == '%%'
-                                  else _ansi_c_decode(piece)))
+                                  else _decode(piece)))
         if not args or len(args) == before:
             return ''.join(out) or None

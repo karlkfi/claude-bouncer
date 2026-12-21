@@ -34,9 +34,14 @@ REWRITTEN = [
     ("bash <<-'E'\n\techo a\n\tE\n", "bash -c 'echo a' \n"),
     ("bash <<'E' && echo ok\necho \"it's\"\nE\n",
      "bash -c 'echo \"it'\\''s\"'  && echo ok\n"),
-    # An unquoted heredoc is expanded as a double-quoted word is.
-    ('bash <<E\necho "$X" \\$X $(echo "a  b")\nE\n',
-     'bash -c "echo \\"$X\\" \\$X $(echo \\"a  b\\")" \n'),
+    # An unquoted heredoc is expanded as a double-quoted word is, and stays.
+    ('bash <<E\necho "${X}" \\$X \\\\a \\a $X\nE\n',
+     'bash -c "echo \\"${X}\\" \\$X \\\\a \\\\a $X" <<E\n'
+     'echo "${X}" \\$X \\\\a \\a $X\nE\n'),
+    # One holding a `$(…)` is written out as text.
+    ('bash <<E\necho "\\$X" "$(printf "<%s>" "a b")"\nE\n',
+     'bash -c \'echo "$X" "$(printf "<%s>" "a b")"\' <<E\n'
+     'echo "\\$X" "$(printf "<%s>" "a b")"\nE\n'),
     # Wrappers and keywords ahead of the shell, and where the command sits.
     ("A=1 env -u Z nice -n 1 bash <<< 'echo a'",
      "A=1 env -u Z nice -n 1 bash -c 'echo a' "),
@@ -47,7 +52,6 @@ REWRITTEN = [
     ("x=`bash <<< 'echo a'`; echo $x", "x=$(bash -c 'echo a' ); echo $x"),
     ('echo "$(bash <<< "echo a")"', 'echo "$(bash -c "echo a" )"'),
     ("cat <(bash <<< 'echo a')", "cat <(bash -c 'echo a' )"),
-    ("cat <<E\n$(bash <<< 'echo a')\nE\n", "cat <<E\n$(bash -c 'echo a' )\nE\n"),
     # What a literal echo or printf writes.
     ("echo 'echo a' | bash", "echo 'echo a' | bash -c 'echo a'"),
     ("echo echo a |\nbash", "echo echo a |\nbash -c echo\\ a"),
@@ -64,6 +68,11 @@ REWRITTEN = [
      "echo -e \"echo it\\'s\" | bash -c 'echo it\\'\\''s'"),
     ("printf %b \"echo it\\'s\" | bash",
      "printf %b \"echo it\\'s\" | bash -c 'echo it\\'\\''s'"),
+    # `\\0` takes three more octal digits, and echo -e reads no other octal.
+    ("echo -e 'echo\\0040a\\0101 \\\\101' | bash",
+     "echo -e 'echo\\0040a\\0101 \\\\101' | bash -c 'echo aA \\101'"),
+    ("printf %b 'echo\\0040a\\101' | bash",
+     "printf %b 'echo\\0040a\\101' | bash -c 'echo aA'"),
     ("printf \"echo \\'a  b\\'\" | bash",
      "printf \"echo \\'a  b\\'\" | bash -c 'echo '\\''a  b'\\'''"),
 ]
@@ -86,6 +95,8 @@ UNCHANGED = [
     "command -v bash <<< 'echo a'",
     "xargs bash <<< 'echo a'",
     'bash <<< ""',
+    # Each guard judges a heredoc's substitutions as commands of their own.
+    "cat <<E\n$(bash <<< 'echo a')\nE\n",
     # A script whose text is not in a literal echo or printf.
     'cat f | bash',
     'curl -s https://example.com/x | sh',
@@ -126,6 +137,19 @@ class ShellStdinTests(unittest.TestCase):
         for cmd in UNCHANGED:
             with self.subTest(cmd=cmd):
                 self.assertEqual(shell_stdin_as_c(cmd), cmd)
+
+    def test_an_unclosed_expansion_keeps_its_heredoc(self):
+        # bash runs what comes before it, so the rest has to stay readable.
+        for body in ('echo $((1', 'echo `a', 'echo "$(a'):
+            with self.subTest(body=body):
+                cmd = 'ls; bash <<E\n%s\nE\n' % body
+                self.assertEqual(
+                    shell_stdin_as_c(cmd),
+                    cmd.replace('bash', "bash -c '%s'" % body))
+
+    def test_a_surrogate_is_not_made(self):
+        # A guard that prints one back dies on the encode.
+        shell_stdin_as_c("echo -e 'a\\uD800' | bash").encode()
 
     def test_a_script_inside_a_script_waits_for_the_guards_own_pass(self):
         # Each guard reads the `-c` string as a command, and rewrites again.
