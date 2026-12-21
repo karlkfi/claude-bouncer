@@ -6026,7 +6026,8 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
 
     def test_a_redirect_after_a_closer_leaves_the_pipe_to_the_group(self):
         for redir in ("", "> out", "2>&1", "<> in.txt", "2<> in.txt",
-                      "{fd}> out", "{fd}< in.txt", "<<< a"):
+                      "{fd}> out", "{fd}< in.txt", "<<< a", "<> then",
+                      "{fd}<> then"):
             for body in ("{ cd sub; }", "if true; then cd sub; fi",
                          "case a in a) cd sub;; esac"):
                 for end in ("| cat", "& wait"):
