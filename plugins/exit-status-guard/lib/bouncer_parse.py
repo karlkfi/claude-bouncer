@@ -253,6 +253,19 @@ def requote(text, commenters=''):
     return _requote(text, commenters, True)
 
 
+def _close_trailing_escape(text, commenters=''):
+    """``text`` with its last character doubled where that is a backslash
+    escaping nothing. bash reads one there as itself, so `rm x \\` hands rm
+    a last argument of `\\`, where posix shlex raises `No escaped character`
+    and the guard would defer (Q349). Inside a quote that never closes it is
+    left alone, since bash rejects that input too, and a backslash before a
+    newline is not the last character, so a continuation is untouched."""
+    if (text.endswith('\\') and not _shlex_balanced(text, commenters)
+            and _shlex_balanced(text + '\\', commenters)):
+        return text + '\\'
+    return text
+
+
 def _shlex_balanced(text, commenters):
     """Whether posix shlex reads ``text`` without `No closing quotation` or
     `No escaped character`. A commenter outside quotes ends the line for
@@ -1874,8 +1887,9 @@ class QuoteTrackingLexer(shlex.shlex):
             # Deferred to the first read so the caller's `commenters` is set.
             self._requoted = True
             if isinstance(self.instream, io.StringIO) and not self.instream.tell():
-                self.instream = io.StringIO(requote(
-                    self.instream.getvalue(), self.commenters))
+                self.instream = io.StringIO(_close_trailing_escape(requote(
+                    self.instream.getvalue(), self.commenters),
+                    self.commenters))
         prefix = self._read_subscript() if self._cmd_pos else ''
         self._seen_quotes = set()
         self._quoted_from = None
