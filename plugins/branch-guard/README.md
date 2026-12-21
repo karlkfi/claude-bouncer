@@ -103,6 +103,7 @@ The table below assumes the worktree is on a feature branch (`claude/x`) under t
 | `echo "$(git commit -m x)"` / ``echo `git commit -m x` `` / `echo "${ git commit -m x; }"` *(on `main`: a command substitution's body, quoted or not)* | **ask** |
 | `cat <(git commit -m x)` / `tee >(git commit -m x)` *(on `main`: an unquoted process substitution's body)* | **ask** |
 | `git --git-dir=../x/.git commit` / `GIT_DIR=../x/.git git merge y` / `git -C "$X" push` *(any branch: a commit, merge, rebase, pull or push into a repository the hook can't name, whose branch it can't read)* | **ask** |
+| `cd "$X" && git commit` / `cd - && git push` *(any branch: the same, after a `cd` whose target only the shell can compute; name the directory literally and it is judged where it lands)* | **ask** |
 | editing a file whose repo is on `main` *(Edit/Write/MultiEdit/NotebookEdit)* | **ask** |
 | editing a symlink in a gitignored dir that points at a tracked file, on `main` *(the write lands on branch contents)* | **ask** |
 | writing a new file into a directory that doesn't exist yet, on `main` *(`src/newdir/f.py`)* | **ask** |
@@ -376,6 +377,7 @@ The interactive prompt never mentions it either — approving the prompt is the 
 A bare `git push` / `git push origin` pushes the current branch to its same-named upstream: under `strict` it is auto-approved (it's the worktree branch); under `protected` it defers.
 
 Wherever these rows say `main`/`master`, they mean the protected set — which you can widen with [`BRANCH_GUARD_PROTECTED_BRANCHES`](#configuration), so `git push origin release/2.0` asks under `protected` once `release/*` is in it.
+A push that names one of them asks wherever it runs, including in a clone the same command makes, whose own branch can't be read yet.
 
 **Tags.** Publishing a tag isn't a push of the worktree branch, so under `strict` it asks — whichever way it's spelled (`git push origin v1.3.0`, `git push origin refs/tags/v1.3.0`, `git push --tags`).
 Cutting a release is usually the one step worth a human keystroke, and `auto` gives you one rather than a dead end (see [Configuration](#configuration)); creating the tag was never gated at all.
@@ -447,7 +449,7 @@ Both sides are diffed from the fork point, so both sets of line numbers are coun
 Hunks are read with `-U0` and widened by the three lines of context a hunk carries, so edits within six lines of each other meet and edits seven apart do not — sharing a *file* is not sharing an edit.
 
 It measures the tree the push runs from, which is not always the session's.
-A literal `cd` moves that tree for everything after it and a literal `git -C` for one command, so both are followed, as is a `cd` to the two substitutions above or to a variable a leading literal assignment set; a target only the shell can compute is not, and the check stands down rather than measuring a tree the push is not coming from.
+A literal `cd` moves that tree for everything after it and a literal `git -C` for one command, so both are followed, as is a `cd` to the two substitutions above, to `~`, or to a variable a leading literal assignment set; a target only the shell can compute is not, and the push asks rather than being measured in a tree it is not coming from.
 Getting this wrong went both ways — a rebase demanded for an overlap that belonged to another worktree's branch, and a `git -C` push waved through when it carried the overlap outright.
 
 It measures each branch the push sends, at that branch's own tip.
@@ -620,10 +622,14 @@ If the `version` or `gitCommitSha` still shows the old release, the update didn'
 2. **Split** into simple-command segments on those operators and drop redirect targets aside, including fd-redirect forms (`git push … 2>&1`, `git log 2>/dev/null`) — the leading fd digit and the operator's target are both stripped so they aren't read as command arguments.
    Leading reserved words (`{`, `if`, `then`, `!`, `do`, `function NAME`) are dropped too, so `{ git push --force origin main; } 2>&1`, a conditional, a loop body and a function body are each judged by the command inside them.
    They also scope the working directory: a `cd` inside `{ … }`, an `if` or a loop moves what follows, as bash runs those in the current shell, while one inside `( … )`, in a pipeline stage, or in a backgrounded list — bare or inside a group — is undone when that fork ends.
-   A `cd` in a body that may not run — a conditional, a loop, a `case` arm, a function — leaves the directory after it unknown, and the command is judged against the session's own checkout.
+   A `cd` in a body that may not run — a conditional, a loop, a `case` arm, a function — leaves the directory after it unknown.
+   So does a `cd` whose target only the shell can compute.
+   No checkout stands in for an unknown directory, so its branch goes unread and `cd "$X" && git commit` asks on any branch, while `cd "$X" && git status` does not.
+   A `cd` to an unquoted `~` or `~/dir` is followed, and so is one to a variable the command set to a literal path, as in `S=/abs/dir; rm -rf "$S" && mkdir -p "$S" && cd "$S" && git init`.
+   That holds while every command between the two is an assignment, `git`, `gh`, `cd` or one of a fixed list that sets no shell variable (`mkdir`, `rm`, `echo`, `set`, …), and until something in the command may assign as it expands, arithmetic included.
    A `cd` behind `&&` or `||` may not run either.
    Behind `&&` it holds for the commands joined to it by `&&`, since none of them runs unless the `cd` did, so `make && cd ../wt && git commit` is judged in `../wt`.
-   Past that run, or behind `||`, bash may be in either tree, so the directory is unknown and no checkout stands in for it: `false && cd ../other; git commit` asks on any branch.
+   Past that run, or behind `||`, bash may be in either tree, so the directory is unknown: `false && cd ../other; git commit` asks on any branch.
    A `cd` that stays in the worktree it left is followed as before, since either way the command runs on the same branch.
    A `cd` may also fail, and bash then stays where it was.
    When its target is not a directory yet, or it has a second operand or an option some bash rejects, the command is judged both ways, once as if the `cd` landed and once as if it failed, and either one can stop it.
@@ -633,13 +639,13 @@ If the `version` or `gitCommitSha` still shows the old release, the update didn'
    Combined short flags (`git clean -fd`) are decomposed, and an abbreviated long option is written out the way git expands it (`git branch --forc` is `--force`; `git switch --forc` is ambiguous between `--force` and `--force-create`, so git refuses it and it is left as typed). cherry-pick and revert expand no abbreviation, so none is read there.
    A wrapped command gets every `ask` and `deny` the bare one would, but is never auto-approved: the wrapper can change the user or the environment, neither of which the classifier reads.
    The break-glass does lift through one, since the loss is the one measured, unless the wrapper changes directory.
-   A literal directory (`env -C dir`, `sudo -D dir`) is followed the way `git -C dir` is, so the branch judged is the one checked out there; a directory only the shell can compute (`env -C "$DIR"`), a `sudo -R` chroot, and a `sudo -i` login shell leave the command judged against the session's own checkout.
+   A literal directory (`env -C dir`, `sudo -D dir`) is followed the way `git -C dir` is, so the branch judged is the one checked out there; a directory only the shell can compute (`env -C "$DIR"`), a `sudo -R` chroot, and a `sudo -i` login shell leave its branch unread, so a branch-sensitive verb asks.
    A shell run on a `-c` string (`sh -c '…'`, `bash -lc '…'`, and `dash`, `zsh`, `ksh`) has the string judged as a command of its own, from the directory the shell starts in, so `sh -c 'git commit -m x'` on `main` asks as the bare commit does.
    Like a wrapper's, the body's `ask`s and `deny`s stand and its `allow`s defer, and the break-glass does not reach through the shell.
    A body that won't lex, or one nested more than four shells deep, defers.
    A command substitution's body, in any of its three spellings and quoted or not, is judged the same way, from the directory in force where it sits, so ``echo "`git commit -m x`"`` on `main` asks.
    So is an unquoted process substitution's, `<(…)` or `>(…)`, so `cat <(git commit -m x)` on `main` asks; quoted, bash leaves it as text.
-   A `cd` inside an ordinary or process substitution's body stays in its subshell, while a funsub runs in the current shell, so a literal `cd` in one moves the rest of the command the way a `cd` inside `{ }` does; one this hook cannot follow leaves the directory unknown, and the command is judged against the session's own checkout.
+   A `cd` inside an ordinary or process substitution's body stays in its subshell, while a funsub runs in the current shell, so a literal `cd` in one moves the rest of the command the way a `cd` inside `{ }` does; one this hook cannot follow leaves the directory unknown.
 4. **Classify** each segment as `allow` / `ask` / `deny` / `defer` / non-git: read-only git and gh and harmless mutations (`add`, `restore --staged`, `switch -c`, `worktree add`, branch/tag create) allow on any branch; branch-sensitive mutations (`commit`, `merge`, `rebase`, `cherry-pick`, `stash`, `push`) allow on a feature branch and ask on a protected one; destructive commands (`reset --hard`, `clean -f`, `branch -D`, and gh deletes/disables — a branch via `gh pr close --delete-branch` or `gh api -X DELETE …/git/refs/heads/…`; a repo via `gh repo delete` or `gh api -X DELETE repos/{o}/{r}`; a label via `gh label delete` / `gh api -X DELETE …/labels/…`; a release/secret/variable/gist/cache via `gh <sub> delete` (`secret`/`variable` also accept `remove`; a release asset via `gh release delete-asset`); a workflow via `gh workflow disable`) ask, except a clean-worktree `reset --hard` onto a tip proved unreachable that is also proved to orphan more than a reproducible merge or a published rebase, which denies; unknown or ambiguous forms defer.
    The branch is resolved with `git symbolic-ref`, in the tree the segment acts on — for Bash the session cwd, walked through a literal `cd` or `git -C`; for edits the file's own repo.
 5. **Combine** the segment verdicts: any `deny` → deny; else any `ask` → ask; else every segment must be recognized-safe → allow; else defer.

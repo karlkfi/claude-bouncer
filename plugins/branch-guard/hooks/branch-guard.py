@@ -592,8 +592,9 @@ BENIGN_COMMANDS = frozenset({'echo', 'printf', 'true', 'false', ':', 'pwd'})
 # Characters that make a path token something only a shell can resolve — a
 # parameter or command expansion, or a glob. Quoting is deliberately not
 # consulted: `'$HOME'` is a literal path to bash and reads as non-literal here,
-# which costs a stood-down probe rather than a wrongly-aimed one.
-NON_LITERAL_PATH_CHARS = frozenset('$`*?[]{}')
+# which costs a stood-down probe rather than a wrongly-aimed one. The last is
+# SUBST_MARK, standing in for a substitution.
+NON_LITERAL_PATH_CHARS = frozenset('$`*?[]{}\x1e')
 
 # The variables bash reads or sets itself (the Bourne and Bash variables of
 # the bash 5.2 manual). Assigning one changes what the shell does or leaves
@@ -619,6 +620,31 @@ UNBINDABLE_PREFIXES = ('BASH', 'COMP', 'HIST', 'LC_', 'READLINE_', 'GIT_',
 # The separators a followed assignment may sit among. Any other mark opens or
 # closes a compound command, whose scoping the binding walk does not model.
 BINDING_MARKS = frozenset({';', '\n', '&&', '||', '|', '|&', '&'})
+# Commands the binding walk crosses because none sets a shell variable:
+# programs, which run in a process of their own, and builtins that set none.
+# Named one by one, since a word left off may be a builtin that does or a
+# function from the user's profile.
+VARIABLE_KEEPERS = frozenset({
+    'awk', 'basename', 'bash', 'cat', 'chmod', 'cp', 'curl', 'cut', 'date',
+    'diff', 'dirname', 'find', 'grep', 'head', 'jq', 'ln', 'ls', 'make',
+    'mkdir', 'mv', 'python3', 'rm', 'rmdir', 'rsync', 'sed', 'sh', 'sort',
+    'tail', 'tar', 'tee', 'touch', 'tr', 'uniq', 'wc', 'xargs',
+    ':', 'echo', 'false', 'printf', 'pwd', 'set', 'sleep', 'true',
+})
+# A `printf` format that stores into the variable an argument names.
+PRINTF_N_RE = re.compile(r"%[-+ #0-9.*'hlLjzt]*n")
+# An expansion that can set a variable, which bash does in the shell itself
+# whatever program the word is for: arithmetic, in `$(( ))` or in a subscript
+# or substring offset that is not a plain number, `${N:=x}`, a funsub, `${!N}`,
+# and `{N}>file`.
+ASSIGNING_RE = re.compile(
+    r'\$\(\(|\$\[|\$\{[\s|(!]|\{[A-Za-z_]\w*\}[<>]'
+    r'|\$\{#?[\w@*]+(?:\[(?![\d@*]+\]\})|:?=|:(?![-?+]|\d+(?::\d+)?\}))')
+# The name after an escaped `$`, and an escaped `$(` opening one of
+# CD_SUBSTITUTIONS. The lexer drops the backslash, so either reads afterwards
+# as the expansion it is not.
+ESCAPED_NAME_RE = re.compile(r'\\\$[\\\'"{]*(\w+)')
+ESCAPED_SUBST_RE = re.compile(r'\\\$[\\\'"]*\([\\\'"\s]*(?:pwd|git)\b')
 # `$NAME` or `${NAME}`. `$$` is matched so that `$$W` reads as the PID then
 # `W`, as bash reads it, rather than as `$` before `$W`.
 VAR_REF_RE = re.compile(r'\$(?:\$|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})')
@@ -1656,6 +1682,18 @@ def is_cd_substitution(inner):
         return False
 
 
+def cd_target(token, cwd):
+    """A `cd` operand as `cd_substitution` computes it, with a leading `~` or
+    `~/` replaced by the home directory. bash expands that only where no part
+    of the word is quoted. One in a command that names HOME any other way than
+    by reading it, or that holds an escaped `~`, is left unread."""
+    if token.split('/', 1)[0] == '~' and not getattr(token, 'quotes', None) \
+            and '\\~' not in _bash_command \
+            and not re.search(r'(?<![$\w{])HOME\b', _bash_command):
+        return (os.environ.get('HOME') or '~') + token[1:]
+    return cd_substitution(token, cwd)
+
+
 def cd_substitution(token, cwd):
     """`token` with a leading double-quoted `$(pwd)` or
     `$(git rev-parse --show-toplevel)` replaced by the directory it prints
@@ -1663,9 +1701,10 @@ def cd_substitution(token, cwd):
     itself when it opens with neither, and None when that directory is
     unknown. Unquoted, the lexer splits a `$(` apart, and single-quoted or
     escaped it is literal text, which posix shlex leaves indistinguishable
-    from the substitution, so any `\\$` in the command keeps it unread."""
+    from the substitution, so an escaped one anywhere in the command keeps it
+    unread."""
     if not token.startswith('$(') or getattr(token, 'quotes', None) != {'"'} \
-            or '\\$' in _bash_command:
+            or ESCAPED_SUBST_RE.search(_bash_command):
         return token
     end = token.find(')')
     if end < 0 or not is_cd_substitution(token[2:end]):
@@ -1694,10 +1733,10 @@ def held_by_another(rp, session_id):
 def cd_destination(tokens, cwd):
     """Where a `cd` segment leaves the shell, as (is_cd, directory):
 
-      (True, path)  — a `cd` with a single literal operand, or one opening
-                      with a substitution `cd_substitution` computes
+      (True, path)  — a `cd` with a single literal operand, or one
+                      `cd_target` computes
       (True, None)  — a `cd` the hook can't follow: no operand (`$HOME`),
-                      `cd -` (`$OLDPWD`), or a `$VAR`/`$(…)`/glob/`~` target
+                      `cd -` (`$OLDPWD`), or a `$VAR`/`$(…)`/glob/`~user` target
       (False, None) — not a `cd` at all
 
     The two True cases are what separate re-aiming a probe from standing it
@@ -1714,7 +1753,7 @@ def cd_destination(tokens, cwd):
     for t in tokens[i + 1:]:
         if t.startswith('-'):
             continue
-        t = cd_substitution(t, cwd)
+        t = cd_target(t, cwd)
         if t is None or not is_literal_path(t):
             return (True, None)
         return (True, resolve_path(cwd, t))
@@ -1751,7 +1790,7 @@ def cd_may_fail(tokens, cwd):
             operands.append(t)
     if len(operands) != 1 or operands[0] == '-':
         return len(operands) > 1
-    t = cd_substitution(operands[0], cwd)
+    t = cd_target(operands[0], cwd)
     if t is None or not is_literal_path(t) or not (cwd or os.path.isabs(t)):
         return False
     # bash fails `missing/../sibling` on its first part. `resolve_path` folds
@@ -1852,7 +1891,14 @@ def group_cwd(frames, flat, apart, pos, cwd):
 
 
 def holds_funsub(seg):
-    return any(FUNSUB_RE.search(t) or FUNSUB_MARK_RE.search(t) for t in seg)
+    """True where a word holds a funsub the shell itself runs: one
+    `mask_funsubs` numbered. Any other sits in a subshell or is quoted text,
+    unless the command holds the sentinel, when none is numbered."""
+    return any(FUNSUB_MARK_RE.search(t) or unmasked_funsub(t) for t in seg)
+
+
+def unmasked_funsub(tok):
+    return '\x1e' in _bash_command and FUNSUB_RE.search(tok)
 
 
 def mask_funsubs(text):
@@ -1889,20 +1935,18 @@ def list_exit(text, cwd, depth):
     segments = command_segments(tokens, tail)
     invs = [parse_invocation(s) for s, _, _ in segments]
     here = None
-    for _, here, _ in segment_cwds(segments, tail, invs, cwd,
-                                   funsub_exit=funsub_exits(bodies, depth + 1)):
+    for _, here in segment_cwds(segments, tail, invs, cwd,
+                                funsub_exit=funsub_exits(bodies, depth + 1)):
         pass
     return here
 
 
 def funsub_exits(bodies, depth):
     """For `segment_cwds`: the cwd a segment's numbered funsubs leave the
-    shell in, each walked from where the last one left it. A funsub
-    `mask_funsubs` did not number, such as one inside a `$( )`, leaves it
-    unknown."""
+    shell in, each walked from where the last one left it."""
     def exit_cwd(seg, cwd):
         for t in seg:
-            if FUNSUB_RE.search(t):
+            if unmasked_funsub(t):
                 return None
             for k in FUNSUB_MARK_RE.findall(t):
                 cwd = list_exit(bodies[int(k)], cwd, depth)
@@ -1936,8 +1980,8 @@ def ends_and_run(flat, pos):
 
 def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
                  funsub_exit=lambda seg, cwd: None):
-    """Each segment's index with the cwd it runs in, in source order, and
-    whether that cwd is blind.
+    """Each segment's index with the cwd it runs in, in source order, or None
+    where the hook can't name it.
 
     A literal `cd` moves the cwd for everything after it, scoped the way bash
     scopes it (Q302). A funsub runs in the current shell, as its word is
@@ -1947,28 +1991,25 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
     that is None, as after a `cd $VAR` (Q383, Q427). A `cd`, or a `{ }` that
     moved the cwd, behind `&&` or `||` may not run (Q303). Behind `&&` it
     holds along the run of `&&` after it, since nothing there runs unless it
-    did; past that run, or behind `||`, the cwd is blind: unknown, and bash
-    may be in either tree, so no directory is a fair place to read HEAD
-    instead. A `cd` that stays in the worktree it left is followed as before:
-    both trees are one.
+    did; past that run, or behind `||`, it is unknown, since bash may be in
+    either tree. A `cd` that stays in the worktree it left is followed as
+    before: both trees are one.
 
     Every `cd` is taken to land, except in the pass `failed_cd_verdicts`
     makes. There one that may fail moves nothing, and the segments that run
     only if it landed, the `&&` run after it, are not yielded."""
     global _cd_doubted
-    frames, sure, joins, blind, roots = [], [False], [], False, {}
+    frames, sure, joins, roots = [], [False], [], {}
     unreached = [False]
     flat, apart = compound_layout(segments, tail)
 
     def behind(op, prior, dest):
-        nonlocal blind
         if dest is None or op is None or prior is not None \
                 and same_worktree(prior, dest, roots):
             return dest
         if op == '&&':
             sure[-1] = True
         elif op == '||':
-            blind = True
             return None
         return dest
 
@@ -1994,7 +2035,7 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
             if ends_and_run(flat, pos):
                 unreached[-1] = False
                 if sure[-1]:
-                    seg_cwd, blind, sure[-1] = None, True, False
+                    seg_cwd, sure[-1] = None, False
             seg_cwd = step(pos, seg_cwd)
             continue
         seg = segments[at][0]
@@ -2004,7 +2045,7 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
             continue
         moved = runs_funsub(seg)
         own = funsub_exit(seg, seg_cwd) if moved else seg_cwd
-        yield at, own, blind and own is None
+        yield at, own
         if pos in apart:
             continue
         # A `case` arm ends at a `;;` no mark records, so the next arm would
@@ -2040,27 +2081,45 @@ def expand_bound(tok, values):
     return word
 
 
-def bind_assignments(seg, values):
-    """Fold a segment made only of `NAME=<literal path word>` assignments into
-    `values` and return True; return False, possibly having folded some, for
-    anything else.
+def bind_assignments(seg, values, sure, escaped=frozenset()):
+    """Fold a segment made only of `NAME=word` assignments into `values`.
 
-    A name in the hook's own environment is refused because it is probably
-    exported, and its new value would reach git as well; the Bash tool's
-    shell inherits Claude Code's environment, though its profile may export
-    more, which UNBINDABLE_PREFIXES covers for the names git reads."""
+    True when each was a literal path word and bound. None when one was not, or
+    when the segment may not have run (`sure` false) or its name is `escaped`:
+    the name is unknown from here on, so it is dropped. False for any other segment, and for a name the
+    walk cannot cross at all. A name in the hook's own environment is one,
+    because it is probably exported, and its new value would reach git as well;
+    the Bash tool's shell inherits Claude Code's environment, though its
+    profile may export more, which UNBINDABLE_PREFIXES covers for the names git
+    reads."""
     if not seg or not all(is_assignment(t) for t in seg):
         return False
+    bound = True
     for t in seg:
         name, form, raw = split_assignment(t)
         if form != ASSIGN_PLAIN or name in BASH_VARIABLES or name in os.environ \
                 or name.startswith(UNBINDABLE_PREFIXES):
             return False
         value = raw if "'" in getattr(t, 'quotes', ()) else expand_bound(raw, values)
-        if not is_literal_path(value) or any(c.isspace() for c in value):
-            return False
-        values[name] = str(value)
-    return True
+        if sure and name not in escaped and is_literal_path(value) \
+                and not any(c.isspace() for c in value):
+            values[name] = str(value)
+        else:
+            values.pop(name, None)
+            bound = None
+    return bound
+
+
+def keeps_variables(seg):
+    """True for a segment that runs one of VARIABLE_KEEPERS. `printf -v NAME`
+    and a `%n` set a variable, and so may a format the shell computes."""
+    prog = seg[0].rsplit('/', 1)[-1] if seg else ''
+    if prog != 'printf':
+        return prog in VARIABLE_KEEPERS
+    fmt = (seg[2:3] if seg[1:2] == ['--'] else seg[1:2]) or ['']
+    computed = getattr(fmt[0], 'quotes', None) != {"'"} and set(fmt[0]) & {'$', '`'}
+    return not (computed or PRINTF_N_RE.search(fmt[0])
+                or seg[1:2] != ['--'] and fmt[0].startswith('-'))
 
 
 def bind_literal_vars(cmd, segments, tail):
@@ -2068,40 +2127,53 @@ def bind_literal_vars(cmd, segments, tail):
     substituted into the git/gh segments after it, and the indices of those
     assignments, which `judge_segments` reads as `benign`.
 
-    Only the opening run of assignments, git/gh invocations and plain `cd`s is
-    walked: a git or gh process cannot change the shell's variables, a `cd`
-    changes only PWD, OLDPWD and DIRSTACK, which never bind, and anything
-    else might.
+    Only the opening run of assignments, git/gh invocations, plain `cd`s and
+    VARIABLE_KEEPERS is walked: a program cannot change the shell's variables,
+    a `cd` changes only PWD, OLDPWD and DIRSTACK, which never bind, and
+    anything else might.
     A bound value is substituted into a `cd` target too, so `cd_destination`
     can follow `cd "$S/repo"`. An assignment binds only where it certainly
     ran and lasted: at the start of its and-or list, not followed by `||`,
-    not in a pipeline stage or a background job.
+    not in a pipeline stage, a background job or a `( )`. Elsewhere, or with a
+    value only the shell can compute, it unbinds its name.
 
     The value goes into every later git/gh word, not only the operand that
     needed it, because the `benign` would otherwise let an arm read `$B` as an
-    opaque name: `B=main; git branch -f "$B"` must be judged on `main`. A `\\$`
-    anywhere stops the walk, since the lexer cannot say which `$` it
-    escaped."""
-    if '\\$' in cmd:
+    opaque name: `B=main; git branch -f "$B"` must be judged on `main`. A name
+    that follows a `\\$` anywhere never binds, since the lexer cannot say which
+    `$` it escaped, and an expansion that can assign stops the walk, since the
+    shell runs it whichever command holds it."""
+    if ASSIGNING_RE.search(cmd):
         return segments, frozenset()
     flat, apart = compound_layout(segments, tail)
-    out, values, bound = list(segments), {}, set()
+    out, values, bound, depth = list(segments), {}, set(), 0
+    escaped = frozenset(ESCAPED_NAME_RE.findall(cmd))
     for pos, at in enumerate(flat):
         if not isinstance(at, int):
-            if at in BINDING_MARKS:
-                continue
-            break
+            # `f()` opens a function, whose body runs with later values.
+            if at == '(' and flat[pos + 1:pos + 2] != [')']:
+                depth += 1
+            elif at == ')' and depth:
+                depth -= 1
+            elif at not in BINDING_MARKS:
+                break
+            continue
         seg, writes, marks = segments[at]
         if parse_invocation(seg) is not None or seg[:1] == ['cd']:
             out[at] = ([expand_bound(t, values) for t in seg], writes, marks)
             continue
+        if keeps_variables(seg):
+            continue
         nxt = pos + 1
         while nxt < len(flat) and flat[nxt] == '\n':
             nxt += 1
-        if writes or pos in apart or joined_by(flat, pos) is not None \
-                or flat[nxt:nxt + 1] == ['||'] or not bind_assignments(seg, values):
+        sure = not (writes or depth or pos in apart or flat[nxt:nxt + 1] == ['||']
+                    or joined_by(flat, pos) is not None)
+        took = bind_assignments(seg, values, sure, escaped)
+        if took is False:
             break
-        bound.add(at)
+        if took:
+            bound.add(at)
     return out, frozenset(bound)
 
 
@@ -2849,6 +2921,11 @@ def classify_git(sub, args, branch, policy, cwd, probe, mode='',
         if policy == 'off':
             return ('defer', None)
         if branch is None:
+            # A refspec that names a protected branch needs no branch read, and
+            # the clone it runs in may be one this command is about to make.
+            verdict = push_decision(args, None, 'protected')
+            if verdict[0] == 'ask-shared':
+                return verdict
             return ('defer', None) if probe else ('ask', UNNAMED_REPO)
         sent = []
         decision, reason = push_decision(
@@ -3833,7 +3910,7 @@ def shell_c_body(seg):
     return (argv[j] if j < len(argv) else None, env, chdir)
 
 
-def body_verdicts(shell, seg_cwd, cwd, head_base, ctx, depth):
+def body_verdicts(shell, seg_cwd, cwd, ctx, depth):
     """The protective verdicts in a shell's `-c` body (Q297), judged from the
     directory the shell starts in. The segment running the shell stands as
     `nongit` beside them, so a body's `allow` approves nothing: the shell can
@@ -3845,19 +3922,16 @@ def body_verdicts(shell, seg_cwd, cwd, head_base, ctx, depth):
         return verdicts
     for hop in chdir:
         if hop is None or not is_literal_path(hop):
-            seg_cwd = head_base = None
+            seg_cwd = None
             break
-        seg_cwd, head_base = resolve_path(seg_cwd, hop), resolve_path(head_base, hop)
-    return verdicts + judged_body(body, env, seg_cwd, cwd, head_base, ctx,
-                                  depth + 1)
+        seg_cwd = resolve_path(seg_cwd, hop)
+    return verdicts + judged_body(body, env, seg_cwd, cwd, ctx, depth + 1)
 
 
-def judged_body(body, env, seg_cwd, cwd, head_base, ctx, depth):
+def judged_body(body, env, seg_cwd, cwd, ctx, depth):
     """The `ask`/`ask-shared`/DENY_ROUTES verdicts in a body bash runs as a
     command of its own, judged from `seg_cwd`, none of them liftable, so a
     body never grants an allow."""
-    if seg_cwd is not None:
-        head_base = seg_cwd
     text = strip_heredocs(shell_stdin_as_c(body))
     masked, funsubs = mask_funsubs(text)
     try:
@@ -3870,9 +3944,9 @@ def judged_body(body, env, seg_cwd, cwd, head_base, ctx, depth):
     for inv in invs:
         if inv:
             inv['env'] = {**env, **inv['env']}
-    inner = judge_segments(segments, tail, invs, seg_cwd, cwd, head_base, ctx,
-                           depth, funsubs=funsubs)
-    inner += substitution_verdicts(text, seg_cwd, cwd, head_base, ctx, depth)
+    inner = judge_segments(segments, tail, invs, seg_cwd, cwd, ctx, depth,
+                           funsubs=funsubs)
+    inner += substitution_verdicts(text, seg_cwd, cwd, ctx, depth)
     return protective(inner)
 
 
@@ -3886,9 +3960,10 @@ def protective(verdicts):
 # rarely holds the sentinel; one that does is left unplaced.
 SUBST_MARK = '\x1e'
 MARK_RE = re.compile(SUBST_MARK + r'(\d+)' + SUBST_MARK)
+UNPLACED = object()
 
 
-def substitution_verdicts(text, seg_cwd, cwd, head_base, ctx, depth):
+def substitution_verdicts(text, seg_cwd, cwd, ctx, depth):
     """The protective verdicts in every command substitution in `text`
     (Q383): `$(…)`, backticks and funsubs, quoted or not, and every unquoted
     process substitution, whose body bash runs as surely (Q420). A `$(…)`
@@ -3906,12 +3981,9 @@ def substitution_verdicts(text, seg_cwd, cwd, head_base, ctx, depth):
         return []
     bodies, spans, funsubs = zip(*found)
     verdicts = []
-    for body, place in zip(bodies, substitution_cwds(text, spans, funsubs, seg_cwd)):
-        if place is None:
-            continue
-        start, blind = place
-        verdicts += judged_body(body, {}, start, cwd,
-                                None if blind else head_base, ctx, depth + 1)
+    for body, start in zip(bodies, substitution_cwds(text, spans, funsubs, seg_cwd)):
+        if start is not UNPLACED:
+            verdicts += judged_body(body, {}, start, cwd, ctx, depth + 1)
     return verdicts
 
 
@@ -3921,11 +3993,10 @@ def substitution_cwds(text, spans, funsubs, seg_cwd):
     stream carries its position to `segment_cwds`. A `cd` inside a `$(…)` or
     backtick body runs in a subshell and moves nothing outside it, while a
     funsub's moves its caller. One the walk never reaches — a redirect
-    target, or a string already holding the sentinel — gets None. Each place
-    carries whether that cwd is blind, as `segment_cwds` says. In the pass
-    where a `cd` fails, one never reached has no place, and the first pass is
-    its only verdict."""
-    places = [None if _cd_fails else (None, False)] * len(spans)
+    target, or a string already holding the sentinel — is placed where the
+    text starts (Q437). In the pass where a `cd` fails it is UNPLACED, and the
+    first pass is its only verdict."""
+    places = [UNPLACED if _cd_fails else seg_cwd] * len(spans)
     if SUBST_MARK in text:
         return places
     out, last = [], 0
@@ -3959,11 +4030,11 @@ def substitution_cwds(text, spans, funsubs, seg_cwd):
                 cwd = list_exit(command_substitutions(text[start:end])[0], cwd, 0)
         return cwd
 
-    for at, here, blind in segment_cwds(
+    for at, here in segment_cwds(
             segments, tail, invs, seg_cwd,
             lambda seg: any(funsubs[k] for k in held(seg)), exit_cwd):
         for k in held(segments[at][0]):
-            places[k] = (starts.get(k, here), blind)
+            places[k] = starts.get(k, here)
     return places
 
 
@@ -3985,7 +4056,7 @@ def failed_cd_verdicts(judge):
         _cd_fails = False
 
 
-def judge_segments(segments, tail, invs, seg_cwd, cwd, head_base, ctx, depth=0,
+def judge_segments(segments, tail, invs, seg_cwd, cwd, ctx, depth=0,
                    bound=frozenset(), funsubs=()):
     """[(verdict, reason, overridable)] for each segment, in source order.
 
@@ -3995,23 +4066,21 @@ def judge_segments(segments, tail, invs, seg_cwd, cwd, head_base, ctx, depth=0,
     command had already left — a deny for an overlap belonging to the
     session's branch rather than the pushed one, and an allow for a `git -C`
     push that really did overlap. Where the target is one the hook can't
-    resolve, `probe` goes false and the probes stand down. `cwd` is the tree
-    the command is judged against, and `head_base` where HEAD is read after a
-    `cd` the hook couldn't follow — None where no directory is a fair guess.
+    resolve, `probe` goes false, the probes stand down, and a branch-sensitive
+    verb asks. `cwd` is the tree the command is judged against.
     `bound` holds the assignments `bind_literal_vars` already substituted,
     and `funsubs` the bodies `mask_funsubs` numbered in `segments`."""
     verdicts = []
-    for at, seg_cwd, blind in segment_cwds(
+    for at, seg_cwd in segment_cwds(
             segments, tail, invs, seg_cwd,
             funsub_exit=funsub_exits(funsubs, depth)):
         (seg, writes, _), inv = segments[at], invs[at]
         if at in bound:
             verdicts.append(('benign', None, False))
             continue
-        base = None if blind else head_base
         shell = shell_c_body(seg) if inv is None else None
         if shell:
-            verdicts += body_verdicts(shell, seg_cwd, cwd, base, ctx, depth)
+            verdicts += body_verdicts(shell, seg_cwd, cwd, ctx, depth)
         elif inv is None:
             is_cd, dest = cd_destination(seg, seg_cwd)
             # A non-git segment rides along only if it's a pure read-only
@@ -4044,11 +4113,10 @@ def judge_segments(segments, tail, invs, seg_cwd, cwd, head_base, ctx, depth=0,
                 verdicts.append(('nongit', None, False))
         else:
             inv_cwd = invocation_cwd(seg_cwd, inv)
-            # The session's own branch is no answer for a repository the
-            # invocation re-aims and the hook can't name: None, which the
-            # branch-sensitive verbs ask on. A `cd` it couldn't follow still
-            # reads the session's branch.
-            head_cwd = inv_cwd or invocation_cwd(seg_cwd or base, inv, True)
+            # The session's own branch is no answer for a repository the hook
+            # can't name, whether the invocation re-aims it or a `cd` ahead of
+            # it did (Q347): None, which the branch-sensitive verbs ask on.
+            head_cwd = inv_cwd or invocation_cwd(seg_cwd, inv, True)
             seg_branch = branch_in(head_cwd, ctx['branches']) if head_cwd else None
             ctx['seen'].add(seg_branch)
             verdict, reason = classify_segment(
@@ -4111,10 +4179,10 @@ def main():
                'branches': {}, 'roots': {}, 'seen': seen}
 
         def judge_inner():
-            return substitution_verdicts(cmd, cwd, cwd, cwd, ctx, 0)
+            return substitution_verdicts(cmd, cwd, cwd, ctx, 0)
 
         def judge_outer():
-            return judge_segments(segments, tail, invs, cwd, cwd, cwd, ctx,
+            return judge_segments(segments, tail, invs, cwd, cwd, ctx,
                                   bound=bound, funsubs=funsubs)
 
         inner = judge_inner()
