@@ -6070,10 +6070,10 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                     i += 1
                 top[4], pdepth, pstarted = 2, 0, False
             i += 1; continue
-        if closed and not is_operator(t, REDIR | DUP) and not (
-                t.isdigit() and i + 1 < len(tokens)
-                and is_operator(tokens[i + 1], REDIR | DUP)):
-            closed = None                         # `} then cd x | y` pipes `cd x`
+        if closed and cmd_pos and is_reserved_word(t):
+            # `} then cd x | y` pipes the `cd`. Anything else bash takes after
+            # a closer is a redirect, `<>` and `{fd}>` included.
+            closed = None
         if cmd_pos and (is_reserved_word(t) or t in ('for', 'select')
                         and getattr(t, 'quoted_from', None) is None):
             if t == 'function' and i + 1 < len(tokens):

@@ -6024,6 +6024,16 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
         self.assertNotIn(self._decision(
             "if { cd ..; } then true | cat; fi; cat x"), ("allow", None))
 
+    def test_a_redirect_after_a_closer_leaves_the_pipe_to_the_group(self):
+        for redir in ("", "> out", "2>&1", "<> in.txt", "2<> in.txt",
+                      "{fd}> out", "{fd}< in.txt", "<<< a"):
+            for body in ("{ cd sub; }", "if true; then cd sub; fi",
+                         "case a in a) cd sub;; esac"):
+                for end in ("| cat", "& wait"):
+                    cmd = "%s %s %s; cat ../%s" % (body, redir, end, self.TARGET)
+                    with self.subTest(cmd=cmd):
+                        self.assertIn(self._decision(cmd), ("ask", "deny"))
+
     def test_leaving_early_does_not_move_the_body(self):
         for cmd in ("for i in 1 2; do cat x; cd sub; cat x || break; cd ..; done",
                     "for i in 1 2; do cat x; break; done; cat x",
