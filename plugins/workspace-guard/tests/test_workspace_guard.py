@@ -5888,6 +5888,101 @@ class LoopReassignTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 
+class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
+    """Q447: a `cd` below a read in a loop body moves the read on the next pass.
+
+    Every shape was driven under bash 5.3.15 to see which file each pass reads.
+    """
+
+    def test_a_read_above_a_cd_is_not_judged_from_the_first_pass(self):
+        for cmd in ("for i in 1 2; do cat x; cd ..; done",
+                    "for i in 1 2; do cat x; cd ../%s; done",
+                    "while true; do cat x; cd ..; done",
+                    "until false; do cat x; cd ..; done",
+                    "select s in a; do cat x; cd ..; done",
+                    "for ((i=0;i<2;i++)); do cat x; cd ..; done",
+                    "for i in 1 2; { cat x; cd ..; }",
+                    "while cat x; do cd ..; done",
+                    "for i in 1 2; do cat < x; cd ..; done",
+                    "for i in 1 2; do cat x; pushd ..; done",
+                    "for i in 1 2; do cat x; if true; then cd ..; fi; done",
+                    "for i in 1 2; do cat x; eval 'cd ..'; done",
+                    "m() { cd ..; }; for i in 1 2; do cat x; m; done",
+                    "for i in 1 2; do cat x; : ${ cd ..; }; done",
+                    "D=..; for i in 1 2; do cat x; cd $D; done",
+                    "for i in 1 2; do for j in 1; do cat x; done; cd ..; done",
+                    "for i in 1 2; do cat x; for j in 1 2; do cd ..; done; "
+                    "cd sub; done",
+                    # Two passes of the inner loop, one `cd` back.
+                    "for i in 1 2; do cat x; for j in 1 2; do cd sub; done; "
+                    "cd ..; done",
+                    "for i in 1 2; do cat x; cd ..; done | cat",
+                    "(for i in 1 2; do cat x; cd ..; done)",
+                    "eval 'for i in 1 2; do cat x; cd ..; done'"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(
+                    cmd.replace("%s", self.TARGET)))
+
+    def test_a_substitution_above_a_cd_is_not_either(self):
+        for cmd in ("for i in 1 2; do echo \"$(cat x)\"; cd ..; done",
+                    "echo \"$(for i in 1 2; do cat x; cd ..; done)\"",
+                    "D=..; for i in 1 2; do echo \"$(cat x)\"; cd $D; done",
+                    "for i in 1 2; do cat <<E; cd ..; done\n$(cat x)\nE"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
+    def test_where_a_moving_loop_ends_is_unknown(self):
+        for cmd in ("cd sub; for i in 1 2; do cd ..; done; cat x",
+                    "cd sub; for i in 1 2; do cd ..; cat x; done",
+                    # The hook does not count passes, so one is no exception.
+                    "for i in 1; do cd sub; done; cat ../in.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
+    def test_a_continue_skips_the_cd_back(self):
+        for cmd in ("for i in 1 2; do cat x; cd sub; continue; cd ..; done",
+                    "for i in 1 2; do cat x; cd sub; "
+                    "for j in 1; do continue 2; done; cd ..; done"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
+    def test_a_pass_that_ends_where_it_started_is_still_followed(self):
+        root = self.workspace
+        for cmd in ("for i in 1 2; do cd sub; cat ../in.txt; cd ..; done",
+                    "for i in 1 2; do cat x; cd sub; cat ../in.txt; cd ..; done; "
+                    "cat in.txt",
+                    "for i in 1 2; do cat x; cd %s; done" % root,
+                    "for i in 1 2; do cd %s/sub; cat ../in.txt; done" % root,
+                    "for i in 1 2; do cat x; cd \"$(pwd)\"; done",
+                    "D=sub; for i in 1 2; do cat x; cd $D; cd ..; done",
+                    "for i in 1 2; do (cd ..); cat x; done",
+                    "for i in 1 2; do (cat x; cd ..); done",
+                    "for i in 1 2; do cat x; cd .. | true; done",
+                    "for i in 1 2; do cat x; env cd ..; done",
+                    "for i in 1 2; do cat x; (cd sub; continue); done",
+                    "for i in 1 2; do cat x; cd sub; "
+                    "for j in 1 2; do continue; done; cd ..; done",
+                    "for i in 1 2; do cd ..; done; cd %s; cat x" % root):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
+    def test_deep_nesting_is_bounded(self):
+        def nested(n):
+            return ("for i in 1 2; do cd sub; " * n + "cat in.txt; "
+                    + "cd ..; done; " * n)
+        self.assertEqual("allow", self._decision(nested(20)))
+        self.assertEqual("deny", self._decision(
+            nested(guard.MAX_LOOP_NESTING + 10)))
+
+    def test_a_relative_cd_from_an_unknown_cwd_stays_unknown(self):
+        for cmd in ("cd \"$Q\"; cd sub; cat x",
+                    "cd \"$Q\"; cd sub; echo \"$(cat x)\""):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+        self.assertEqual("allow", self._decision(
+            "cd \"$Q\"; cd %s; cat x" % self.workspace))
+
+
 class SubshellCdTests(OutsideParentFixture, unittest.TestCase):
     """Q173: a `cd` in a subshell moves that subshell and nothing after it.
 
@@ -6237,8 +6332,7 @@ class PipedCompoundCdTests(OutsideParentFixture, unittest.TestCase):
     def test_an_unpiped_compound_still_moves_the_cwd(self):
         for cmd in ("{ cd sub; }; cat ../in.txt",
                     "{ cd sub; } && cat ../in.txt",
-                    "if true; then cd sub; fi; cat ../in.txt",
-                    "for i in 1; do cd sub; done; cat ../in.txt"):
+                    "if true; then cd sub; fi; cat ../in.txt"):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 

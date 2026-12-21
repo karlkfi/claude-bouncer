@@ -5238,9 +5238,10 @@ def apply_cd(kind, arg, cwd, unknown):
     tracked cwd: `$(pwd)` is the identity, `$(git rev-parse --show-toplevel)`
     the nearest `.git` ancestor. Unresolvable — no `.git` boundary,
     git-discovery env vars set — leaves the cd untracked, as does every other
-    shape `classify_cd` could not read.
+    shape `classify_cd` could not read, and a relative target from a cwd that is
+    already unknown.
     """
-    if kind == 'arg':
+    if kind == 'arg' and (os.path.isabs(arg) or not unknown):
         return os.path.realpath(
             arg if os.path.isabs(arg) else os.path.join(cwd, arg)), False
     if kind == 'subst' and not unknown:
@@ -5378,8 +5379,8 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
     if tokens is not None:
         cwd, unknown, hd_i = base_cwd, base_cwd_unknown, 0
         usable = set(inherited or ())
-        scopes, saved_shells, hs = [], [], []
-        groups = split_groups(tokens, scopes, hs, lastpipe)
+        scopes, saved_shells, hs, loops = [], [], [], []
+        groups = split_groups(tokens, scopes, hs, lastpipe, loops)
 
         def funsubs_in(tokens):
             for tok in tokens if texts is not None else ():
@@ -5387,16 +5388,28 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                     idx = int(m.group(1))
                     if idx < len(bodies) and texts[idx].startswith('${'):
                         yield bodies[idx]
-        funcs = cd_functions(groups, scopes, funcs, moves=lambda g: any(
-            funsub_moves(b, funcs, lastpipe) for b in funsubs_in(g)),
-            lastpipe=lastpipe)
+
+        def moves(g):
+            return any(funsub_moves(b, funcs, lastpipe) for b in funsubs_in(g))
+
+        def restore(g):
+            out = [t if texts is None else MARK_RE.sub(
+                lambda m: texts[int(m.group(1))]
+                if int(m.group(1)) < len(texts) else m.group(0), t) for t in g]
+            live = {n: v for n, v in (stable_vars or {}).items() if n in usable}
+            return [substitute_vars(t, live) for t in out] if live else out
+        funcs = cd_functions(groups, scopes, funcs, moves=moves,
+                             lastpipe=lastpipe)
+        passes = LoopPasses(loops, groups, scopes, moves, lastpipe)
         left_unknown = False
-        for (g, g_redir, _persists, _pipe, nhd), (shells, own), g_hs in zip(
-                groups, scopes, hs):
+        for k, ((g, g_redir, _persists, _pipe, nhd), (shells, own), g_hs) \
+                in enumerate(zip(groups, scopes, hs)):
             # A `lastpipe` stage before this one left the cwd unknown.
             unknown = unknown or left_unknown
             left_unknown = own is None
             cwd, unknown = enter_shell(saved_shells, shells, cwd, unknown)
+            for loop in passes.starting.get(k, ()):
+                unknown = unknown or passes.drift(loop, cwd, restore, funcs)
             # Read the positions before applying this group's own `cd`: a
             # substitution is expanded to build the command line the `cd` then
             # runs on, so `cd $(dirname x)` resolves `x` where the string
@@ -5419,13 +5432,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                 if hd_i < len(hd_cwd):
                     hd_cwd[hd_i] = (cwd, unknown)
                 hd_i += 1
-            restored = [t if texts is None else MARK_RE.sub(
-                lambda m: texts[int(m.group(1))]
-                if int(m.group(1)) < len(texts) else m.group(0), t) for t in g]
-            if stable_vars and usable:
-                live = {k: v for k, v in stable_vars.items() if k in usable}
-                if live:
-                    restored = [substitute_vars(t, live) for t in restored]
+            restored = restore(g)
             # Decide the peel on `g`, then apply it to `restored` by index.
             # `MARK_RE.sub` and `substitute_vars` both hand back a plain `str`
             # -- `re.sub` does so even when nothing matches -- so `restored`
@@ -5535,6 +5542,88 @@ def loop_assigned(span, names, varmap):
                 probe.pop(split_assignment(t)[0], None)
         poison_vars(sub_g, probe)
     return set(names) - probe.keys()
+
+
+# Loops nested deeper than this are taken to move the cwd, which bounds the
+# recursion in `LoopPasses.drift`.
+MAX_LOOP_NESTING = 50
+
+
+class LoopPasses(object):
+    """Which loops of a string start a pass where the last one ended (Q447).
+
+    bash runs a loop's body again from the directory the previous pass left, so
+    a `cd` below a read in the body moves that read. ``loops``, ``groups`` and
+    ``scopes`` are what `split_groups` records, and ``moves`` says whether a
+    group holds a funsub that moves the cwd.
+    """
+
+    def __init__(self, loops, groups, scopes, moves, lastpipe):
+        self.groups, self.scopes, self.moves = groups, scopes, moves
+        self.lastpipe, self.settled, self.steps = lastpipe, set(), {}
+        self.starting, self.children = {}, {}
+        enclosing = []
+        for loop in sorted(loops, key=lambda sp: (sp[0], -sp[1])):
+            self.starting.setdefault(loop[0], []).append(loop)
+            while enclosing and enclosing[-1][1] < loop[1]:
+                enclosing.pop()
+            if enclosing:
+                self.children[enclosing[-1]].append(loop)
+            self.children[loop] = []
+            enclosing.append(loop)
+
+    def step(self, k, words, funcs):
+        """What group ``k`` does to the cwd: `apply_cd`'s arguments, a
+        `continue` with whether it names a level, or None."""
+        g, own = self.groups[k][0], self.scopes[k][1]
+        fixed = not any('$' in t for t in g)
+        if fixed and (k, len(funcs)) in self.steps:
+            return self.steps[k, len(funcs)]
+        head = len(g) - len(strip_env_prefix(strip_sh_keywords(g)))
+        wrap = peel_wrappers(words(g)[head:])
+        kind, arg = (None, None) if wrap.external else classify_cd(wrap.argv)
+        if own is None or self.moves(g) or calls_cd_function(wrap, funcs) \
+                or runs_in_shell(wrap, funcs, self.lastpipe):
+            out = ('unknown', None)
+        elif wrap.argv[:1] == ['continue']:
+            out = ('continue', len(wrap.argv) > 1)
+        else:
+            out = (kind, arg) if kind is not None else None
+        if fixed:
+            self.steps[k, len(funcs)] = out
+        return out
+
+    def drift(self, loop, cwd, words, funcs, depth=0):
+        """Whether a pass of ``loop`` that starts in ``cwd`` can end anywhere
+        else. ``words`` fills in the names a `cd` target may be read through.
+        A nested loop that drifts leaves the cwd unknown."""
+        if depth > MAX_LOOP_NESTING:
+            return True
+        if (loop, cwd) in self.settled:
+            return False
+        first, last = loop
+        scopes, children = self.scopes, self.children[loop]
+        # The shell the body is written in; a `cd` in a deeper one is undone.
+        shells = min((scopes[k][0] for k in range(first, last)), key=len,
+                     default=())
+        here, unknown, saved = cwd, False, []
+        for k in range(first, last):
+            here, unknown = enter_shell(saved, scopes[k][0], here, unknown)
+            for sp in children:
+                if sp[0] == k and not unknown:
+                    unknown = self.drift(sp, here, words, funcs, depth + 1)
+            did = self.step(k, words, funcs) if scopes[k][1] is not False else None
+            if did is None:
+                continue
+            if did[0] != 'continue':
+                here, unknown = apply_cd(*did, here, unknown)
+            elif (here, unknown) != (cwd, False) and scopes[k][0] == shells and (
+                    did[1] or not any(a <= k <= b for a, b in children)):
+                return True                       # the rest of the pass is skipped
+        if enter_shell(saved, shells, here, unknown) != (cwd, False):
+            return True
+        self.settled.add((loop, cwd))
+        return False
 
 
 PIPE_OPS = ('|', '|&')
@@ -6168,9 +6257,12 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
     # Whether `lastpipe` may be on anywhere in the string, for the bodies it
     # runs; a superset, since a body's position is not tracked here.
     lastpipe = seed_lastpipe or any(lastpipe_setting(g) for g, *_ in groups)
-    cd_funcs = cd_functions(groups, scopes, seed_funcs, moves=lambda g: any(
-        funsub_moves(b, seed_funcs, seed_lastpipe) for b in funsubs_in(g)),
-        lastpipe=lastpipe)
+
+    def moves(g):
+        return any(funsub_moves(b, seed_funcs, seed_lastpipe)
+                   for b in funsubs_in(g))
+    cd_funcs = cd_functions(groups, scopes, seed_funcs, moves=moves,
+                            lastpipe=lastpipe)
 
     def is_outside(rp):
         return path_is_outside(rp, proj)
@@ -6460,6 +6552,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
     # The same for the commands a `find` runs, each with its own cwd state.
     find_runs = []
     saved_shells, left_unknown, restore = [], False, None
+    passes = LoopPasses(loops, groups, scopes, moves, lastpipe)
     for k, ((g, g_redir, persists, pipe, _nhd), (shells, own)) in enumerate(
             zip(groups, scopes)):
         for body in loop_bodies.get(k, ()):
@@ -6480,6 +6573,10 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
         left_unknown = own is None
         group_cwd, group_cwd_unknown = enter_shell(
             saved_shells, shells, group_cwd, group_cwd_unknown)
+        for loop in passes.starting.get(k, ()):
+            group_cwd_unknown = group_cwd_unknown or passes.drift(
+                loop, group_cwd,
+                lambda ws: [substitute_vars(t, varmap) for t in ws], cd_funcs)
         track_stable()
         # A funsub's body runs as the words are expanded, so the command and
         # its redirects see the cwd it left, and only this group does when the
