@@ -69,6 +69,7 @@ Reads the hook JSON on stdin, emits a PreToolUse decision on stdout.
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -1294,12 +1295,12 @@ def _alternatives(env, names):
     many to judge."""
     per = [sorted(_choices(env[n]), key=lambda v: (v is None, v or ''))
            for n in names]
-    combos = list(itertools.product(*per))
-    if len(combos) > _READINGS_MAX + 1:
+    # Counted before any are built: they double with each name of two readings.
+    if math.prod(map(len, per)) > _READINGS_MAX + 1:
         return None
     base = {k: str(v) for k, v in env.items()}
     out = []
-    for combo in combos:
+    for combo in itertools.product(*per):
         if all(c == str(env[n]) for c, n in zip(combo, names)):
             continue
         alt = dict(base)
