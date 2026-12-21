@@ -5946,6 +5946,53 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("deny", self._decision(cmd))
 
+    def test_a_loop_left_partway_through_a_pass(self):
+        # Each body ends where it began, and each read lands above the root.
+        for cmd in ("for i in 1 2; do cat x; for j in 1; do cd ..; break; "
+                    "cd proj; done; done",
+                    "for i in 1 2; do cat x; for j in 1; do cd ..; break; "
+                    "cd proj; done done",
+                    "for i in 1 2; do cd ..; test -e x && break; cd %s; done; "
+                    "cat x",
+                    "for i in 1; do cd ..; break; cd %s; done; "
+                    "echo \"$(cat x)\"",
+                    "for i in 1 2; do cat x; until cd ..; test -e x; do "
+                    "cd proj; done; done",
+                    "while cd ..; test -e x; do cd proj; done; cat x",
+                    "while { cd ..; test -e x; } do cd proj; done; cat x",
+                    "while cd ..; [[ -e x ]] do cd proj; done; cat x",
+                    "for i in 1 2; do cd ..; continue; cd %s; done; cat x",
+                    "for i in 1 2; do cat x; for j in 1 2; do cd ..; continue; "
+                    "cd %s; done; done",
+                    "for i in 1; do for j in 1; do cd ..; break 2; done; "
+                    "cd %s; done; cat x",
+                    "for i in 1 2; do cat x; eval 'cd ..; continue'; cd %s; done",
+                    ": ${ for i in 1; do cd ..; break; cd %s; done; }; cat x",
+                    "for i in 1 2; do cat x; for j in 1; do cd ..; break; "
+                    "cd proj; done; true; done",
+                    # The second inner pass leaves from above the root.
+                    "for i in 1 2; do cat x; for j in 1 2; do test -e x && "
+                    "continue 2; cd ..; done; cd %s; done",
+                    # The hook does not see a `do` straight after `]]`.
+                    "while cd ..; [[ -e x ]] do true; cd proj; done; cat x",
+                    # No pass runs, so the `cd` back never does.
+                    "cd ..; for i in $none; do cd %s; done; cat x",
+                    "cd \"$Q\"; for i in $none; do cd %s; done; cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(
+                    cmd.replace("%s", sh(self.workspace))))
+
+    def test_leaving_early_does_not_move_the_body(self):
+        for cmd in ("for i in 1 2; do cat x; cd sub; cat x || break; cd ..; done",
+                    "for i in 1 2; do cat x; break; done; cat x",
+                    "for i in 1 2; do (cd ..; break); cat x; done; cat x",
+                    "for i in 1 2; do cat x; for j in 1 2; do test -e x && "
+                    "continue; break; done; done; cat x",
+                    "while read l; do cd sub; cat x; cd ..; done; cat x",
+                    "while (cd ..); do cat x; done; cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
     def test_a_pass_that_ends_where_it_started_is_still_followed(self):
         root = sh(self.workspace)
         for cmd in ("for i in 1 2; do cd sub; cat ../in.txt; cd ..; done",
