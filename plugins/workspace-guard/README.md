@@ -133,8 +133,10 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `yq -o json /etc/hosts`              | **ask**  |
 | `wc --files0-from=/etc/list`         | **ask**  |
 | `cut -f1 /etc/passwd`                | **ask**  |
+| `grep -nf/etc/pats notes.md` · `grep -epat /etc/passwd` (value attached to a short flag) | **ask** |
+| `cp -rt ~/leaked .env` · `cp -rt/etc notes.md` (clustered `-r -t`) | **ask** |
 | `base64 /etc/hosts` · `base64 -i /etc/hosts` (BSD) | **ask** |
-| `diff --from-file=/etc/hosts in.txt` | **ask**  |
+| `diff --from-file=/etc/hosts in.txt` · `diff -rX /etc/excludes a b` | **ask** |
 | `mv .env ~/leaked`                   | **ask**  |
 | `tee /etc/hosts`                     | **ask**  |
 | `unlink ~/notes.md`                  | **ask**  |
@@ -162,6 +164,7 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `cat /tmp/claude-501/<other-project>/…` (cross-project read) | **ask** |
 | `sed '/x/w /etc/leak' notes.md` (the script writes a file) | **ask** |
 | `sed -l p /etc/hosts` (macOS `-l` takes no argument) | **ask** |
+| `awk -nF '{print}' /etc/hosts` (macOS awk ignores the whole `-nF`) | **ask** |
 | `p='w /etc/leak'; sed "$p" notes.md` (the value adds a `w`) | **ask** |
 | `awk '{print > "/etc/leak"}' notes.md` (the program writes a file) | **ask** |
 | `awk '{print > $1 ".txt"}' notes.md` (a target the hook cannot name) | **ask** |
@@ -170,7 +173,7 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `sed -i '' '/^#/d' notes.md` (script or path?) | **deny** |
 | `sed "$(cat prog)" notes.md` · `sed "${p:-w /etc/x}" notes.md` (script the hook cannot read) | **deny** |
 | `grep foo data.txt > /tmp/out.txt`   | **deny** |
-| `sort -o /tmp/out.txt data.txt`      | **deny** |
+| `sort -o /tmp/out.txt data.txt` · `sort -T /tmp data.txt` | **deny** |
 | `base64 -o /tmp/out.b64 data.bin` (BSD) | **deny** |
 | `cp ./secret.txt /tmp/exfil`         | **deny** |
 | `rm -rf /tmp/foo`                    | **deny** |
@@ -688,6 +691,7 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
 
    Lists with a non-literal item (a `$` the hook can't resolve, command substitution, or brace like `{a,b}` — brace-expanded by bash, so the literal string isn't a stand-in for the real paths), the `for VAR; do …` ("$@") form, the `for ((…))` arithmetic form, and a loop variable reassigned in the body all keep today's poison behavior.
 5. **Classify** each token using a per-command spec table that knows which flags take values (`grep -e PAT`), which flag-values are themselves files (`grep -f`, `jq --slurpfile`), and how many leading positionals are the program/pattern to skip.
+   A short flag's value is read attached or detached and at the end of a cluster, so `cp -rt/x f` and `cp -rt /x f` are judged like `cp -r -t /x f`.
    A `sed` script is read for the files it names itself: `w`/`W` and an `s` command's `w` flag write one and `r`/`R` read one, so `sed '/x/w ../leak' f` is judged like `cp f ../leak`.
    GNU and BSD sed disagree about which word is the script after `-i` or `-l` and about whether a `[…]` hides the delimiter, so the script and the operands are read every way and the files unioned.
    A double-quoted script is read with the literals the same command assigns substituted in, a loop variable's once per value.

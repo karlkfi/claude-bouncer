@@ -1035,10 +1035,14 @@ def command_override(cmd):
 
 
 # Per-command parsing spec:
-#   consume:    flag -> N following tokens to skip (flag *values*, never files)
+#   consume:    flag -> N following tokens to skip (flag *values*, never files).
+#               0 is a value only ever read attached (`-S.bak`), so its text is
+#               not scanned for more flags; a detached word is still judged.
 #   file_flags: flag -> (N_consumed, [indices among consumed that ARE files])
 #   prog:       number of leading positionals that are program/pattern, not files
 #   prog_suppressed_by: if any flag here is present, prog drops to 0
+#   clusters:   False where only a word's first letter can be a flag, as for
+#               `xxd`, whose long options take one dash (`-ps`)
 SPEC = {
     'grep': {'consume': {'-e':1,'--regexp':1,'-m':1,'--max-count':1,'-A':1,
                          '-B':1,'-C':1,'-d':1,'-D':1,'--color':1,'--colour':1,
@@ -1071,14 +1075,19 @@ SPEC = {
              'file_flags': {'-f':(1,[0]),'--file':(1,[0]),
                             '--ignore-file':(1,[0])},
              'prog':1, 'prog_suppressed_by':['-e','--regexp','-f','--file']},
-    'sed':  {'consume': {'-e':1,'--expression':1,'-l':1,'--line-length':1},
+    'sed':  {'consume': {'-e':1,'--expression':1,'-l':1,'--line-length':1,
+                         '-i':0,'-I':0},
              'file_flags': {'-f':(1,[0]),'--file':(1,[0])},
              'prog':1, 'prog_suppressed_by':['-e','--expression','-f','--file']},
-    'awk':  {'consume': {'-v':1,'--assign':1,'-F':1,'--field-separator':1},
+    # `-safe` is the one-dash long option of the awk macOS ships. The other 0s
+    # are gawk's: `awk -e'…'` holds program text, not flags.
+    'awk':  {'consume': {'-v':1,'--assign':1,'-F':1,'--field-separator':1,
+                         '-safe':0,'-d':0,'-D':0,'-e':0,'-E':0,'-i':0,'-l':0,
+                         '-L':0,'-o':0,'-p':0,'-W':0},
              'file_flags': {'-f':(1,[0]),'--file':(1,[0])},
              'prog':1, 'prog_suppressed_by':['-f','--file'],
              'skip_assignments':True},
-    'jq':   {'consume': {'--indent':1,'--arg':2,'--argjson':2},
+    'jq':   {'consume': {'--indent':1,'--arg':2,'--argjson':2,'-L':0},
              'file_flags': {'-f':(1,[0]),'--from-file':(1,[0]),
                             '--slurpfile':(2,[1]),'--rawfile':(2,[1])},
              'prog':1, 'prog_suppressed_by':['-f','--from-file']},
@@ -1100,26 +1109,33 @@ SPEC = {
     # mikefarah's `-f`/`--front-matter` string value the token resolves
     # cwd-relative — harmless allow). `--from-file` is identical in both
     # variants. mikefarah's `--split-exp-file` is also a file flag.
-    'yq':   {'consume': {'--arg':2,'--argjson':2},
+    'yq':   {'consume': {'--arg':2,'--argjson':2,'-L':0},
              'file_flags': {'-f':(1,[0]),'--from-file':(1,[0]),
                             '--slurpfile':(2,[1]),'--rawfile':(2,[1]),
                             '--split-exp-file':(1,[0])},
              'prog':1,
              'prog_suppressed_by':['-f','--from-file','--expression']},
     'cat':  {'consume':{}, 'file_flags':{}, 'prog':0},
-    'head': {'consume':{'-n':1,'-c':1,'--lines':1,'--bytes':1},'file_flags':{},'prog':0},
-    'tail': {'consume':{'-n':1,'-c':1,'--lines':1,'--bytes':1},'file_flags':{},'prog':0},
+    # The digits are the old count form: `tail -3c f` prints f's last 3 bytes,
+    # so its `c` takes no value.
+    'head': {'consume':{'-n':1,'-c':1,'--lines':1,'--bytes':1,
+                        **{'-%d' % d: 0 for d in range(10)}},
+             'file_flags':{},'prog':0},
+    'tail': {'consume':{'-n':1,'-c':1,'--lines':1,'--bytes':1,
+                        **{'-%d' % d: 0 for d in range(10)}},
+             'file_flags':{},'prog':0},
     # Q9: cat-shape read-side commands that ALSO have file-naming flags.
     # Aliasing these to `cat` would silently drop the file flag (false
     # negative), so they get their own rows. Pure cat-clones with no
     # file-naming flag are listed in ALIASES below.
     'sort': {'consume':{'-S':1,'--buffer-size':1,
-                        '-T':1,'--temporary-directory':1,
                         '-t':1,'--field-separator':1,
-                        '-k':1,'--key':1,
+                        '-k':1,'--key':1,'-y':0,
                         '--batch-size':1,'--compress-program':1,
-                        '--parallel':1,'--random-source':1},
+                        '--parallel':1},
              'file_flags':{'-o':(1,[0]),'--output':(1,[0]),
+                           '-T':(1,[0]),'--temporary-directory':(1,[0]),
+                           '--random-source':(1,[0]),
                            '--files0-from':(1,[0])},
              'prog':0},
     'wc':   {'consume':{}, 'file_flags':{'--files0-from':(1,[0])}, 'prog':0},
@@ -1130,7 +1146,6 @@ SPEC = {
                         '-S':1,'--starting-file':1,
                         '-W':1,'--width':1,
                         '-x':1,'--exclude':1,
-                        '-X':1,'--exclude-from':1,
                         '-U':1,'--unified':1,
                         '-C':1,'--context':1,
                         '--horizon-lines':1,'--tabsize':1,
@@ -1141,15 +1156,17 @@ SPEC = {
                         '--old-group-format':1,'--new-group-format':1,
                         '--unchanged-group-format':1,
                         '--changed-group-format':1},
-             'file_flags':{'--from-file':(1,[0]),'--to-file':(1,[0])},
+             'file_flags':{'--from-file':(1,[0]),'--to-file':(1,[0]),
+                           '-X':(1,[0]),'--exclude-from':(1,[0])},
              'prog':0},
     'file': {'consume':{'-e':1,'--exclude':1,'--exclude-quiet':1,
                         '-F':1,'--separator':1,
-                        '-m':1,'--magic-file':1,
                         '-P':1,'--parameter':1},
-             'file_flags':{'-f':(1,[0]),'--files-from':(1,[0])},
+             'file_flags':{'-f':(1,[0]),'--files-from':(1,[0]),
+                           '-m':(1,[0]),'--magic-file':(1,[0]),
+                           '-M':(1,[0])},
              'prog':0},
-    'hexdump':{'consume':{'-e':1,'-n':1,'-s':1},
+    'hexdump':{'consume':{'-e':1,'-n':1,'-s':1,'-L':0},
                'file_flags':{'-f':(1,[0])},
                'prog':0},
     # Q75: `cut` reads its positional files like `cat` but takes flag values,
@@ -1160,7 +1177,7 @@ SPEC = {
     # `--complement`, `-z`) fall through.
     'cut':  {'consume':{'-b':1,'--bytes':1,'-c':1,'--characters':1,
                         '-d':1,'--delimiter':1,'-f':1,'--fields':1,
-                        '--output-delimiter':1},
+                        '--output-delimiter':1,'-O':0},
              'file_flags':{}, 'prog':0},
     # Q75: `base64` (and the BSD variant macOS ships) reads a positional file,
     # but BSD also names input and output through `-i`/`-o`. Both are file
@@ -1187,12 +1204,12 @@ SPEC = {
                         '-w':1,'--check-chars':1},
              'file_flags':{}, 'prog':0},
     # xxd long options are single-dash (`-cols`, `-seek`); `-R` takes a
-    # `when` value. Attached forms (`-c16`) parse as unknown flags and fall
-    # through harmlessly.
+    # `when` value. It does not cluster, so `-ps` is one flag rather than a
+    # `-p` and an `-s` that would take the next word.
     'xxd':  {'consume':{'-c':1,'-cols':1,'-g':1,'-groupsize':1,
                         '-l':1,'-len':1,'-s':1,'-seek':1,
                         '-o':1,'-n':1,'-name':1,'-R':1},
-             'file_flags':{}, 'prog':0},
+             'file_flags':{}, 'prog':0, 'clusters':False},
     # Q11: write/mutation commands. All positionals are file paths (sources
     # and destinations alike) — the workspace check doesn't care which is
     # which, so `prog:0` over the whole positional list is sufficient.
@@ -1203,13 +1220,13 @@ SPEC = {
     # Other cp/mv flags (`-r`, `-R`, `-a`, `-p`, `-i`, `-f`, `-n`, `-v`,
     # `-d`, `-l`, `-s`, `-b`, `-u`, etc.) are zero-arg and fall through
     # harmlessly. Value-taking flags like `--suffix`/`-S` or `--reflink WHEN`
-    # are deliberately not declared: their values (`.bak`, `always`) leak as
-    # positional file tokens, which then resolve cwd-relative and are
-    # harmless allows — the secure-by-default direction.
-    'cp':   {'consume':{},
+    # deliberately skip no word: a detached value (`.bak`, `always`) leaks as a
+    # positional file token, which then resolves cwd-relative and is a
+    # harmless allow — the secure-by-default direction.
+    'cp':   {'consume':{'-S':0},
              'file_flags':{'-t':(1,[0]),'--target-directory':(1,[0])},
              'prog':0},
-    'mv':   {'consume':{},
+    'mv':   {'consume':{'-S':0},
              'file_flags':{'-t':(1,[0]),'--target-directory':(1,[0])},
              'prog':0},
     # `tee`: all positionals are output files. Zero-arg flags (`-a`,
@@ -1812,6 +1829,28 @@ def split_eq(tok):
     return tok, None
 
 
+def _split_short_flags(tok, spec):
+    """Read a short-option word the way getopt does: `-rt/x` is `-r`, then `-t`
+    with the value `/x`.
+
+    Returns `(flags, key, value)`: every flag in the word, the one that takes a
+    value (None when none does) and the text attached to it (None when the value
+    is the next word). A character that cannot name an option ends the read,
+    because `tail -$n f` holds an expansion there and not a `-n`.
+    """
+    flags = []
+    for j, ch in enumerate(tok[1:], 1):
+        if not (ch.isalnum() or ch == '.'):
+            break
+        key = '-' + ch
+        flags.append(key)
+        if key in spec['file_flags'] or key in spec['consume']:
+            return flags, key, tok[j + 1:] or None
+        if not spec.get('clusters', True):
+            break
+    return flags, None, None
+
+
 def expand_tilde(tok):
     """Expand a leading `~` or `~/…` to the home directory (bash does this
     deterministically).
@@ -1859,6 +1898,7 @@ def ln_operands(tokens):
         return None
     consume = {'-S': 1, '--suffix': 1, '--backup': 1}
     target_dir_flags = {'-t': 1, '--target-directory': 1}
+    spec = {'consume': consume, 'file_flags': target_dir_flags}
     positionals, target_dir = [], None
     i, n, end_opts = 1, len(tokens), False
     while i < n:
@@ -1867,6 +1907,8 @@ def ln_operands(tokens):
             end_opts = True; i += 1; continue
         if not end_opts and tok.startswith('-') and tok != '-':
             key, inline = split_eq(tok)
+            if not tok.startswith('--'):
+                _, key, inline = _split_short_flags(tok, spec)
             if key in target_dir_flags:
                 if inline is not None:
                     target_dir = inline; i += 1; continue
@@ -2847,7 +2889,7 @@ def eval_body(tokens):
 
     `eval` joins its operands with spaces and runs the result in this shell,
     so the body is read the way a `-c` body is (Q399), expansions included.
-    What `eval "$X"` and `eval "$(…)"` print is Q279's.
+    The command `eval "$X"` or `eval "$(…)"` expands to gets no verdict.
     """
     if not tokens or tokens[0] != 'eval':
         return None
@@ -3072,14 +3114,19 @@ def grep_pattern_operands(tokens):
             end_opts = True; i += 1; continue
         if not end_opts and tok.startswith('-') and tok != '-':
             key, inline = split_eq(tok)
-            flags_seen.add(key)
+            if not tok.startswith('--') and key not in spec['file_flags'] \
+                    and key not in spec['consume']:
+                flags, key, inline = _split_short_flags(tok, spec)
+                flags_seen.update(flags)
+            else:
+                flags_seen.add(key)
             # `-v` anywhere in a short cluster (`-iv`, `-rv`), and any long form
             # long enough to be unambiguous (`--inv…`, which GNU grep accepts as
             # an abbreviation of `--invert-match`).
-            if key.startswith('--'):
+            if tok.startswith('--'):
                 invert = invert or key.startswith('--inv')
             else:
-                invert = invert or 'v' in key[1:]
+                invert = invert or 'v' in tok[1:]
             if key in ('-e', '--regexp'):
                 if inline is not None:
                     pats.append(inline); i += 1
@@ -3417,7 +3464,12 @@ def _split_args(tokens, spec):
             end_opts = True; i += 1; continue
         if not end_opts and tok.startswith('-') and tok != '-':
             key, inlineval = split_eq(tok)
-            flags_seen.add(key)
+            if not tok.startswith('--') and key not in spec['file_flags'] \
+                    and key not in spec['consume']:
+                flags, key, inlineval = _split_short_flags(tok, spec)
+                flags_seen.update(flags)
+            else:
+                flags_seen.add(key)
             if key in spec['file_flags']:
                 cnt, fidx = spec['file_flags'][key]
                 if inlineval is not None:
@@ -4066,14 +4118,28 @@ def awk_program_reads(text):
     return files, unread, runs
 
 
-def awk_program_word(tokens):
-    """The word an `awk` command takes as its program, or None when it has none
-    (`-f FILE` supplies it, and FILE is judged as a read)."""
-    spec = SPEC['awk']
-    _, flags_seen, positionals = _split_args(tokens, spec)
-    if not positionals or any(f in flags_seen for f in spec['prog_suppressed_by']):
-        return None
-    return positionals[0]
+# What macOS ships reads some options differently from the row, so these
+# commands are judged both ways. BSD sed's `-l` takes no argument, so
+# `sed -l p ../x` reads `../x` (Q374). Its awk ignores a whole word whose first
+# letter it does not know, so `awk -nF PROG ../x` runs PROG over `../x`.
+MACOS_SPECS = {
+    'sed': dict(SPEC['sed'], consume={
+        k: v for k, v in SPEC['sed']['consume'].items() if k != '-l'}),
+    'awk': dict(SPEC['awk'], clusters=False),
+}
+
+
+def awk_program_words(tokens):
+    """The words an `awk` command may take as its program, one per reading of
+    its options. A reading where `-f FILE` supplies the program adds none, and
+    FILE is judged as a read."""
+    words = []
+    for spec in (SPEC['awk'], MACOS_SPECS['awk']):
+        _, flags_seen, positionals = _split_args(tokens, spec)
+        if positionals and positionals[0] not in words \
+                and not any(f in flags_seen for f in spec['prog_suppressed_by']):
+            words.append(positionals[0])
+    return words
 
 
 def files_in_command(tokens):
@@ -4082,7 +4148,14 @@ def files_in_command(tokens):
     spec = SPEC.get(name)
     if spec is None:
         return None
+    files = _files_under_spec(tokens, name, spec)
+    if name in MACOS_SPECS and os.path.basename(tokens[0]) != 'gsed':
+        files += [f for f in _files_under_spec(tokens, name, MACOS_SPECS[name])
+                  if f not in files]
+    return files
 
+
+def _files_under_spec(tokens, name, spec):
     files, flags_seen, positionals = _split_args(tokens, spec)
     prog = 0 if any(f in flags_seen for f in spec.get('prog_suppressed_by', [])) \
              else spec.get('prog', 0)
@@ -4094,13 +4167,7 @@ def files_in_command(tokens):
     if spec.get('skip_assignments'):              # awk: drop var=val operands
         file_positionals = [p for p in file_positionals
                             if '=' not in p.split('/')[0]]
-    files += file_positionals
-    if name == 'sed' and '-l' in tokens and os.path.basename(tokens[0]) != 'gsed':
-        # BSD sed's `-l` takes no argument, so `sed -l p ../x` reads `../x` on
-        # macOS (Q374). Judge the operands under that reading too.
-        bsd = files_in_command([t for t in tokens if t != '-l'])
-        files += [f for f in bsd if f not in files]
-    return files
+    return files + file_positionals
 
 
 def entry_operand_mask(tokens):
@@ -4804,12 +4871,14 @@ UNPARSED_CATS = frozenset({'expand', 'untracked', 'sedscript', 'sedexpand'})
 
 # Modes where a defer RUNS the command (`docs/permission-modes.md`). A
 # suppression — the hook withholding `allow` for a string it admits it cannot
-# read — hands the decision back to the operator's own permission rules, and in
-# these three those rules say yes. So the one class of string the guard has
-# DECLARED it cannot vouch for is the class it stays silent on, exactly where
-# silence runs. Named for the measured property rather than for the mode names:
-# `dontAsk` blocks a deferred command despite its name, and is deliberately not
-# in here. (Q74)
+# read — hands the decision back to the mode, and in these three the command can
+# run: `bypassPermissions` checks nothing more, `auto` runs what its classifier
+# does not refuse, and `acceptEdits` runs the commands on its list. So the one
+# class of string the guard has DECLARED it cannot vouch for is the class it
+# stays silent on, exactly where silence can run. Named for the measured
+# property rather than for the mode names: `dontAsk` refuses a command the
+# operator's rules do not already permit, despite its name, and is deliberately
+# not in here. (Q74)
 DEFER_RUNS_MODES = frozenset({'auto', 'acceptEdits', 'bypassPermissions'})
 
 # Modes where a clean string defers instead of allowing (Q407). An `allow`
@@ -4970,7 +5039,7 @@ def escalate_suppression(signal, mode, override=None, prefixable=True):
             ATTRIBUTION + lead + "This command mixes a guarded command with "
             "%s, so the hook will not vouch for the whole string. Withholding "
             "`allow` normally hands the question to your own permission rules; "
-            "in `%s` those pre-approve it, so the hook puts the decision back. "
+            "in `%s` it can still run, so the hook puts the decision back. "
             "%s%s" % (what, mode, fix, knob))
 
 
@@ -6827,8 +6896,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
                         outside.append(o)
                 if runs:
                     signal = signal or 'interpreter'
-        prog = awk_program_word(g) if cmd_name == 'awk' else None
-        if prog is not None:
+        for prog in awk_program_words(g) if cmd_name == 'awk' else ():
             # An awk program's redirections name files too (Q334), and its
             # pipes and `system()` run commands, like sed's `e`. A program
             # completed by an expansion is unread, but not substituted, since
