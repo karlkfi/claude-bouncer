@@ -158,7 +158,9 @@ class StripCommentsTests(unittest.TestCase):
                     'echo ${x:-`echo } #`} ; id', 'echo "${x:-" #"}" ; id',
                     "echo ${x:-$'\\'} #'} ; id",
                     # A `"` in a `$(...)` in double quotes ends nothing (Q257).
-                    'echo "$(echo "a # c")" ; id'):
+                    'echo "$(echo "a # c")" ; id',
+                    # Nor in a `$((` that is a subshell in a `$(`.
+                    'echo "$(( echo "a\n# c")\n)" ; id'):
             with self.subTest(cmd=cmd):
                 self.assertEqual(cmd, bp.strip_comments(cmd))
         self.assertEqual('echo ${x:-a #} ; id',

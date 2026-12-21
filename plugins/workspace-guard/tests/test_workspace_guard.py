@@ -3026,7 +3026,9 @@ class HookEndToEndTests(unittest.TestCase):
                     "A=1 env B=2 bash -s -- x <<< '%s'" % d,
                     "x=$(bash <<< '%s')" % d,
                     "bash -c \"bash <<< '%s'\"" % d,
-                    "bash <<'A'\nbash <<< '%s'\nA\n" % d):
+                    "bash <<'A'\nbash <<< '%s'\nA\n" % d,
+                    # `$((` over two closes apart is a subshell.
+                    'echo "$(( bash <<A\n$(%s)\n# x\nA\n)\n)"' % d):
             with self.subTest(cmd=cmd):
                 self._decision(cmd, "ask")
         # Not run by a shell, or a pipe whose text the guard cannot see.
