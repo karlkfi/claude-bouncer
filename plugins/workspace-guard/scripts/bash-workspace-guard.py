@@ -5599,6 +5599,7 @@ class LoopPasses(object):
         A nested loop that drifts leaves the cwd unknown."""
         if depth > MAX_LOOP_NESTING:
             return True
+        cwd = os.path.realpath(cwd)               # `apply_cd` resolves links
         if (loop, cwd) in self.settled:
             return False
         first, last = loop

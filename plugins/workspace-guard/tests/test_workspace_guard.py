@@ -5947,7 +5947,7 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual("deny", self._decision(cmd))
 
     def test_a_pass_that_ends_where_it_started_is_still_followed(self):
-        root = self.workspace
+        root = sh(self.workspace)
         for cmd in ("for i in 1 2; do cd sub; cat ../in.txt; cd ..; done",
                     "for i in 1 2; do cat x; cd sub; cat ../in.txt; cd ..; done; "
                     "cat in.txt",
@@ -5966,6 +5966,17 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 
+    def test_a_session_directory_that_is_not_resolved_is_followed_too(self):
+        # `sub/..` stands in for a symlink, which Windows may refuse to create.
+        cwd = os.path.join(self.workspace, "sub", "..")
+        for cmd, want in (
+                ("for i in 1 2; do cat x; cd sub; cat y; cd ..; done", "allow"),
+                ("for i in 1 2; do cat x; cd ..; done", "deny")):
+            with self.subTest(cmd=cmd):
+                out = run_hook(cmd, cwd, project_dir=self.workspace)
+                self.assertEqual(
+                    want, out["hookSpecificOutput"]["permissionDecision"])
+
     def test_deep_nesting_is_bounded(self):
         def nested(n):
             return ("for i in 1 2; do cd sub; " * n + "cat in.txt; "
@@ -5980,7 +5991,7 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("deny", self._decision(cmd))
         self.assertEqual("allow", self._decision(
-            "cd \"$Q\"; cd %s; cat x" % self.workspace))
+            "cd \"$Q\"; cd %s; cat x" % sh(self.workspace)))
 
 
 class SubshellCdTests(OutsideParentFixture, unittest.TestCase):
