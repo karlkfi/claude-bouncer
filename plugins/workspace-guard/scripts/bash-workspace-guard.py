@@ -5408,7 +5408,8 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
             unknown = unknown or left_unknown
             left_unknown = own is None
             cwd, unknown = enter_shell(saved_shells, shells, cwd, unknown)
-            unknown = passes.enter(k, cwd, unknown, restore, funcs, ended)
+            unknown = passes.enter(k, cwd, unknown or passes.runs_on(k, ended),
+                                   restore, funcs, ended)
             # Read the positions before applying this group's own `cd`: a
             # substitution is expanded to build the command line the `cd` then
             # runs on, so `cd $(dirname x)` resolves `x` where the string
@@ -5582,6 +5583,12 @@ class LoopPasses(object):
                 ended.add(loop[1])
         return unknown
 
+    def runs_on(self, k, ended):
+        """Whether group ``k`` closes a loop in ``ended`` and goes on to a
+        command of its own, as in `done then cat x`."""
+        return k in ended and any(
+            t not in COMPOUND_CLOSERS.values() for t in self.groups[k][0])
+
     def shells(self, loop):
         """The shells a loop's body is written in, the loop's own included."""
         return min((self.scopes[k][0] for k in range(loop[0], loop[1])),
@@ -5638,6 +5645,7 @@ class LoopPasses(object):
         for k in range(first, last):
             unknown = unknown or k - 1 in ended
             here, unknown = enter_shell(saved, scopes[k][0], here, unknown)
+            unknown = unknown or self.runs_on(k, ended)
             # A `while` ends where its condition does. With no `do` found, that
             # may be at any group.
             if do in (k, None) and (here, unknown) != start:
@@ -5654,7 +5662,7 @@ class LoopPasses(object):
             elif did[0] not in ('break', 'continue'):
                 here, unknown = apply_cd(*did, here, unknown)
             elif (here, unknown) != start and scopes[k][0] == shells and (
-                    did[1] or not any(lp[0] <= k <= lp[1] for lp in nested)):
+                    did[1] or not any(lp[0] <= k < lp[1] for lp in nested)):
                 if did[0] == 'continue':
                     return True, True
                 after = True
@@ -5963,9 +5971,10 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
     # itself, and `pstarted` whether one has a word yet. `fn` names a
     # function whose header has been read and whose body has not opened yet.
     # `lead` is the separator `own` judges the group by, which a compound
-    # opening the group takes over (Q272); `closed` holds the compounds closed
-    # in this group, whose subshell the next separator decides.
-    frames, fn, cmd_pos, lead, closed = [], None, True, '', []
+    # opening the group takes over (Q272); `closed` holds the first group and
+    # depth of the compound closed last in this group, whose subshell the next
+    # separator decides.
+    frames, fn, cmd_pos, lead, closed = [], None, True, '', None
     last_close = False
     pdepth, pstarted = 0, False
     # A `for` or `select` frame with no `do` yet, and each `{` frame that
@@ -6023,12 +6032,12 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
             if closed and scopes is not None and t in PIPE_OPS + ('&',):
                 # A compound piped or backgrounded as a whole runs in a
                 # subshell, which only the separator after its closer says.
-                for first, depth in closed:
-                    opened += 1
-                    for k in range(first, len(scopes)):
-                        sh, ow = scopes[k]
-                        scopes[k] = (sh[:depth] + (opened,) + sh[depth:], ow)
-            closed = []
+                first, depth = closed
+                opened += 1
+                for k in range(first, len(scopes)):
+                    sh, ow = scopes[k]
+                    scopes[k] = (sh[:depth] + (opened,) + sh[depth:], ow)
+            closed = None
             if t == '(':
                 if fn is not None:                # `f () ( … )`
                     opened += 1
@@ -6057,6 +6066,10 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                     i += 1
                 top[4], pdepth, pstarted = 2, 0, False
             i += 1; continue
+        if closed and not is_operator(t, REDIR | DUP) and not (
+                t.isdigit() and i + 1 < len(tokens)
+                and is_operator(tokens[i + 1], REDIR | DUP)):
+            closed = None                         # `} then cd x | y` pipes `cd x`
         if cmd_pos and (is_reserved_word(t) or t in ('for', 'select')
                         and getattr(t, 'quoted_from', None) is None):
             if t == 'function' and i + 1 < len(tokens):
@@ -6093,12 +6106,14 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                     brace_bodies.pop()
                 if loops is not None and ends[-1][0] == 'done':
                     loops.append((ends[-1][2], len(groups), ends[-1][4]))
-                for _, scope, first, depth, _ in ends:
+                for _, scope, *_ in ends:
                     if scope in shells:
                         del shells[shells.index(scope):]
                         last_close = last_close or isinstance(scope, int)
-                    elif scope is None:
-                        closed.append((first, depth))
+                # Only the outermost of the compounds a group closes can be
+                # piped or backgrounded, and it takes the others with it.
+                _, scope, first, depth, _ = ends[-1]
+                closed = (first, depth) if scope is None else None
             elif t == 'do' and frames and frames[-1][0] == 'done':
                 if headers and headers[-1] is frames[-1]:
                     headers.pop()
@@ -6620,7 +6635,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
         group_cwd, group_cwd_unknown = enter_shell(
             saved_shells, shells, group_cwd, group_cwd_unknown)
         group_cwd_unknown = passes.enter(
-            k, group_cwd, group_cwd_unknown,
+            k, group_cwd, group_cwd_unknown or passes.runs_on(k, ended),
             lambda ws: [substitute_vars(t, varmap) for t in ws], cd_funcs, ended)
         track_stable()
         # A funsub's body runs as the words are expanded, so the command and

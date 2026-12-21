@@ -5982,6 +5982,48 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual("deny", self._decision(
                     cmd.replace("%s", sh(self.workspace))))
 
+    def test_a_loop_closed_beside_another_compound(self):
+        # Only the outermost compound a group closes is the piped subshell.
+        for cmd in ("for i in 1 2; { cat x; cd ..; } | cat",
+                    "for i in 1 2; { cat x; cd ..; } 2>&1 | cat",
+                    "for i in 1 2; { cat x; cd ..; } & wait",
+                    "for i in 1 2; do cat x; { cd ..; } done | cat",
+                    "for i in 1 2; do cat x; if true; then cd ..; fi done | cat",
+                    "for i in 1 2; do cat x; for j in 1; do cd ..; done done "
+                    "| cat"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+        for cmd in ("for i in 1 2; { cat x; cd sub; cat x; cd ..; } | cat; cat x",
+                    "for i in 1; do for j in 1; do cd sub; cd ..; done done "
+                    "| cat; cat x",
+                    "{ { cd ..; } } 2>&1 | cat; cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
+    def test_a_command_straight_after_a_done(self):
+        left = "for i in 1; do cd ..; break; cd %s; done" % sh(self.workspace)
+        for cmd in ("if %s then cat x; fi" % left,
+                    "if %s then cat < x; fi" % left,
+                    "if %s then echo \"$(cat x)\"; fi" % left,
+                    "while %s do cat x; done" % left,
+                    "if %s then true | cat; fi; cat x" % left,
+                    "for i in 1 2; do cat x; if %s then continue; fi; cd %s; "
+                    "done" % (left, sh(self.workspace)),
+                    # The `break` is the outer loop's, not the one closed.
+                    "for i in 1 2; do cd ..; if for j in 1; do true; done "
+                    "then break; fi; cd %s; done; cat x" % sh(self.workspace)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+        self.assertEqual("allow", self._decision(
+            "if for i in 1 2; do cat x; done then cat x; fi"))
+        # A redirect on the `done` opens before the first pass.
+        self.assertEqual("allow", self._decision(
+            "for i in 1 2; do cd sub; cat x || break; cd ..; done > out"))
+
+    def test_a_pipe_after_a_closed_group_is_not_the_groups(self):
+        self.assertNotIn(self._decision(
+            "if { cd ..; } then true | cat; fi; cat x"), ("allow", None))
+
     def test_leaving_early_does_not_move_the_body(self):
         for cmd in ("for i in 1 2; do cat x; cd sub; cat x || break; cd ..; done",
                     "for i in 1 2; do cat x; break; done; cat x",
