@@ -31,7 +31,7 @@ A `PreToolUse` hook on `Bash` that:
 2. Walks the tokens of each simple command against a static per-command spec (`SPEC` in [`../scripts/bash-workspace-guard.py`](../scripts/bash-workspace-guard.py)) that knows which positionals and flag-values are file arguments.
 3. Resolves each file against `CLAUDE_PROJECT_DIR` with `realpath`.
 4. Emits a decision:
-   - All paths inside workspace → `allow`
+   - All paths inside workspace → `allow`, or defer in `auto` and `bypassPermissions` (below)
    - Any path outside → `ask` (Claude Code prompts the user)
    - Command not in `SPEC`, or parsing fails → defer (no output, normal permissions apply)
 
@@ -105,8 +105,8 @@ This is the only fail mode that doesn't surprise the user:
 - Defer is net-neutral: the user is no worse off than without the hook.
 
 **That last point is weaker than it reads, and the difference is measured.** Defer hands control back to the permission system, so it is protective only where that system would stop something.
-In `auto`, `acceptEdits`, and `bypassPermissions` a deferred command simply runs — so every "the hook declines to vouch, so it defers" mechanism in this plugin is inert in exactly the modes that pre-approve the most.
-"No worse off than without the hook" is true; in a pre-approving mode it means unprotected.
+In `bypassPermissions` a deferred command simply runs, and in `auto` and `acceptEdits` it runs unless the classifier refuses it or it is off that mode's list — so every "the hook declines to vouch, so it defers" mechanism in this plugin is weakest in exactly the modes that pre-approve the most.
+"No worse off than without the hook" is true; in a pre-approving mode it means protected only by what that mode still checks.
 See [`permission-modes.md`](permission-modes.md) for the full matrix, and treat it as a precondition when choosing any decision.
 
 This is the asymmetry behind the "secure by default" principle the plugin holds itself to: adding friction is cheap, removing it requires sign-off.
@@ -183,6 +183,8 @@ The scope of an anchor is therefore a property of *how the command selects its t
 Bash has that same shape, one layer down: a rule that keys on the kill *command* is dodged by keying on the pid instead: `pgrep -f ginkgo | xargs kill` and `ps … | grep ginkgo | awk '{print $1}' | xargs kill` kill exactly what `pkill -f ginkgo` kills.
 The second shape was worse than a miss — `grep` and `awk` are clean guarded commands, so the hook emitted its blanket `allow` for the whole string and green-lit the kill.
 That is the general lesson: **`allow` speaks for the entire command string**, so any tier that answers `allow` on the strength of one command has to be suppressed by anything destructive elsewhere in the string.
+In `auto` the same lesson reaches past this hook's own tiers: a `PreToolUse` `allow` skips auto mode's classifier, so a force-push joined to an in-repo `cat` ran on the hook's `allow` and was refused without it (Q407, measured in [`permission-modes.md`](permission-modes.md#in-auto-an-allow-skips-the-classifier)).
+The hook judges where files are, not whether a command is destructive, so in `auto` and `bypassPermissions` a clean string defers and the classifier, or nothing, judges the rest.
 Signalling now clears the flag in the bash frontend regardless of whether the kill itself offends, and the pattern that produced the pids is run through the same anchor test the kill's own pattern gets.
 Both frontends clear it now: a `Stop-Process` or a `taskkill` suppresses the PowerShell `allow` on the same terms, including the kills the anchor rule cleared.
 That last part is the point rather than an edge case — a kill by literal pid or behind a `Where-Object` filter earns no offender, which is precisely what left it there for a clean `Get-Content` to speak for.
@@ -239,7 +241,7 @@ And locality is decided exactly as `shell_c_bodies` decides it: `kubectl exec p 
 Both are the same lesson as the `ps` correction above — key the rule on the thing that produces the hazard, and be precise about whose disk a path names.
 
 A suppression is only as good as what it falls back to, and Q74 is where that was cashed.
-Withholding `allow` hands the string to the operator's own rules, which prompt in `manual`, `dontAsk` and `plan` and pre-approve in `auto`, `acceptEdits` and `bypassPermissions` — so in exactly the three modes a defer runs, the suppression above achieved nothing.
+Withholding `allow` hands the string to the operator's own rules, which stop most commands in `manual`, `dontAsk` and `plan` and pre-approve in `auto`, `acceptEdits` and `bypassPermissions` — so in exactly the three modes where a defer can run, the suppression above added no check of its own.
 The two suppressions naming a construct this guard already judges now escalate there instead (`ask` where a person is at the prompt, `deny` under `bypassPermissions`, which has none; Q310 later made the wrapper and kill signals deny in all three, since their refusal carries the rewrite, and the `sh -c` signal followed once the split was seen to be its rewrite too).
 The interpreter suppression does not, by default, and the split is a cost reading rather than a taste: replaying 89,133 commands from local transcripts on 2026-09-09, 4,243 carry a withheld `allow` and 4,160 of them are the interpreter signal — 4.67% of every command against 0.09% for the other two.
 Guarding an interpreter is a non-goal below, and a bare `python3 -c` runs unprompted in every mode, so escalating that signal would fire only where such code happens to share a string with a guarded command.

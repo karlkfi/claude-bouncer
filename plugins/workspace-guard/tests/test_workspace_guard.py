@@ -2157,9 +2157,12 @@ class HookEndToEndTests(unittest.TestCase):
     def test_outside_plan_mode_ask(self):
         self._decision("cat /etc/q17-fake-target", "ask", permission_mode="plan")
 
-    def test_workspace_bypass_permissions_still_allow(self):
-        # deny only applies to outside paths; in-workspace reads stay allow.
-        self._decision("cat in.txt", "allow", permission_mode="bypassPermissions")
+    def test_workspace_bypass_permissions_defers(self):
+        # deny only applies to outside paths, and a clean string defers rather
+        # than vouching under bypassPermissions (Q407).
+        out = run_hook("cat in.txt", self.workspace,
+                       permission_mode="bypassPermissions")
+        self.assertIsNone(out)
 
     def test_realpath_traversal_outside_ask(self):
         nested = os.path.join(self.workspace, "sub")
@@ -9270,12 +9273,13 @@ class SuppressionEscalationTests(unittest.TestCase):
 
     # --- nothing else moves --------------------------------------------------
 
-    def test_a_clean_guarded_command_still_allows_in_every_mode(self):
+    def test_a_clean_guarded_command_never_escalates(self):
         # The escalation reads a suppression, not a mode: a string with nothing
-        # withheld keeps its `allow` wherever it runs.
+        # withheld allows, or defers where Q407 withholds the `allow`.
         for mode, _ in self.ESCALATING:
-            self._decision("cat in.txt", "allow", permission_mode=mode)
-            self._decision("cat in.txt", "allow", permission_mode=mode,
+            want = "allow" if mode == "acceptEdits" else "defer"
+            self._decision("cat in.txt", want, permission_mode=mode)
+            self._decision("cat in.txt", want, permission_mode=mode,
                            scope="all")
 
     def test_a_string_with_no_guarded_command_still_defers(self):
@@ -9327,7 +9331,9 @@ class SuppressionEscalationTests(unittest.TestCase):
                 self.assertIn("`kill <pid>` as its own call", reason)
         for mode, _ in self.ESCALATING:
             self._decision("kill 12345", "defer", permission_mode=mode)
-            self._decision("cat in.txt", "allow", permission_mode=mode)
+            self._decision("cat in.txt",
+                           "allow" if mode == "acceptEdits" else "defer",
+                           permission_mode=mode)
 
     def test_the_interpreter_reason_names_the_repo_resident_rewrite(self):
         reason = self._decision(self.INTERPRETED, "ask", permission_mode="auto",
@@ -9481,9 +9487,7 @@ class ShellCEscalationReadsOnlyUnreachableBodiesTests(unittest.TestCase):
                                     "auto"))
         self.assertIsNone(self._run("ssh host sh -c 'cat /q211-fake-target'",
                                     "auto"))
-        out = self._run("cat in.txt", "auto")
-        self.assertEqual("allow",
-                         out["hookSpecificOutput"]["permissionDecision"])
+        self.assertIsNone(self._run("cat in.txt", "auto"))
 
     def test_the_readable_body_still_withholds_allow(self):
         # Q60's guarantee is untouched: the `allow` is withheld, by
@@ -9555,6 +9559,63 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
         self.assertIsNone(
             self._run("cat in.txt; timeout 5 bash -c 'grep -q DONE in.txt'",
                       "auto"))
+
+
+class AllowDefersInAutoTests(unittest.TestCase):
+    """A clean string defers in `auto` and `bypassPermissions` (Q407).
+
+    An `allow` speaks for every command in the string. In `auto` it also skips
+    the classifier, so a force-push joined to an in-repo `cat` ran on the
+    hook's allow and was refused without it (measured 2026-11-27). Every other
+    mode keeps the `allow`, and `ask` and `deny` move nowhere. Targets are
+    synthetic (repo rule); nothing here is ever executed.
+    """
+
+    WITHHELD = ("auto", "bypassPermissions")
+    ALLOWING = ("acceptEdits", "manual", "default", "plan", "dontAsk", None)
+    BASH = ("cat in.txt",
+            "cat in.txt && gh pr comment 1 --body x",
+            "cat in.txt; git push --force origin main")
+    POWERSHELL = ("Get-Content .\\in.txt",
+                  "Get-Content .\\in.txt; git push --force origin main")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = os.path.realpath(self._tmp.name)
+        with open(os.path.join(self.workspace, "in.txt"), "w") as f:
+            f.write("hello\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _verdict(self, cmd, mode, tool_name=None):
+        out = run_hook(cmd, self.workspace, project_dir=self.workspace,
+                       permission_mode=mode, tool_name=tool_name)
+        return out["hookSpecificOutput"]["permissionDecision"] if out \
+            else "defer"
+
+    def _cases(self):
+        return ([(c, None) for c in self.BASH]
+                + [(c, "PowerShell") for c in self.POWERSHELL])
+
+    def test_a_clean_string_defers_where_allow_skips_the_check(self):
+        for cmd, tool in self._cases():
+            for mode in self.WITHHELD:
+                self.assertEqual("defer", self._verdict(cmd, mode, tool),
+                                 f"{cmd!r} in {mode!r}")
+
+    def test_every_other_mode_keeps_the_allow(self):
+        for cmd, tool in self._cases():
+            for mode in self.ALLOWING:
+                self.assertEqual("allow", self._verdict(cmd, mode, tool),
+                                 f"{cmd!r} in {mode!r}")
+
+    def test_an_outside_path_still_blocks(self):
+        for cmd, tool in (("cat /q407-fake-target", None),
+                          ("Get-Content /q407-fake-target", "PowerShell")):
+            self.assertEqual("ask", self._verdict(cmd, "auto", tool), cmd)
+            self.assertEqual("deny",
+                             self._verdict(cmd, "bypassPermissions", tool), cmd)
 
 
 class PowerShellSuppressionEscalationTests(unittest.TestCase):
@@ -9631,9 +9692,12 @@ class PowerShellSuppressionEscalationTests(unittest.TestCase):
         self.assertIn("`Stop-Process -Id <pid>` as its own call", reason)
         self._decision("Stop-Process -Id 1234", "defer", permission_mode="auto")
 
-    def test_a_clean_cmdlet_still_allows(self):
+    def test_a_clean_cmdlet_allows_or_defers_by_mode(self):
         self._decision("Get-Content .\\in.txt", "allow",
-                       permission_mode="bypassPermissions")
+                       permission_mode="acceptEdits")
+        for mode in ("auto", "bypassPermissions"):
+            self._decision("Get-Content .\\in.txt", "defer",
+                           permission_mode=mode)
 
 
 class InterpreterSuppressesAllowTests(unittest.TestCase):
@@ -10126,11 +10190,11 @@ class EvalBodyAnalysisTests(unittest.TestCase):
     def test_a_body_under_an_untracked_cwd_reads_as_inline_text(self):
         # The body runs where the next command would, so a relative path gets
         # the same deny `cd $X; cat f` does, and a body with none stays clean.
-        for mode in (None, "auto"):
+        for mode, clean in ((None, "allow"), ("auto", "defer")):
             self._decision("cat in.txt; cd $X; eval 'cat f'", "deny", mode)
             for cmd in ("cat in.txt; eval 'echo a' && eval 'echo b'",
                         "cat in.txt; cd $X; eval 'echo hi'"):
-                self._decision(cmd, "allow", mode)
+                self._decision(cmd, clean, mode)
 
     def test_a_body_past_the_depth_cap_withholds_the_allow(self):
         cmd = "cat in.txt; " + "eval " * 26 + "cat /q399-fake-target/f"
@@ -10437,9 +10501,12 @@ class WrappedCommandTests(unittest.TestCase):
 
     def test_xargs_running_an_unjudged_command_does_not_suppress(self):
         # The hidden operands go to `echo`, which reads no file, so `allow`
-        # still speaks for the clean `cat` beside it.
-        for mode in (None, "auto", "bypassPermissions"):
-            self._decision("cat in.txt; ls | xargs -n1 echo", "allow",
+        # still speaks for the clean `cat` beside it. In `auto` and
+        # `bypassPermissions` a suppression would escalate to a deny, so the
+        # defer Q407 leaves there shows none fired.
+        for mode, want in ((None, "allow"), ("auto", "defer"),
+                           ("bypassPermissions", "defer")):
+            self._decision("cat in.txt; ls | xargs -n1 echo", want,
                            permission_mode=mode)
 
     def test_the_wrapper_label_does_not_mask_a_kill(self):
