@@ -5888,6 +5888,235 @@ class LoopReassignTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 
+class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
+    """Q447: a `cd` below a read in a loop body moves the read on the next pass.
+
+    Every shape was driven under bash 5.3.15 to see which file each pass reads.
+    """
+
+    def test_a_read_above_a_cd_is_not_judged_from_the_first_pass(self):
+        for cmd in ("for i in 1 2; do cat x; cd ..; done",
+                    "for i in 1 2; do cat x; cd ../%s; done",
+                    "while true; do cat x; cd ..; done",
+                    "until false; do cat x; cd ..; done",
+                    "select s in a; do cat x; cd ..; done",
+                    "for ((i=0;i<2;i++)); do cat x; cd ..; done",
+                    "for i in 1 2; { cat x; cd ..; }",
+                    "while cat x; do cd ..; done",
+                    "for i in 1 2; do cat < x; cd ..; done",
+                    "for i in 1 2; do cat x; pushd ..; done",
+                    "for i in 1 2; do cat x; if true; then cd ..; fi; done",
+                    "for i in 1 2; do cat x; eval 'cd ..'; done",
+                    "m() { cd ..; }; for i in 1 2; do cat x; m; done",
+                    "for i in 1 2; do cat x; : ${ cd ..; }; done",
+                    "D=..; for i in 1 2; do cat x; cd $D; done",
+                    "for i in 1 2; do for j in 1; do cat x; done; cd ..; done",
+                    "for i in 1 2; do cat x; for j in 1 2; do cd ..; done; "
+                    "cd sub; done",
+                    # Two passes of the inner loop, one `cd` back.
+                    "for i in 1 2; do cat x; for j in 1 2; do cd sub; done; "
+                    "cd ..; done",
+                    "for i in 1 2; do cat x; cd ..; done | cat",
+                    "(for i in 1 2; do cat x; cd ..; done)",
+                    "eval 'for i in 1 2; do cat x; cd ..; done'"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(
+                    cmd.replace("%s", self.TARGET)))
+
+    def test_a_substitution_above_a_cd_is_not_either(self):
+        for cmd in ("for i in 1 2; do echo \"$(cat x)\"; cd ..; done",
+                    "echo \"$(for i in 1 2; do cat x; cd ..; done)\"",
+                    "D=..; for i in 1 2; do echo \"$(cat x)\"; cd $D; done",
+                    "for i in 1 2; do cat <<E; cd ..; done\n$(cat x)\nE"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
+    def test_where_a_moving_loop_ends_is_unknown(self):
+        for cmd in ("cd sub; for i in 1 2; do cd ..; done; cat x",
+                    "cd sub; for i in 1 2; do cd ..; cat x; done",
+                    # The hook does not count passes, so one is no exception.
+                    "for i in 1; do cd sub; done; cat ../in.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
+    def test_a_continue_skips_the_cd_back(self):
+        for cmd in ("for i in 1 2; do cat x; cd sub; continue; cd ..; done",
+                    "for i in 1 2; do cat x; cd sub; "
+                    "for j in 1; do continue 2; done; cd ..; done"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
+    def test_a_loop_left_partway_through_a_pass(self):
+        # Each body ends where it began, and each read lands above the root.
+        for cmd in ("for i in 1 2; do cat x; for j in 1; do cd ..; break; "
+                    "cd proj; done; done",
+                    "for i in 1 2; do cat x; for j in 1; do cd ..; break; "
+                    "cd proj; done done",
+                    "for i in 1 2; do cd ..; test -e x && break; cd %s; done; "
+                    "cat x",
+                    "for i in 1; do cd ..; break; cd %s; done; "
+                    "echo \"$(cat x)\"",
+                    "for i in 1 2; do cat x; until cd ..; test -e x; do "
+                    "cd proj; done; done",
+                    "while cd ..; test -e x; do cd proj; done; cat x",
+                    "while { cd ..; test -e x; } do cd proj; done; cat x",
+                    "while cd ..; [[ -e x ]] do cd proj; done; cat x",
+                    "for i in 1 2; do cd ..; continue; cd %s; done; cat x",
+                    "for i in 1 2; do cat x; for j in 1 2; do cd ..; continue; "
+                    "cd %s; done; done",
+                    "for i in 1; do for j in 1; do cd ..; break 2; done; "
+                    "cd %s; done; cat x",
+                    "for i in 1 2; do cat x; eval 'cd ..; continue'; cd %s; done",
+                    ": ${ for i in 1; do cd ..; break; cd %s; done; }; cat x",
+                    "for i in 1 2; do cat x; for j in 1; do cd ..; break; "
+                    "cd proj; done; true; done",
+                    # The second inner pass leaves from above the root.
+                    "for i in 1 2; do cat x; for j in 1 2; do test -e x && "
+                    "continue 2; cd ..; done; cd %s; done",
+                    # The hook does not see a `do` straight after `]]`.
+                    "while cd ..; [[ -e x ]] do true; cd proj; done; cat x",
+                    # No pass runs, so the `cd` back never does.
+                    "cd ..; for i in $none; do cd %s; done; cat x",
+                    "cd \"$Q\"; for i in $none; do cd %s; done; cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(
+                    cmd.replace("%s", sh(self.workspace))))
+
+    def test_a_loop_closed_beside_another_compound(self):
+        # Only the outermost compound a group closes is the piped subshell.
+        for cmd in ("for i in 1 2; { cat x; cd ..; } | cat",
+                    "for i in 1 2; { cat x; cd ..; } 2>&1 | cat",
+                    "for i in 1 2; { cat x; cd ..; } & wait",
+                    "for i in 1 2; do cat x; { cd ..; } done | cat",
+                    "for i in 1 2; do cat x; if true; then cd ..; fi done | cat",
+                    "for i in 1 2; do cat x; for j in 1; do cd ..; done done "
+                    "| cat"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+        for cmd in ("for i in 1 2; { cat x; cd sub; cat x; cd ..; } | cat; cat x",
+                    "for i in 1; do for j in 1; do cd sub; cd ..; done done "
+                    "| cat; cat x",
+                    "{ { cd ..; } } 2>&1 | cat; cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
+    def test_a_command_straight_after_a_done(self):
+        left = "for i in 1; do cd ..; break; cd %s; done" % sh(self.workspace)
+        for cmd in ("if %s then cat x; fi" % left,
+                    "if %s then cat < x; fi" % left,
+                    "if %s then echo \"$(cat x)\"; fi" % left,
+                    "while %s do cat x; done" % left,
+                    "if %s then true | cat; fi; cat x" % left,
+                    "for i in 1 2; do cat x; if %s then continue; fi; cd %s; "
+                    "done" % (left, sh(self.workspace)),
+                    # The `break` is the outer loop's, not the one closed.
+                    "for i in 1 2; do cd ..; if for j in 1; do true; done "
+                    "then break; fi; cd %s; done; cat x" % sh(self.workspace)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+        self.assertEqual("allow", self._decision(
+            "if for i in 1 2; do cat x; done then cat x; fi"))
+        # A redirect on the `done` opens before the first pass.
+        self.assertEqual("allow", self._decision(
+            "for i in 1 2; do cd sub; cat x || break; cd ..; done > out"))
+
+    def test_a_pipe_after_a_closed_group_is_not_the_groups(self):
+        self.assertNotIn(self._decision(
+            "if { cd ..; } then true | cat; fi; cat x"), ("allow", None))
+
+    def test_a_redirect_after_a_closer_leaves_the_pipe_to_the_group(self):
+        for redir in ("", "> out", "2>&1", "<> in.txt", "2<> in.txt",
+                      "{fd}> out", "{fd}< in.txt", "<<< a", "<> then",
+                      "{fd}<> then"):
+            for body in ("{ cd sub; }", "if true; then cd sub; fi",
+                         "case a in a) cd sub;; esac"):
+                for end in ("| cat", "& wait"):
+                    cmd = "%s %s %s; cat ../%s" % (body, redir, end, self.TARGET)
+                    with self.subTest(cmd=cmd):
+                        self.assertIn(self._decision(cmd), ("ask", "deny"))
+
+    def test_leaving_early_does_not_move_the_body(self):
+        for cmd in ("for i in 1 2; do cat x; cd sub; cat x || break; cd ..; done",
+                    "for i in 1 2; do cat x; break; done; cat x",
+                    "for i in 1 2; do (cd ..; break); cat x; done; cat x",
+                    "for i in 1 2; do cat x; for j in 1 2; do test -e x && "
+                    "continue; break; done; done; cat x",
+                    "while read l; do cd sub; cat x; cd ..; done; cat x",
+                    "while (cd ..); do cat x; done; cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
+    def test_a_pass_that_ends_where_it_started_is_still_followed(self):
+        root = sh(self.workspace)
+        for cmd in ("for i in 1 2; do cd sub; cat ../in.txt; cd ..; done",
+                    "for i in 1 2; do cat x; cd sub; cat ../in.txt; cd ..; done; "
+                    "cat in.txt",
+                    "for i in 1 2; do cat x; cd %s; done" % root,
+                    "for i in 1 2; do cd %s/sub; cat ../in.txt; done" % root,
+                    "for i in 1 2; do cat x; cd \"$(pwd)\"; done",
+                    "D=sub; for i in 1 2; do cat x; cd $D; cd ..; done",
+                    "for i in 1 2; do (cd ..); cat x; done",
+                    "for i in 1 2; do (cat x; cd ..); done",
+                    "for i in 1 2; do cat x; cd .. | true; done",
+                    "for i in 1 2; do cat x; env cd ..; done",
+                    "for i in 1 2; do cat x; (cd sub; continue); done",
+                    "for i in 1 2; do cat x; cd sub; "
+                    "for j in 1 2; do continue; done; cd ..; done",
+                    "for i in 1 2; do cd ..; done; cd %s; cat x" % root):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
+    def test_a_session_directory_that_is_not_resolved_is_followed_too(self):
+        # `sub/..` stands in for a symlink, which Windows may refuse to create.
+        cwd = os.path.join(self.workspace, "sub", "..")
+        for cmd, want in (
+                ("for i in 1 2; do cat x; cd sub; cat y; cd ..; done", "allow"),
+                ("for i in 1 2; do cat x; cd ..; done", "deny")):
+            with self.subTest(cmd=cmd):
+                out = run_hook(cmd, cwd, project_dir=self.workspace)
+                self.assertEqual(
+                    want, out["hookSpecificOutput"]["permissionDecision"])
+
+    def test_a_shell_body_in_a_moving_loop_is_judged(self):
+        for loop in ("for i in 1 2; do %s; cd ..; done",
+                     "for i in 1 2; do cd ..; %s; done",
+                     "for i in 1; do cd ..; done; %s"):
+            for body, want in (("cat x", "deny"),
+                               ("cat /q447-fake-target/f", "ask")):
+                for form in ("bash -c '%s'", "timeout 5 sh -c '%s'",
+                             "bash <<< '%s'", "echo '%s' | bash"):
+                    cmd = loop % (form % body)
+                    with self.subTest(cmd=cmd):
+                        self.assertEqual(want, self._decision(cmd))
+
+    def test_deep_nesting_is_bounded(self):
+        def nested(n):
+            return ("for i in 1 2; do cd sub; " * n + "cat in.txt; "
+                    + "cd ..; done; " * n)
+        self.assertEqual("allow", self._decision(nested(20)))
+        self.assertEqual("deny", self._decision(
+            nested(guard.MAX_LOOP_NESTING + 10)))
+
+    def test_the_work_a_string_can_ask_for_is_bounded(self):
+        # No answer is reused between these loops, so the work grows as a cube.
+        root = sh(self.workspace)
+
+        def cubic(n):
+            return ("for i in 1 2; do cd %s/sub; break; " % root * n
+                    + "cd %s; done; " % root * n
+                    + "cd %s; for i in 1 2; do cat x; done" % root)
+        self.assertEqual("allow", self._decision(cubic(5)))
+        self.assertEqual("deny", self._decision(cubic(45)))
+
+    def test_a_relative_cd_from_an_unknown_cwd_stays_unknown(self):
+        for cmd in ("cd \"$Q\"; cd sub; cat x",
+                    "cd \"$Q\"; cd sub; echo \"$(cat x)\""):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+        self.assertEqual("allow", self._decision(
+            "cd \"$Q\"; cd %s; cat x" % sh(self.workspace)))
+
+
 class SubshellCdTests(OutsideParentFixture, unittest.TestCase):
     """Q173: a `cd` in a subshell moves that subshell and nothing after it.
 
@@ -6237,8 +6466,7 @@ class PipedCompoundCdTests(OutsideParentFixture, unittest.TestCase):
     def test_an_unpiped_compound_still_moves_the_cwd(self):
         for cmd in ("{ cd sub; }; cat ../in.txt",
                     "{ cd sub; } && cat ../in.txt",
-                    "if true; then cd sub; fi; cat ../in.txt",
-                    "for i in 1; do cd sub; done; cat ../in.txt"):
+                    "if true; then cd sub; fi; cat ../in.txt"):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 
@@ -10348,11 +10576,12 @@ class ShellCBodyAnalysisTests(unittest.TestCase):
     def test_a_body_the_hook_cannot_tokenize_defers(self):
         self._decision("cat in.txt; sh -c 'cat \"unbalanced'", "defer")
 
-    def test_an_untracked_cwd_leaves_the_body_alone(self):
-        # After a `cd` the hook could not follow, a relative path in the body
-        # would resolve against a stale directory and read as in-workspace. No
-        # answer beats a wrong clean one.
-        self._decision("cd - && sh -c 'cat passwd'", "defer")
+    def test_an_untracked_cwd_is_untracked_for_the_body(self):
+        # A relative path gets the deny `cd - && cat passwd` does, an absolute
+        # one its own verdict, and a body with neither stays clean.
+        self._decision("cd - && sh -c 'cat passwd'", "deny")
+        self._decision("cd - && sh -c 'cat /q447-fake-target/f'", "ask")
+        self._decision("cd - && sh -c 'echo hi'", "defer")
 
 
 class EvalBodyAnalysisTests(unittest.TestCase):
