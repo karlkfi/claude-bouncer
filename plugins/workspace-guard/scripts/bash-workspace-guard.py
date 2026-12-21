@@ -6799,10 +6799,9 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
             # signalling command does. Checked in the `elif` so a group that is
             # BOTH (`xargs sh -c 'kill …'`) keeps its signal classification.
             #
-            # Only where the body is genuinely out of reach, which is the same
-            # condition the extraction below runs under: a container or remote
-            # wrapper, or an untracked cwd. A body `shell_c_bodies` DOES hand
-            # back is re-analyzed as its own command string a few lines down,
+            # Only where the body is out of reach, under a container or remote
+            # wrapper, or where the cwd is untracked. Any other body
+            # `shell_c_bodies` hands back is re-analyzed a few lines down,
             # so its paths are checked and `escalate_suppression`'s reason --
             # "a shell `-c` body it could not reach" -- would be false. The
             # `allow` is withheld either way: `interp_code_source` fires on the
@@ -6862,13 +6861,12 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
                     scripts.unknown = True
         # The body is readable after all when it is a command string this host
         # runs — queued whatever the classification above landed on, since the
-        # two answer different questions. Skipped once the cwd is untracked: the
-        # body's relative paths would resolve against a stale directory and read
-        # as in-workspace, and a wrong clean answer is worse than no answer.
-        if not cmd_cwd_unknown:
-            shell_bodies.extend((b, cmd_cwd, False) for b in shell_c_bodies(g))
-        # An `eval` body runs in this shell at this point in the string, so an
-        # untracked cwd is untracked for it the way it is for the next command.
+        # two answer different questions. An untracked cwd is untracked for the
+        # body too, so a relative path in it denies as it would outside one.
+        shell_bodies.extend((b, cmd_cwd, cmd_cwd_unknown)
+                            for b in shell_c_bodies(g))
+        # An `eval` body runs in this shell at this point in the string, so it
+        # takes the cwd the next command would.
         body = None if wrap.external else eval_body(g)
         if body is not None:
             shell_bodies.append((body, cmd_cwd, cmd_cwd_unknown))

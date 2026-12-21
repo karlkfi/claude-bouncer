@@ -6077,6 +6077,18 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual(
                     want, out["hookSpecificOutput"]["permissionDecision"])
 
+    def test_a_shell_body_in_a_moving_loop_is_judged(self):
+        for loop in ("for i in 1 2; do %s; cd ..; done",
+                     "for i in 1 2; do cd ..; %s; done",
+                     "for i in 1; do cd ..; done; %s"):
+            for body, want in (("cat x", "deny"),
+                               ("cat /q447-fake-target/f", "ask")):
+                for form in ("bash -c '%s'", "timeout 5 sh -c '%s'",
+                             "bash <<< '%s'", "echo '%s' | bash"):
+                    cmd = loop % (form % body)
+                    with self.subTest(cmd=cmd):
+                        self.assertEqual(want, self._decision(cmd))
+
     def test_deep_nesting_is_bounded(self):
         def nested(n):
             return ("for i in 1 2; do cd sub; " * n + "cat in.txt; "
@@ -10564,11 +10576,12 @@ class ShellCBodyAnalysisTests(unittest.TestCase):
     def test_a_body_the_hook_cannot_tokenize_defers(self):
         self._decision("cat in.txt; sh -c 'cat \"unbalanced'", "defer")
 
-    def test_an_untracked_cwd_leaves_the_body_alone(self):
-        # After a `cd` the hook could not follow, a relative path in the body
-        # would resolve against a stale directory and read as in-workspace. No
-        # answer beats a wrong clean one.
-        self._decision("cd - && sh -c 'cat passwd'", "defer")
+    def test_an_untracked_cwd_is_untracked_for_the_body(self):
+        # A relative path gets the deny `cd - && cat passwd` does, an absolute
+        # one its own verdict, and a body with neither stays clean.
+        self._decision("cd - && sh -c 'cat passwd'", "deny")
+        self._decision("cd - && sh -c 'cat /q447-fake-target/f'", "ask")
+        self._decision("cd - && sh -c 'echo hi'", "defer")
 
 
 class EvalBodyAnalysisTests(unittest.TestCase):
