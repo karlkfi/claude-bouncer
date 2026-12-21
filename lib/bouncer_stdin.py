@@ -41,9 +41,9 @@ _OPS = tuple(sorted(SEPARATORS | REDIR | DUP | {'<>'}, key=len, reverse=True))
 _STDIN_OPS = frozenset({'<', '<<', '<<<', '<&', '<>'})
 _FD_RE = re.compile(r'[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}')
 _CANDIDATE_RE = re.compile(r'\b(?:%s)\b' % '|'.join(sorted(SHELLS)))
-# An expansion that holds text of its own, and what a heredoc's body needs
+# An expansion or heredoc holding text of its own, and what a body needs
 # escaped to say the same in double quotes: group 1 is an escape already.
-_NESTED_RE = re.compile(r'`|\$[({\[](?!\w+\})')
+_NESTED_RE = re.compile(r'`|<<|\$[({\[](?!\w+\})')
 _HEREDOC_ESCAPE_RE = re.compile(r'(\\[$`\\\n])|["\\]')
 _CONVERSION_RE = re.compile(r'%(?:%|[-+ #0]*[0-9]*(?:\.[0-9]+)?([A-Za-z]))')
 
@@ -335,10 +335,12 @@ def _script(text, command):
     if source.quoted:
         return _quote(body), edits + [source.span + ('',)]
     # The parent expands this one, so it stays for the guard to scan as any
-    # other. A word holding a `$(…)` can be misread, or never end, so there
-    # the script is written out as text instead.
-    return ('"%s"' % _HEREDOC_ESCAPE_RE.sub(_escape, body)
-            if not _NESTED_RE.search(body) else _quote(_script_text(body)), [])
+    # other. The script goes in double quotes only for a guard to resolve the
+    # parent's `$NAME` in it: a guard can misread a word that holds a `$(…)`
+    # or a heredoc, or find no end to it.
+    if '$' in _HEREDOC_ESCAPE_RE.sub('', body) and not _NESTED_RE.search(body):
+        return '"%s"' % _HEREDOC_ESCAPE_RE.sub(_escape, body), []
+    return _quote(_script_text(body)), []
 
 
 def _lexed(text):

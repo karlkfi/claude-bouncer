@@ -46,7 +46,7 @@ from bouncer_parse import (                                    # noqa: E402
     MAX_SUBST_DEPTH, PIPE_OPS, PUNCT_CHARS, QuoteTrackingLexer, REDIR,
     SEPARATORS, SH_KEYWORDS, _OPERATORS, is_assignment, is_operator,
     is_reserved_word, split_assignment,
-    _consume_heredoc_body, _scan_backticks, _scan_dollar_paren,
+    _consume_heredoc_body, _scan_backticks, _scan_dollar_paren, _skip_quoted,
     command_substitutions, glue_dollar_paren,
     process_substitutions,
     note_discarded_writes, split_operator_runs, strip_comments,
@@ -194,6 +194,14 @@ def mask_arithmetic(text):
             body, end = _scan_dollar_paren(text, i + 2)
             i = n if body is None else end
             continue
+        if in_double and text.startswith('$(', i):
+            # Its quotes are its own, so a `$((` in single quotes there is
+            # text. The lexer holds the whole of it in one word.
+            end = _skip_quoted(text, i)
+            if end > 0:
+                out.append(text[i:end])
+                i = end
+                continue
         out.append(c)
         i += 1
     return ''.join(out)

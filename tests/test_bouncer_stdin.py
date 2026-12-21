@@ -38,7 +38,12 @@ REWRITTEN = [
     ('bash <<E\necho "${X}" \\$X \\\\a \\a $X\nE\n',
      'bash -c "echo \\"${X}\\" \\$X \\\\a \\\\a $X" <<E\n'
      'echo "${X}" \\$X \\\\a \\a $X\nE\n'),
-    # One holding a `$(…)` is written out as text.
+    # Without a `$NAME` of the parent's, or holding a `$(…)` or a heredoc, it
+    # is written out as text.
+    ('bash <<E\necho "a" \\$X\nE\n',
+     'bash -c \'echo "a" $X\' <<E\necho "a" \\$X\nE\n'),
+    ('bash <<E\ncat <<F\n$X\nF\nE\n',
+     "bash -c 'cat <<F\n$X\nF' <<E\ncat <<F\n$X\nF\nE\n"),
     ('bash <<E\necho "\\$X" "$(printf "<%s>" "a b")"\nE\n',
      'bash -c \'echo "$X" "$(printf "<%s>" "a b")"\' <<E\n'
      'echo "\\$X" "$(printf "<%s>" "a b")"\nE\n'),

@@ -4076,6 +4076,7 @@ for c in "bash <<< 'git commit -m x'" 'sh <<< "git commit -m x"' \
          $'bash <<\'EOF\'\n# note\ngit commit -m x\nEOF\n' \
          $'bash <<E\necho "$(bash -c "git commit -m x")"\nE\n' \
          $'git commit -m x; bash <<E\necho $((1\nE\n' \
+         $'x="$(bash <<E\ncat <<F\nhi\nF\nE\n)"; git commit -m x' \
          "echo 'git commit -m x' | bash" "printf '%s\n' 'git commit -m x' | sh -s" \
          "A=1 env B=2 bash -s -- a <<< 'git commit -m x'" \
          "x=\$(bash <<< 'git commit -m x')" "bash -c \"bash <<< 'git commit -m x'\"" \
