@@ -1720,6 +1720,46 @@ def cd_destination(tokens, cwd):
     return (True, None)
 
 
+# Set for the second pass over a command, which `failed_cd_verdicts` makes when
+# the first met a `cd` that `cd_may_fail` doubts.
+_cd_fails = False
+_cd_doubted = False
+
+
+def cd_may_fail(tokens, cwd):
+    """True for a `cd` segment that may leave the shell where it was (Q436):
+    its target is no directory now, though an earlier segment may be about to
+    make it; or it has a second operand or an option some bash rejects. bash 5
+    fails `cd a b`, and bash 3.2 takes the first operand.
+
+    A target only the shell can compute is not doubted here, and neither is a
+    trailing comment, which the lexer leaves in the segment."""
+    i = 0
+    while i < len(tokens) and is_assignment(tokens[i]):
+        i += 1
+    operands, options = [], True
+    for t in tokens[i + 1:]:
+        if t.startswith('#') and not getattr(t, 'quotes', None):
+            break
+        if options and t.startswith('-') and t != '-':
+            options = t != '--'
+            if options and not set(t[1:]) <= set('LP'):
+                return True
+        else:
+            options = False
+            operands.append(t)
+    if len(operands) != 1 or operands[0] == '-':
+        return len(operands) > 1
+    t = cd_substitution(operands[0], cwd)
+    if t is None or not is_literal_path(t) or not (cwd or os.path.isabs(t)):
+        return False
+    # bash fails `missing/../sibling` on its first part. `resolve_path` folds
+    # that into a directory that is there, and so does `isdir` on Windows.
+    ahead = [t[:m.start()] for m in re.finditer(r'/\.\.(?=/|$)', t)]
+    return not all(os.path.isdir(os.path.join(cwd or '/', d))
+                   for d in ahead + [t])
+
+
 GROUP_CLOSERS = {'(': ')', '{': '}', 'if': 'fi', 'while': 'done',
                  'until': 'done', 'for': 'done', 'select': 'done',
                  'case': 'esac'}
@@ -1909,8 +1949,14 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
     did; past that run, or behind `||`, the cwd is blind: unknown, and bash
     may be in either tree, so no directory is a fair place to read HEAD
     instead. A `cd` that stays in the worktree it left is followed as before:
-    both trees are one."""
+    both trees are one.
+
+    Every `cd` is taken to land, except in the pass `failed_cd_verdicts`
+    makes. There one that may fail moves nothing, and the segments that run
+    only if it landed, the `&&` run after it, are not yielded."""
+    global _cd_doubted
     frames, sure, joins, blind, roots = [], [False], [], False, {}
+    unreached = [False]
     flat, apart = compound_layout(segments, tail)
 
     def behind(op, prior, dest):
@@ -1932,9 +1978,11 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
         cwd = group_cwd(frames, flat, apart, pos, cwd)
         if len(frames) > depth:
             sure.append(False)
+            unreached.append(False)
             joins.append(joined_by(flat, pos))
         elif len(frames) < depth:
             sure.pop()
+            unreached.pop()
             op = joins.pop()
             if cwd != top[1] and top[0] != '(' and not top[3]:
                 cwd = behind(op, top[1], cwd)
@@ -1942,13 +1990,17 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
 
     for pos, at in enumerate(flat):
         if not isinstance(at, int):
-            if sure[-1] and ends_and_run(flat, pos):
-                seg_cwd, blind, sure[-1] = None, True, False
+            if ends_and_run(flat, pos):
+                unreached[-1] = False
+                if sure[-1]:
+                    seg_cwd, blind, sure[-1] = None, True, False
             seg_cwd = step(pos, seg_cwd)
             continue
         seg = segments[at][0]
         if loop_head(seg):
             seg_cwd = step(pos, seg_cwd)
+        if any(unreached):
+            continue
         moved = runs_funsub(seg)
         own = funsub_exit(seg, seg_cwd) if moved else seg_cwd
         yield at, own, blind and own is None
@@ -1961,6 +2013,11 @@ def segment_cwds(segments, tail, invs, seg_cwd, runs_funsub=holds_funsub,
                        else behind(joined_by(flat, pos), seg_cwd, own))
         if invs[at] is None:
             is_cd, dest = cd_destination(seg, seg_cwd)
+            if is_cd and cd_may_fail(seg, seg_cwd):
+                _cd_doubted = True
+                if _cd_fails:
+                    unreached[-1] = flat[pos - 1:pos] != ['!']
+                    continue
             if is_cd:
                 seg_cwd = (None if any(f[0] == 'case' for f in frames)
                            else behind(joined_by(flat, pos), seg_cwd, dest))
@@ -3815,7 +3872,12 @@ def judged_body(body, env, seg_cwd, cwd, head_base, ctx, depth):
     inner = judge_segments(segments, tail, invs, seg_cwd, cwd, head_base, ctx,
                            depth, funsubs=funsubs)
     inner += substitution_verdicts(text, seg_cwd, cwd, head_base, ctx, depth)
-    return [(v, r, False) for v, r, _ in inner
+    return protective(inner)
+
+
+def protective(verdicts):
+    """The asks and denies in `verdicts`, none of them liftable."""
+    return [(v, r, False) for v, r, _ in verdicts
             if v in ('ask', 'ask-shared') or v in DENY_ROUTES]
 
 
@@ -3843,7 +3905,10 @@ def substitution_verdicts(text, seg_cwd, cwd, head_base, ctx, depth):
         return []
     bodies, spans, funsubs = zip(*found)
     verdicts = []
-    for body, (start, blind) in zip(bodies, substitution_cwds(text, spans, funsubs, seg_cwd)):
+    for body, place in zip(bodies, substitution_cwds(text, spans, funsubs, seg_cwd)):
+        if place is None:
+            continue
+        start, blind = place
         verdicts += judged_body(body, {}, start, cwd,
                                 None if blind else head_base, ctx, depth + 1)
     return verdicts
@@ -3856,8 +3921,10 @@ def substitution_cwds(text, spans, funsubs, seg_cwd):
     backtick body runs in a subshell and moves nothing outside it, while a
     funsub's moves its caller. One the walk never reaches — a redirect
     target, or a string already holding the sentinel — gets None. Each place
-    carries whether that cwd is blind, as `segment_cwds` says."""
-    places = [(None, False)] * len(spans)
+    carries whether that cwd is blind, as `segment_cwds` says. In the pass
+    where a `cd` fails, one never reached has no place, and the first pass is
+    its only verdict."""
+    places = [None if _cd_fails else (None, False)] * len(spans)
     if SUBST_MARK in text:
         return places
     out, last = [], 0
@@ -3897,6 +3964,24 @@ def substitution_cwds(text, spans, funsubs, seg_cwd):
         for k in held(segments[at][0]):
             places[k] = (starts.get(k, here), blind)
     return places
+
+
+def failed_cd_verdicts(judge):
+    """The protective verdicts `judge` gives with each `cd` that may fail
+    failing, or none when the walk so far met no such `cd` (Q436).
+
+    `main()` reads them only where the first pass gives no ask or deny, so a
+    command is stopped if either outcome of the `cd` would stop it, and no
+    verdict the first pass gives is lost to a guess about which one bash
+    took."""
+    global _cd_fails
+    if not _cd_doubted:
+        return []
+    _cd_fails = True
+    try:
+        return protective(judge())
+    finally:
+        _cd_fails = False
 
 
 def judge_segments(segments, tail, invs, seg_cwd, cwd, head_base, ctx, depth=0,
@@ -3998,7 +4083,8 @@ def main():
     mode = data.get('permission_mode') or ''
 
     if tool == 'Bash':
-        global _bash_command
+        global _bash_command, _cd_doubted
+        _cd_doubted = False
         cmd = _bash_command = tool_input.get('command') or ''
         if not cmd.strip():
             return
@@ -4022,13 +4108,23 @@ def main():
         ctx = {'policy': push_policy(), 'mode': mode,
                'session_id': data.get('session_id') or '',
                'branches': {}, 'roots': {}, 'seen': seen}
-        inner = substitution_verdicts(cmd, cwd, cwd, cwd, ctx, 0)
-        if not any(invs) and not inner \
+
+        def judge_inner():
+            return substitution_verdicts(cmd, cwd, cwd, cwd, ctx, 0)
+
+        def judge_outer():
+            return judge_segments(segments, tail, invs, cwd, cwd, cwd, ctx,
+                                  bound=bound, funsubs=funsubs)
+
+        inner = judge_inner()
+        if_failed = failed_cd_verdicts(judge_inner)
+        if not any(invs) and not inner and not if_failed \
                 and not any(shell_c_body(seg) for seg, _, _ in segments):
             return                                 # no git/gh command -> defer
         note_branch_creations(data)
-        verdicts = judge_segments(segments, tail, invs, cwd, cwd, cwd, ctx,
-                                  bound=bound, funsubs=funsubs) + inner
+        verdicts = judge_outer() + inner
+        if not protective(verdicts):
+            verdicts += failed_cd_verdicts(judge_outer) + if_failed
 
         # A protective ask wins over everything (and becomes deny when no human
         # is present). A shared one — the cause is a protected branch — is

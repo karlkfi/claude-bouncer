@@ -3777,6 +3777,71 @@ check "[and-or][dontAsk] from feat, true && cd sub; git commit -> allow" allow \
 #     A `cd` the hook could not follow anyway keeps the `cd \$VAR` reading.
 check "[and-or] from feat, true && cd \"\$X\"; git commit -> none" none \
   "$(decision_for "$(bash_payload 'true && cd "$X"; git commit -m x')" "$GRP.feat")"
+
+#     30c. A `cd` that may fail (Q436). bash prints an error and stays where it
+#     was, so from `main` each of these commits on `main`. The hook judges the
+#     command both ways, and asks if either would. bash 5 fails a second
+#     operand; `/bin/bash` on macOS is 3.2, which takes the first.
+for c in 'cd ./nonexist; git commit -m x' 'cd ./file.txt; git commit -m x' \
+         'cd /nonexist; git commit -m x' "cd $GRP_FEAT/nonexist; git commit -m x" \
+         "cd nonexist/../$GRP_FEAT; git commit -m x" \
+         'cd "$(git rev-parse --show-toplevel)/nonexist"; git commit -m x' \
+         '{ cd ./nonexist; }; git commit -m x' \
+         'cd ./nonexist || git commit -m x' '! cd ./nonexist && git commit -m x' \
+         'cd ./nonexist && { true; }; git commit -m x' \
+         'x=${ cd ./nonexist; }; git commit -m x' \
+         'cd ./nonexist; echo "$(git commit -m x)"' \
+         'echo "$(cd ./nonexist; git commit -m x)"' \
+         "sh -c 'cd ./nonexist; git commit -m x'" \
+         "cd $GRP_FEAT extra; git commit -m x" \
+         "cd -- $GRP_FEAT extra; git commit -m x" \
+         "cd $GRP_FEAT -P; git commit -m x" \
+         "cd -x $GRP_FEAT; git commit -m x" "cd -@ $GRP_FEAT; git commit -m x" \
+         'mkdir n; cd n; git commit -m x'; do
+  check "[failed cd] from main, $c -> ask" ask \
+    "$(decision_for "$(bash_payload "$c")" "$GRP")"
+done
+#     What runs only if the `cd` landed is judged only where it lands, so a
+#     tree the command makes for itself is not judged on the branch it left.
+#     The options every bash has, `--` and a trailing comment raise no doubt.
+for c in 'git worktree add -q sub/w -b foo; cd sub/w && git commit -m x' \
+         'git worktree add -q sub/w -b foo; cd sub/w && { true; git commit -m x; }' \
+         'cd ./nonexist && echo "$(git commit -m x)"' \
+         "cd -P $GRP_FEAT; git commit -m x" "cd -- $GRP_FEAT; git commit -m x" \
+         "cd $GRP_FEAT # the feature tree
+git commit -m x"; do
+  check "[failed cd] from main, $c -> none" none \
+    "$(decision_for "$(bash_payload "$c")" "$GRP")"
+done
+#     From the feature worktree a failed `cd` leaves the commit on the feature
+#     branch, which the hook allows.
+for c in 'cd ./nonexist; git commit -m x' 'cd /nonexist; git commit -m x' \
+         'mkdir n; cd n; git commit -m x'; do
+  check "[failed cd] from feat, $c -> none" none \
+    "$(decision_for "$(bash_payload "$c")" "$GRP.feat")"
+done
+check "[failed cd] from feat, cd . extra; git commit -> allow" allow \
+  "$(decision_for "$(bash_payload 'cd . extra; git commit -m x')" "$GRP.feat")"
+#     The reading where the `cd` lands stays as well: each of these may commit
+#     on `main`, and none may lose its ask to a guess that the `cd` failed.
+for c in "cd $GRP_MAIN extra; git commit -m x" "cd $GRP_MAIN \$NOPE; git commit -m x" \
+         "cd \"\$(pwd)/$GRP_MAIN\" \$NOPE; git commit -m x" \
+         "cd \"\$(git rev-parse --show-toplevel)/$GRP_MAIN\" \$NOPE; git commit -m x" \
+         "x=\${ cd $GRP_MAIN \$NOPE; }; git commit -m x" \
+         "mkdir n; cd n; cd ../$GRP_MAIN && git commit -m x" \
+         "mkdir $GRP_MAIN/n; true && x=\${ cd $GRP_MAIN/n; }; git commit -m x" \
+         'git worktree add -q -f sub/w main && cd sub/w; git commit -m x' \
+         'git worktree add -q -f sub/w main; cd sub/w || cd .; git commit -m x' \
+         "git worktree add -q -f sub/w main; cd sub/w || { cd $GRP_FEAT; }; git commit -m x" \
+         'git worktree add -q -f sub/w main; cd sub/w; true && cd .; git commit -m x' \
+         "cd $GRP_MAIN; cd ./nonexist; git commit -m x"; do
+  check "[failed cd] from feat, $c -> ask" ask \
+    "$(decision_for "$(bash_payload "$c")" "$GRP.feat")"
+done
+#     The second reading is taken only where the first stops nothing, so it
+#     cannot withdraw a break-glass the first one honours.
+check "[failed cd] from feat, cd . extra; the break-glass still lifts -> allow" allow \
+  "$(decision_for "$(bash_payload 'cd . extra; BRANCH_GUARD_OVERRIDE=undo git restore file.txt')" "$GRP.feat")"
 rm -rf "$GRP" "$GRP.feat"
 
 # 31. A shell's `-c` body (Q297). `sh -c 'git commit -m x'` was never lexed, so
