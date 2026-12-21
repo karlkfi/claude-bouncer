@@ -3015,6 +3015,36 @@ class HookEndToEndTests(unittest.TestCase):
         # In a quote that never closes, bash rejects it too.
         self._defer('echo "%s \\' % d)
 
+    def test_a_script_on_a_shells_stdin_is_judged(self):
+        # Each runs its script as `bash -c` would, and went unjudged (Q378).
+        d = "rm /q378-fake/target"
+        for cmd in ("bash <<< '%s'" % d, 'sh <<< "%s"' % d,
+                    "bash <<'EOF'\n%s\nEOF\n" % d,
+                    "bash <<EOF\necho a\n%s\nEOF\n" % d,
+                    "bash <<'EOF'\n# note\n%s\nEOF\n" % d,
+                    # Quotes in a `$(…)` in the body, and one that never closes.
+                    'bash <<E\necho "$(bash -c "%s")"\nE\n' % d,
+                    'bash <<E\nx=$(eval "%s")\nE\n' % d,
+                    '%s; bash <<E\necho $((1\nE\n' % d,
+                    '%s; bash <<E\necho `a\nE\n' % d,
+                    "echo '%s' | bash" % d,
+                    "printf '%%s\\n' '%s' | sh -s" % d,
+                    "A=1 env B=2 bash -s -- x <<< '%s'" % d,
+                    "x=$(bash <<< '%s')" % d,
+                    "bash -c \"bash <<< '%s'\"" % d,
+                    "bash <<'A'\nbash <<< '%s'\nA\n" % d,
+                    # `$((` over two closes apart is a subshell.
+                    'echo "$(( bash <<A\n$(%s)\n# x\nA\n)\n)"' % d):
+            with self.subTest(cmd=cmd):
+                self._decision(cmd, "ask")
+        # Not run by a shell, or a pipe whose text the guard cannot see.
+        for cmd in ("bash -n <<< '%s'" % d, "bash f.sh <<< '%s'" % d,
+                    "bash -c true <<< '%s'" % d,
+                    "echo 'bash <<< %s'" % d,
+                    "bash <<< 'true'", 'cat f | bash'):
+            with self.subTest(cmd=cmd):
+                self._defer(cmd)
+
     # --- ln -s symlink staging (Q8) -----------------------------------------
     #
     # The synthetic targets here sit at the filesystem root rather than under

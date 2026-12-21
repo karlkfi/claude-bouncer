@@ -83,9 +83,11 @@ from bouncer_parse import (                                    # noqa: E402
     ASSIGN_APPEND, ASSIGN_SUBSCRIPT, ASSIGNMENT_RE, MAX_SUBST_DEPTH, PUNCT_CHARS,
     QuotedStr,
     QuoteTrackingLexer, command_substitutions, is_assignment, is_reserved_word,
-    split_assignment, strip_comments, strip_heredoc_bodies, strip_sh_keywords,
+    newlines_to_semicolons, split_assignment, strip_comments,
+    strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_grants import grants_path, load_grants, record_grants  # noqa: E402
+from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
 from bouncer_wrappers import (                                 # noqa: E402
     WRAPPER_GRAMMAR, WRAPPER_VALUE_OPTS, wrapper_option)
 import time
@@ -469,12 +471,13 @@ def _tokenize(raw, depth=0):
     Returns None on unbalanced quotes (caller defers: fail-open on parse
     errors)."""
     expanded, unterminated, deep = [], [], []
-    raw = _strip_comments(strip_heredoc_bodies(raw, expanded, unterminated))
+    raw = _strip_comments(strip_heredoc_bodies(
+        shell_stdin_as_c(raw), expanded, unterminated))
     spans = []
     bodies = command_substitutions(raw, spans=spans)[:_SUBST_MAX]
     sentinels = _subst_sentinels(raw)
     masked = _mask_substitutions(raw, spans[:len(bodies)], sentinels)
-    masked = _LIVE_BACKTICK.sub(r'\1;', masked).replace('\n', ';')
+    masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))
     try:
         tokens = _Tokens(_hoist_substitutions(_lex_semicolons(masked), raw,
                                               spans, bodies, sentinels, depth,

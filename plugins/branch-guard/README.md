@@ -261,7 +261,7 @@ Worktree identity is the test, not repository identity and not path containment.
 Two worktrees of one repository share a `--git-common-dir` and differ in `--show-toplevel`, and a linked worktree often sits *inside* the primary checkout's directory tree — so either weaker test would call a sibling worktree "here" and approve a command against a branch this session never checked out.
 A `cd` anywhere else, or one this hook cannot place, stays outside the safe set and the command defers (or keeps its prompt) exactly as before.
 
-Heredoc bodies are treated as **opaque data**, not command segments.
+Heredoc bodies are treated as **opaque data**, not command segments, unless a shell reads the body as its script (`bash <<'EOF'`), where it is judged as a `-c` body.
 A body (`git commit -F- <<'EOF' … EOF`, `gh pr create --body-file - <<'EOF' … EOF`) is dropped before the command is lexed, so its lines can't split into foreign segments and drop the surrounding git chain to a prompt (or unbalance the lexer with an apostrophe).
 The operator line and anything after the terminator still classify normally, so a `git push origin main` after the heredoc still asks.
 One security nuance: the shell expands an **unquoted** heredoc body, so a command substitution in it runs (`<<EOF … $(rm -rf /) … EOF`). Such a body is *not* dropped — it's left in the stream so the substitution guard defers. A **quoted** delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) suppresses all expansion, so its body is inert and always safe to drop. An unterminated or unparseable heredoc is left unchanged (the body lexes and the command defers) rather than guessed at.
@@ -859,7 +859,8 @@ The categories are branch-guard's, so another guard's reasons show there as `oth
   It is a best-effort lexical check, not a sandbox — the filesystem boundary is workspace-guard's job, and a hard guarantee belongs in a git `pre-push` hook or server-side branch protection.
 - Command wrappers are read from a fixed list.
   One outside it (`xargs`, whose arguments arrive on stdin, or a site-specific launcher) hides the `git` behind it, and the command defers to the normal permission flow.
-  A shell is read only through its `-c` string: a script file, a script on stdin, and a body that runs its own arguments (`sh -c '"$@"' _ git commit`) defer the same way.
+  A shell is read through its `-c` string and through a script written out on its stdin: a here-string, a heredoc, or a literal `echo` or `printf` piped in.
+  A script file, any other pipe into a shell (`cat f | bash`), and a body that runs its own arguments (`sh -c '"$@"' _ git commit`) defer the same way.
 - A `$VAR` in a git or gh argument or a `cd` target is read as its value only when a literal assignment at the head of the command sets it (`S=/abs; cd "$S/repo" && git commit`), with nothing but assignments, git/gh commands and plain `cd`s before the use.
   An assignment behind `&&` or `||`, in a pipeline or backgrounded, inside a group or after any other command is not followed, and neither is a name bash itself acts on (`PWD`, `CDPATH`, `PATH`, …), one in a family git, gh, ssh or the loader read (`GIT_*`, `LD_*`, …), or one already exported to the hook's own environment, since a new value for it reaches git as well.
   Everywhere else the argument is judged as the literal text `$VAR`.

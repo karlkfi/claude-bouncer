@@ -23,6 +23,7 @@ from bouncer_parse import (                                    # noqa: E402
 from bouncer_grants import load_grants, record_grants  # noqa: E402
 from bouncer_session import claude_tmp_root, is_session_tmp_path  # noqa: E402
 import bouncer_wrappers  # noqa: E402
+from bouncer_stdin import shell_stdin_as_c  # noqa: E402
 
 # --- Literal variable propagation (issue 58) --------------------------------
 # `SP=/path; tail $SP/x` binds SP to a literal earlier in the same command
@@ -6140,6 +6141,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
     if not cmd.strip():
         return [], False, KillFacts(None, None, [])
 
+    cmd = shell_stdin_as_c(cmd)
     stripped = strip_heredoc_bodies(cmd)
     masked = mask_funsubs(stripped)
     # The bodies come from a string that kept their heredocs, which the full

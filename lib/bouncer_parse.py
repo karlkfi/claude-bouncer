@@ -296,7 +296,7 @@ def _shlex_balanced(text, commenters):
 
 def _requote(text, commenters, hold):
     out, i, n = [], 0, len(text)
-    in_double = False
+    in_double, arith_ends = False, {}
     while i < n:
         c = text[i]
         if c == '\\':
@@ -307,7 +307,7 @@ def _requote(text, commenters, hold):
             i += 2
             continue
         if in_double:
-            end = _dq_expansion_end(text, i) if hold else -1
+            end = _dq_expansion_end(text, i, arith_ends) if hold else -1
             if end > 0:                           # escaped to read as text (Q257)
                 out.append(text[i:end].replace('\\', '\\\\').replace('"', '\\"'))
                 i = end
@@ -432,6 +432,7 @@ def strip_comments(cmd):
     quiet = 0             # no comment before this index: an extglob group
     dbracket = False      # inside `[[ … ]]`
     regex = None          # a `=~` operand: None, 'op', 'next', paren depth
+    arith_ends = {}
     while i < n:
         c = cmd[i]
         if in_single:
@@ -456,7 +457,7 @@ def strip_comments(cmd):
             out.append(cmd[i:i+2]); i += 2         # `\ ` opens no word (Q324)
             continue
         if in_double:
-            end = _dq_expansion_end(cmd, i)
+            end = _dq_expansion_end(cmd, i, arith_ends)
         elif c == '`':
             end = _scan_backticks(cmd, i + 1)[1]
         elif cmd.startswith('${', i):
@@ -1363,15 +1364,19 @@ def _comment_comsub(text, i, braced=False):
         j += 1
     return (''.join(out), end)
 
-def _dq_expansion_end(text, i):
+def _dq_expansion_end(text, i, ends):
     """The index just past the ``$(…)``, backtick span or ``${…}`` opening at
     ``text[i]`` inside double quotes, or -1 when none opens or closes there.
 
     bash parses each on its own, so a ``"`` inside one does not close the
-    outer string: ``"$(echo '"')"`` is one word. ``$((…))`` is left to the
-    caller."""
+    outer string: ``"$(echo '"')"`` is one word. An arithmetic ``$((…))`` is
+    left to the caller; a ``$((`` bash reads as ``$( (`` is not one.
+    ``ends`` is a dict one walk over ``text`` keeps, as `_arith_end` fills it."""
     if text.startswith('$((', i):
-        return -1
+        if ends.get(i + 1, (False,))[0] is not True:
+            _arith_end(text, i + 1, True, ends)
+        if ends[i + 1][1] > 0:
+            return -1
     if text.startswith('$(', i):
         end = _scan_dollar_paren(text, i + 2)[1]
         return end if end > i + 2 else -1
@@ -2388,6 +2393,24 @@ def split_assignment(token, append_is_operator=True):
     if token[end - 2] == '+':
         return name, ASSIGN_APPEND, token[end:]
     return name, ASSIGN_PLAIN, token[end:]
+
+
+def newlines_to_semicolons(text):
+    """``text`` with each unquoted newline a `;`. One in a quoted word stays:
+    in a `sh -c` body it ends the child's comment, and after a backslash it
+    continues the child's line. A quote that never closes holds nothing."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        end = i + 1
+        if text[i] in '\\\'"' or text.startswith("$'", i):
+            end = _skip_quoted(text, i)
+        if end > i + 1:
+            out.append(text[i:end])
+        else:
+            end = i + 1
+            out.append(';' if text[i] == '\n' else text[i])
+        i = end
+    return ''.join(out)
 
 
 def strip_env_prefix(tokens):

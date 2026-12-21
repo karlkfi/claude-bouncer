@@ -158,7 +158,9 @@ class StripCommentsTests(unittest.TestCase):
                     'echo ${x:-`echo } #`} ; id', 'echo "${x:-" #"}" ; id',
                     "echo ${x:-$'\\'} #'} ; id",
                     # A `"` in a `$(...)` in double quotes ends nothing (Q257).
-                    'echo "$(echo "a # c")" ; id'):
+                    'echo "$(echo "a # c")" ; id',
+                    # Nor in a `$((` that is a subshell in a `$(`.
+                    'echo "$(( echo "a\n# c")\n)" ; id'):
             with self.subTest(cmd=cmd):
                 self.assertEqual(cmd, bp.strip_comments(cmd))
         self.assertEqual('echo ${x:-a #} ; id',
@@ -173,6 +175,19 @@ class StripCommentsTests(unittest.TestCase):
         # Unterminated, each is read as before.
         self.assertEqual('echo ${x:- ', bp.strip_comments('echo ${x:- # c'))
         self.assertEqual('echo `true ', bp.strip_comments('echo `true # c'))
+
+
+class NewlinesToSemicolonsTests(unittest.TestCase):
+    def test_only_an_unquoted_newline_separates(self):
+        for text, want in (('a\nb', 'a;b'), ("a 'x\ny'\nb", "a 'x\ny';b"),
+                           ('a "x\ny"\nb', 'a "x\ny";b'),
+                           ('a "$(c "x")\ny"\nb', 'a "$(c "x")\ny";b'),
+                           ("a $'x\\'\ny'\nb", "a $'x\\'\ny';b"),
+                           ('a \\"\nb', 'a \\";b'),
+                           # A quote that never closes holds nothing.
+                           ("a 'x\ny", "a 'x;y")):
+            with self.subTest(text=text):
+                self.assertEqual(want, bp.newlines_to_semicolons(text))
 
 
 class StripHeredocBodiesTests(unittest.TestCase):

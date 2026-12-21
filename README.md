@@ -131,6 +131,7 @@ Forcing one answer onto another guard's question is how the copies diverged in t
 
 Command wrappers split the same way.
 `lib/bouncer_wrappers.py` holds the option grammar of `sudo`, `env`, `timeout` and the rest, so a value-taking option is recorded once for all five guards.
+`lib/bouncer_stdin.py` rewrites a script fed to a shell on stdin (`bash <<< '…'`) as `bash -c '…'`, so each guard judges it by the rules it already has for a `-c` body.
 The loop that peels a wrapper stays in each guard, because what it does with the peeled words differs.
 
 Friction reports are split that way too.

@@ -4161,6 +4161,48 @@ class SpecialCaseTests(unittest.TestCase):
         # In a quote that never closes, bash rejects it too.
         self.assertIsNone(run_hook('echo "%s \\' % d, home=home)[0])
 
+    def test_a_newline_in_a_c_body_ends_its_line(self):
+        # bash 5.3.15 runs the command in each. Read as a `;`, the newline let
+        # the comment run on over it, and glued a `;` to its name (Q379).
+        home = make_home(kubeconfig=KUBECONFIG_PROD)
+        d = "kubectl --context gke_acme_prod-us delete ns x"
+        for cmd in ("bash -c '# note\n%s'" % d, 'bash -c "# note\n%s"' % d,
+                    "bash -c 'echo x; \\\n%s'" % d):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], "deny")
+        for cmd in ("echo '# note\n%s'" % d, "bash -c '# note %s'" % d):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_hook(cmd, home=home)[0])
+
+    def test_a_script_on_a_shells_stdin_is_judged(self):
+        # Each runs its script as `bash -c` would, and went unjudged (Q378).
+        home = make_home(kubeconfig=KUBECONFIG_PROD)
+        d = "kubectl --context gke_acme_prod-us delete ns x"
+        for cmd in ("bash <<< '%s'" % d, 'sh <<< "%s"' % d,
+                    "bash <<'EOF'\n%s\nEOF\n" % d,
+                    "bash <<EOF\necho a\n%s\nEOF\n" % d,
+                    "bash <<'EOF'\n# note\n%s\nEOF\n" % d,
+                    # Quotes in a `$(…)` in the body, and one that never closes.
+                    'bash <<E\necho "$(bash -c "%s")"\nE\n' % d,
+                    'bash <<E\nx=$(eval "%s")\nE\n' % d,
+                    '%s; bash <<E\necho $((1\nE\n' % d,
+                    '%s; bash <<E\necho `a\nE\n' % d,
+                    "echo '%s' | bash" % d,
+                    "printf '%%s\\n' '%s' | sh -s" % d,
+                    "A=1 env B=2 bash -s -- x <<< '%s'" % d,
+                    "x=$(bash <<< '%s')" % d,
+                    "bash -c \"bash <<< '%s'\"" % d,
+                    "bash <<'A'\nbash <<< '%s'\nA\n" % d):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], "deny")
+        # Not run by a shell, or a pipe whose text the guard cannot see.
+        for cmd in ("bash -n <<< '%s'" % d, "bash f.sh <<< '%s'" % d,
+                    "bash -c true <<< '%s'" % d,
+                    "echo 'bash <<< %s'" % d,
+                    "bash <<< 'true'", 'cat f | bash'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_hook(cmd, home=home)[0])
+
     # --- Q269: what `env` hands the child reaches its `sh -c` body ----------
 
     def test_env_operands_reach_a_single_quoted_body(self):
