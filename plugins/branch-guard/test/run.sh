@@ -4073,6 +4073,7 @@ check "[trailing \\] on main: an unclosed quote ending in \\ -> none" none \
 for c in "bash <<< 'git commit -m x'" 'sh <<< "git commit -m x"' \
          $'bash <<\'EOF\'\ngit commit -m x\nEOF\n' \
          $'bash <<EOF\necho a\ngit commit -m x\nEOF\n' \
+         $'bash <<\'EOF\'\n# note\ngit commit -m x\nEOF\n' \
          "echo 'git commit -m x' | bash" "printf '%s\n' 'git commit -m x' | sh -s" \
          "A=1 env B=2 bash -s -- a <<< 'git commit -m x'" \
          "x=\$(bash <<< 'git commit -m x')" "bash -c \"bash <<< 'git commit -m x'\"" \

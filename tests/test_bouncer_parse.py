@@ -177,6 +177,19 @@ class StripCommentsTests(unittest.TestCase):
         self.assertEqual('echo `true ', bp.strip_comments('echo `true # c'))
 
 
+class NewlinesToSemicolonsTests(unittest.TestCase):
+    def test_only_an_unquoted_newline_separates(self):
+        for text, want in (('a\nb', 'a;b'), ("a 'x\ny'\nb", "a 'x\ny';b"),
+                           ('a "x\ny"\nb', 'a "x\ny";b'),
+                           ('a "$(c "x")\ny"\nb', 'a "$(c "x")\ny";b'),
+                           ("a $'x\\'\ny'\nb", "a $'x\\'\ny';b"),
+                           ('a \\"\nb', 'a \\";b'),
+                           # A quote that never closes holds nothing.
+                           ("a 'x\ny", "a 'x;y")):
+            with self.subTest(text=text):
+                self.assertEqual(want, bp.newlines_to_semicolons(text))
+
+
 class StripHeredocBodiesTests(unittest.TestCase):
     def test_body_and_terminator_go(self):
         self.assertEqual('cat <<EOF\n', bp.strip_heredoc_bodies('cat <<EOF\nbody\nEOF\n'))

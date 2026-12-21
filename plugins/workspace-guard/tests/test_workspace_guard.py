@@ -3021,6 +3021,7 @@ class HookEndToEndTests(unittest.TestCase):
         for cmd in ("bash <<< '%s'" % d, 'sh <<< "%s"' % d,
                     "bash <<'EOF'\n%s\nEOF\n" % d,
                     "bash <<EOF\necho a\n%s\nEOF\n" % d,
+                    "bash <<'EOF'\n# note\n%s\nEOF\n" % d,
                     "echo '%s' | bash" % d,
                     "printf '%%s\\n' '%s' | sh -s" % d,
                     "A=1 env B=2 bash -s -- x <<< '%s'" % d,

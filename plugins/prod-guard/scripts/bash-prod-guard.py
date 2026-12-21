@@ -83,7 +83,8 @@ from bouncer_parse import (                                    # noqa: E402
     ASSIGN_APPEND, ASSIGN_SUBSCRIPT, ASSIGNMENT_RE, MAX_SUBST_DEPTH, PUNCT_CHARS,
     QuotedStr,
     QuoteTrackingLexer, command_substitutions, is_assignment, is_reserved_word,
-    split_assignment, strip_comments, strip_heredoc_bodies, strip_sh_keywords,
+    newlines_to_semicolons, split_assignment, strip_comments,
+    strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_grants import grants_path, load_grants, record_grants  # noqa: E402
 from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
@@ -476,7 +477,7 @@ def _tokenize(raw, depth=0):
     bodies = command_substitutions(raw, spans=spans)[:_SUBST_MAX]
     sentinels = _subst_sentinels(raw)
     masked = _mask_substitutions(raw, spans[:len(bodies)], sentinels)
-    masked = _LIVE_BACKTICK.sub(r'\1;', masked).replace('\n', ';')
+    masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))
     try:
         tokens = _Tokens(_hoist_substitutions(_lex_semicolons(masked), raw,
                                               spans, bodies, sentinels, depth,

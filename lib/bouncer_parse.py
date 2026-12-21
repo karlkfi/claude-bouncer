@@ -2395,6 +2395,24 @@ def split_assignment(token, append_is_operator=True):
     return name, ASSIGN_PLAIN, token[end:]
 
 
+def newlines_to_semicolons(text):
+    """``text`` with each unquoted newline a `;`. One in a quoted word stays:
+    in a `sh -c` body it ends the child's comment, and after a backslash it
+    continues the child's line. A quote that never closes holds nothing."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        end = i + 1
+        if text[i] in '\\\'"' or text.startswith("$'", i):
+            end = _skip_quoted(text, i)
+        if end > i + 1:
+            out.append(text[i:end])
+        else:
+            end = i + 1
+            out.append(';' if text[i] == '\n' else text[i])
+        i = end
+    return ''.join(out)
+
+
 def strip_env_prefix(tokens):
     """Drop leading POSIX `NAME=VALUE` command-prefix assignments.
 
