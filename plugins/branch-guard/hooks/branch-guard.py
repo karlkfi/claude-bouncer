@@ -1027,10 +1027,9 @@ def command_text(cmd):
 
 
 def starts_comment(before, rest):
-    """True when the `#` opening `rest` begins a comment after `before`, both
-    on one line. `strip_comments` answers, since a heredoc reader that decided
-    for itself would lose the `<<` or the quote behind a `#` the two read
-    differently."""
+    """True when the `#` opening `rest` begins a comment after `before`.
+    `strip_comments` answers, since a heredoc reader that decided for itself
+    would lose the `<<` or the quote behind a `#` the two read differently."""
     mark = '\x1e'
     return strip_comments(f'{before}#{mark}{rest[1:]}').count(mark) == before.count(mark)
 
@@ -1063,7 +1062,8 @@ def strip_heredocs(cmd):
     out = []
     i = 0
     quote = None
-    line = 0              # where in `out` this line starts
+    line = 0              # where in `out` the text that decides a `#` starts
+    opened = {'(': 0, '[': 0}     # brackets still open, which carry it back
     tick = -1             # the backtick closing the span this is in
     quiet = 0             # inside a `${…}`, where `#` is text, before this
     pending = []          # queued (delim, strip_tabs, quoted) awaiting bodies
@@ -1071,6 +1071,8 @@ def strip_heredocs(cmd):
     arith_ends = {}       # `_dq_expansion_end`'s memo
     while i < n:
         c = cmd[i]
+        if i == tick:                               # no quote outlasts its span
+            quote = None
         if quote is not None:                       # inside '…' or "…"
             end = _dq_expansion_end(cmd, i, arith_ends) if quote == '"' else -1
             if end > i:                             # quotes in it are its own
@@ -1099,6 +1101,8 @@ def strip_heredocs(cmd):
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
             end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
                       _arith_end(cmd, i) if c == '(' else i)
+            if end >= n or i < tick < end:          # never closed, so it is text
+                end = i
         else:
             end = i
         if end > i:
@@ -1122,8 +1126,12 @@ def strip_heredocs(cmd):
             out.append(cmd[start:j]); i = j
             continue
         out.append(c); i += 1
-        if c == '\n':
-            line = len(out)
+        if c in '()[]':
+            k = '(' if c in '()' else '['
+            opened[k] = max(0, opened[k] + (1 if c == k else -1))
+        if c == '\n' and i > tick and not any(opened.values()) \
+                and 'case' not in ''.join(out[line:]):
+            line = len(out)                         # a `case` arm's `)` miscounts
         if c == '\n' and pending:                   # bodies follow the newline
             r = _consume_heredoc_bodies(cmd, i, pending)
             if r is None:                           # unterminated body

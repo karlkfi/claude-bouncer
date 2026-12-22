@@ -4233,7 +4233,7 @@ done
 for c in $'echo a # don\'t\nCD # don\'t\ngit commit -m x' $'# don\'t\nCD\ngit commit -m x' \
          $'# say "hi\nCD && git commit -m x\n# bye"' $'CD # `x\ngit commit -m x' \
          $'# see <<E\nCD; git commit -m x\nE' $'echo a # <<\'E\'\nCD; git commit -m x\nE' \
-         $'echo `true` # `x` <<E\nCD; git commit -m x\nE' $'cat <<\'E\'\nx\nE\n# <<F\nCD; git commit -m x\nF' \
+         $'echo `true` # `x` <<E\nCD; git commit -m x\nE' $'echo `true\n` # ` <<E\nCD; git commit -m x\nE' $'echo `true # <<E x`\nCD; git commit -m x\nE' $'cat <<\'E\'\nx\nE\n# <<F\nCD; git commit -m x\nF' \
          $'# don\'t\nCD\ncat <<\'E\'\nit\'s\nE\ngit commit -m x' \
          $'# don\'t\ncat <<E\n$(date)\nE\nCD; git commit -m x' \
          $'echo "$(true # don\'t\nCD; git commit -m x)"' $'bash -c "# don\'t\nCD\ngit commit -m x"' \
@@ -4265,7 +4265,11 @@ done
 #     Where it guessed, each `#` here hid the `<<E` after it, and the body's
 #     apostrophe then paired with the last line's.
 for c in 'echo `echo a #`' 'echo `true # it'"'"'s`' 'echo `echo a #`#b' '[[ a =~ (#x) ]] && cat' 'A[a #b]=x cat' 'echo @(a #b)' \
-         $'echo `cat <<F\nit\'s\nF\n`; cat' $'echo ${x:-a\n#}'; do
+         $'echo `cat <<F\nit\'s\nF\n`; cat' $'echo ${x:-a\n#}' \
+         $'echo $(true\n)#b' $'cat <(true\n)#b' $'echo $(case a in a) true\nesac\n)#b' \
+         $'echo $(cat <<F\nit\'s\nF\n)#b' $'[[ a =~ b ||\n a =~ (#x) ]] && cat' $'A[a\n #b]=x cat' \
+         $'echo ] $(true\n)#b' $'A[)\n#]=x cat' 'echo `echo "hi`' $'echo `true\n`#b' $'echo ]; A[\n#b]=x cat' \
+         'echo `((`' 'echo `((` $((1))' 'echo ${x:-((}' 'A[((]=x cat' $'echo `echo $\'` \'x\''; do
   c+=$' <<E\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
   check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
