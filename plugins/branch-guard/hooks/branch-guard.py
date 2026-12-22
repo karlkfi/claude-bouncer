@@ -126,7 +126,7 @@ import sys, os, json, re, shlex, subprocess, fnmatch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
 from bouncer_parse import (                                   # noqa: E402
     ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
-    _arith_end, _comment_free_end, _dq_expansion_end, _scan_dollar_paren,
+    _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks,
     command_substitutions, is_assignment, lex, note_discarded_writes,
     process_substitutions, split_assignment, split_operator_runs, strip_comments,
     strip_sh_keywords,
@@ -1026,6 +1026,15 @@ def command_text(cmd):
     return strip_comments(text) + kept
 
 
+def starts_comment(before, rest):
+    """True when the `#` opening `rest` begins a comment after `before`, both
+    on one line. `strip_comments` answers, since a heredoc reader that decided
+    for itself would lose the `<<` or the quote behind a `#` the two read
+    differently."""
+    mark = '\x1e'
+    return strip_comments(f'{before}#{mark}{rest[1:]}').count(mark) == before.count(mark)
+
+
 def strip_heredocs(cmd):
     """Remove heredoc bodies from a shell command so their contents aren't lexed
     as command segments. A multi-line heredoc body would otherwise split into
@@ -1054,12 +1063,12 @@ def strip_heredocs(cmd):
     out = []
     i = 0
     quote = None
-    last = ''             # the previous character, or 'x' where no word starts
+    line = 0              # where in `out` this line starts
+    tick = -1             # the backtick closing the span this is in
     quiet = 0             # inside a `${…}`, where `#` is text, before this
     pending = []          # queued (delim, strip_tabs, quoted) awaiting bodies
     operators = []        # where in `out` each queued operator is
     arith_ends = {}       # `_dq_expansion_end`'s memo
-    closes = set()        # each `)` that ends a substitution, so not a word
     while i < n:
         c = cmd[i]
         if quote is not None:                       # inside '…' or "…"
@@ -1074,17 +1083,17 @@ def strip_heredocs(cmd):
             i += 1
             continue
         if c == '\\':                               # escaped next char
-            out.append(cmd[i:i + 2])
-            if cmd[i + 1:i + 2] != '\n':            # a continuation joins words
-                last = 'x'
-            i += 2; continue
+            out.append(cmd[i:i + 2]); i += 2; continue
         if c in ('"', "'"):
-            quote = c; out.append(c); last = 'x'; i += 1; continue
-        if c == '#' and i >= quiet and (not last or last in COMMENT_PRECEDERS):
-            end = cmd.find('\n', i)                 # comment: no quote, no `<<`
-            end = n if end == -1 else end
-            out.append(cmd[i:end]); last = 'x'; i = end
-            continue
+            quote = c; out.append(c); i += 1; continue
+        if c == '`' and i > tick:
+            tick = _scan_backticks(cmd, i + 1)[1] - 1
+        if c == '#' and i >= quiet and (len(out) == line or out[-1][-1:] in COMMENT_PRECEDERS):
+            end = cmd.find('\n', i)
+            end = min(n if end == -1 else end, tick if tick > i else n)
+            if starts_comment(''.join(out[line:]), cmd[i:end]):
+                out.append(cmd[i:end]); i = end     # no quote or `<<` in it
+                continue
         if cmd.startswith('${', i) and not FUNSUB_RE.match(cmd, i):
             quiet, end = max(quiet, _comment_free_end(cmd, i, False)), i
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
@@ -1093,10 +1102,10 @@ def strip_heredocs(cmd):
         else:
             end = i
         if end > i:
-            out.append(cmd[i:end]); last = 'x'; i = end
+            out.append(cmd[i:end]); i = end
             continue
         if cmd.startswith('<<<', i):                # here-string: no body
-            out.append('<<<'); last = '<'; i += 3; continue
+            out.append('<<<'); i += 3; continue
         if cmd.startswith('<<', i):                 # heredoc operator: drop it
             start, j = i, i + 2
             if j < n and cmd[j] == '-':
@@ -1110,11 +1119,11 @@ def strip_heredocs(cmd):
                 return ''.join(out) + cmd[start:], ''   # no delimiter -> as-is
             pending.append((delim, strip_tabs, quoted))
             operators.append(len(out))
-            out.append(cmd[start:j]); last = 'x'; i = j
+            out.append(cmd[start:j]); i = j
             continue
-        if c == '(' and last in ('$', '<', '>'):
-            closes.add(_scan_dollar_paren(cmd, i + 1)[1] - 1)
-        out.append(c); last = 'x' if i in closes else c; i += 1
+        out.append(c); i += 1
+        if c == '\n':
+            line = len(out)
         if c == '\n' and pending:                   # bodies follow the newline
             r = _consume_heredoc_bodies(cmd, i, pending)
             if r is None:                           # unterminated body
@@ -1122,7 +1131,8 @@ def strip_heredocs(cmd):
             i, live = r
             for k in operators:
                 out[k] = ''
-            out.append(live)
+            if live:
+                out.append(live)
             pending, operators = [], []
     return ''.join(out), ''              # an operator with no body stays in it
 

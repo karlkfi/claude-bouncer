@@ -4233,6 +4233,7 @@ done
 for c in $'echo a # don\'t\nCD # don\'t\ngit commit -m x' $'# don\'t\nCD\ngit commit -m x' \
          $'# say "hi\nCD && git commit -m x\n# bye"' $'CD # `x\ngit commit -m x' \
          $'# see <<E\nCD; git commit -m x\nE' $'echo a # <<\'E\'\nCD; git commit -m x\nE' \
+         $'echo `true` # `x` <<E\nCD; git commit -m x\nE' $'cat <<\'E\'\nx\nE\n# <<F\nCD; git commit -m x\nF' \
          $'# don\'t\nCD\ncat <<\'E\'\nit\'s\nE\ngit commit -m x' \
          $'# don\'t\ncat <<E\n$(date)\nE\nCD; git commit -m x' \
          $'echo "$(true # don\'t\nCD; git commit -m x)"' $'bash -c "# don\'t\nCD\ngit commit -m x"' \
@@ -4260,6 +4261,14 @@ for c in 'echo a#b; git commit -m x' 'echo $(true)#b; git commit -m x' 'echo \# 
          $'cat <<\'E\' # note\nx\nE\ngit commit -m x' "cd $SUB_FEAT \\#x; git commit -m x"; do
   check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
+#     The heredoc reader takes `strip_comments`' word for what is a comment.
+#     Where it guessed, each `#` here hid the `<<E` after it, and the body's
+#     apostrophe then paired with the last line's.
+for c in 'echo `echo a #`' 'echo `true # it'"'"'s`' 'echo `echo a #`#b' '[[ a =~ (#x) ]] && cat' 'A[a #b]=x cat' 'echo @(a #b)' \
+         $'echo `cat <<F\nit\'s\nF\n`; cat' $'echo ${x:-a\n#}'; do
+  c+=$' <<E\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
+  check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
 #     Of an unquoted heredoc body only the substitutions run, so its quotes hide
 #     nothing after it, with or without one in a comment to pair with.
 for c in $'cat <<E\nit\'s $(date)\nE\ngit commit -m x' $'# don\'t\ncat <<E\nit\'s $(date)\nE\ngit commit -m x' \
@@ -4282,7 +4291,8 @@ done
 #     And bash runs nothing in one.
 for c in $'# $(git commit -m x)\nls' 'echo a # `git commit -m x`' 'ls # ; git push origin main' \
          "S=$SUB_FEAT # ((note"$'\ncd "$S"; git commit -m x' "cd $SUB_FEAT # the other"$'\ngit commit -m x' \
-         $'echo a \\\n# b; git commit -m x' $'echo ${ # don\'t\ncd '"$SUB_FEAT"$'; }; git commit -m x'; do
+         $'echo a \\\n# b; git commit -m x' $'echo ${ # don\'t\ncd '"$SUB_FEAT"$'; }; git commit -m x' \
+         $'git status # x \\\nrm -rf y'; do
   check "[comment] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
 for c in 'git status # $(x)' $'git status # don\'t\ngit log' $'git log \\\n  --oneline' \
