@@ -1102,7 +1102,7 @@ def strip_heredocs(cmd):
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
             end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
                       _arith_end(cmd, i) if c == '(' else i)
-            if end >= n or i < tick < end:          # never closed, so it is text
+            if end >= n or i < tick < end or i < quiet < end:   # never closes
                 end = i
         else:
             end = i
