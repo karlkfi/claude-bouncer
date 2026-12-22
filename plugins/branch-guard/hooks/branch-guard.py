@@ -1097,7 +1097,8 @@ def strip_heredocs(cmd):
                 out.append(cmd[i:end]); i = end     # no quote or `<<` in it
                 continue
         if cmd.startswith('${', i) and not FUNSUB_RE.match(cmd, i):
-            quiet, end = max(quiet, _comment_free_end(cmd, i, False)), i
+            end = _comment_free_end(cmd, i, False)
+            quiet, end = quiet if end >= n else max(quiet, end), i
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
             end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
                       _arith_end(cmd, i) if c == '(' else i)

@@ -4269,7 +4269,8 @@ for c in 'echo `echo a #`' 'echo `true # it'"'"'s`' 'echo `echo a #`#b' '[[ a =~
          $'echo $(true\n)#b' $'cat <(true\n)#b' $'echo $(case a in a) true\nesac\n)#b' \
          $'echo $(cat <<F\nit\'s\nF\n)#b' $'[[ a =~ b ||\n a =~ (#x) ]] && cat' $'A[a\n #b]=x cat' \
          $'echo ] $(true\n)#b' $'A[)\n#]=x cat' 'echo `echo "hi`' $'echo `true\n`#b' $'echo ]; A[\n#b]=x cat' \
-         'echo `((`' 'echo `((` $((1))' 'echo ${x:-((}' 'A[((]=x cat' $'echo `echo $\'` \'x\''; do
+         'echo `((`' 'echo `((` $((1))' 'echo ${x:-((}' 'A[((]=x cat' $'echo `echo $\'` \'x\'' \
+         $'echo ${\\\n true; # it\'s\n}\ncat' $'echo `echo ${x`\n# it\'s\ncat'; do
   c+=$' <<E\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
   check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
