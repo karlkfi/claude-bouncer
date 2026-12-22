@@ -5899,8 +5899,72 @@ def _substitution_close(tokens, start):
     return None
 
 
+# How many more readings of one string's `&&` and `||` lists the hook judges past
+# the first, and how much text those may re-read in all. A hook that times out
+# enforces nothing.
+MAX_LIST_READINGS = 16
+MAX_LIST_TEXT = 200000
+
+
+class ListReading:
+    """Which operands of a string's `&&` and `||` lists ran, in one reading of it.
+
+    ``fixed`` are the answers a caller wants, in the order the analysis asks.
+    Past those each operand is taken to have run, and ``taken`` records it so
+    the caller can go back for the reading where it did not. ``budget`` is a
+    one-item list every recursion shares. Once it is spent nothing is recorded
+    and ``spent`` is set. ``fixed`` of None answers that nobody can say.
+    """
+
+    def __init__(self, fixed, budget):
+        self.unsaid, self.taken = fixed is None, list(fixed or ())
+        self.asked, self.budget, self.spent = 0, budget, False
+
+    def ran(self):
+        """Whether the next operand ran, None where nobody can say."""
+        if self.unsaid:
+            return None
+        if self.asked == len(self.taken):
+            if self.budget[0] <= 0:
+                self.spent = True
+                return True
+            self.budget[0] -= 1
+            self.taken.append(True)
+        self.asked += 1
+        return self.taken[self.asked - 1]
+
+
+class ListOperands:
+    """Finds the operands of the `&&` and `||` lists as `split_groups` reads.
+
+    ``out`` receives ``(first, last, op, list)`` per operand after the first of
+    a list: its group indexes, the operator ahead of it and a number for the
+    list, inner operands before the ones they sit in (Q445).
+    """
+
+    def __init__(self, out):
+        self.out, self.open, self.lists = out, {}, 0
+
+    def separator(self, t, depth, k):
+        """Read separator ``t`` after ``k`` groups. ``depth`` counts the
+        compounds and subshells around it, which a list never crosses."""
+        for d in sorted(self.open, reverse=True):
+            first, op, number = self.open[d]
+            # A newline straight after the operator continues the list.
+            if d < depth or d == depth and (k == first or t not in (
+                    '&&', '||', ';', '\n', '&', ')')):
+                break
+            self.out.append((first, k - 1, op, number))
+            del self.open[d]
+            if d == depth and t in ('&&', '||'):
+                self.open[d] = (k, t, number)
+        if t in ('&&', '||') and depth not in self.open:
+            self.lists += 1
+            self.open[depth] = (k, t, self.lists)
+
+
 def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
-                 loops=None):
+                 loops=None, operands=None):
     """Split a token list into `(cmd_tokens, redir_targets, persists, pipe,
     heredocs)` groups.
 
@@ -5963,7 +6027,10 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
     `done`, or to the `}` of a `for` or `select` written with a brace body.
     ``do`` is the group a `while` or `until` condition ends before, None where
     the `do` was not found, and ``first`` for the other two, which have none.
+
+    ``operands``, when given, receives what `ListOperands` finds.
     """
+    lists = ListOperands([] if operands is None else operands)
     groups, cur, cur_redir, i = [], [], [], 0
     paren, prev_sep, pipe, nhd = 0, '', 0, 0
     shells, opened, cur_hs = [], 0, []
@@ -6032,6 +6099,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                         and t not in ('&&', '||', '&') + PIPE_OPS:
                     lastpipe = setting
                 cur, cur_redir, nhd, cur_hs = [], [], 0, []
+            lists.separator(t, len(frames) + len(shells), len(groups))
             last_close = False
             if closed and scopes is not None and t in PIPE_OPS + ('&',):
                 # A compound piped or backgrounded as a whole runs in a
@@ -6171,8 +6239,18 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                            stage_own(lead, None, last_close, lastpipe)))
         if herestrings is not None:
             herestrings.append(cur_hs)
+    lists.separator(';', 0, len(groups))
     return groups
 
+
+def always_succeeds(group):
+    """Whether a group only assigns, from values that run no substitution. Bash
+    then returns 0, so an `&&` after it always goes on. A redirect can fail, and
+    under `pipefail` so can an earlier pipeline stage."""
+    g, redir, persists = group[:3]
+    return bool(g) and persists and not redir \
+        and all(is_assignment(t) for t in g) \
+        and not any(re.search(r'`|\$[({]', t) for t in g)
 
 
 def enter_shell(saved, shells, cwd, unknown):
@@ -6239,10 +6317,55 @@ def analyze_command(cmd, ctx, base_cwd, depth=0, suppressed=None):
     return offenders, guarded and not kf.signal
 
 
-def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None,
-                     seed_loops=None, base_cwd_unknown=False, seed_funcs=(),
-                     seed_lastpipe=False, scripts=None):
+def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
+                     budget=(), **seeds):
     """Analyze one command string; returns ``(offenders, guarded, KillFacts)``.
+
+    An operand of `&&` or `||` may not run, so a value it assigns may not be the
+    one a later command reads. The string is analyzed once per way its lists can
+    go, as far as ``budget`` allows, and every reading's offenders are kept
+    (Q445). Where that runs out, one more reading forgets every name an operand
+    changed; ``budget`` is None in it and in the bodies it holds. The first takes
+    every operand to have run, and it alone answers ``guarded``: another's `cat`
+    must not earn an ``allow`` for `C=cat; which bat && C=bat; $C f`, which may
+    run a program nothing here judged. See `_analyze_reading` for the rest.
+    """
+    if scripts is None:
+        scripts = ScriptWrites()
+    if budget == ():
+        budget = [min(MAX_LIST_READINGS, MAX_LIST_TEXT // (len(cmd) + 1))]
+    outside, guarded, facts = [], None, []
+    todo, spent = [None if budget is None else []], budget is None
+    while todo:
+        fixed = todo.pop()
+        reading = ListReading(fixed, None if fixed is None else budget)
+        found, was_guarded, kf = _analyze_reading(
+            cmd, ctx, base_cwd, depth, in_subst, scripts=scripts,
+            reading=reading, **seeds)
+        outside += [o for o in found if o not in outside]
+        guarded = was_guarded if guarded is None else guarded
+        facts.append(kf)
+        todo += [reading.taken[:i] + [False]
+                 for i in range(len(fixed or ()), len(reading.taken))]
+        if reading.spent and not spent:
+            spent = True
+            todo.insert(0, None)
+    signal = launder = None
+    for kf in facts:
+        signal = merge_nested_signal(signal, kf.signal)
+        launder = launder or kf.launder
+    # One anchored pattern clears a kill, so a reading with none keeps its own.
+    bare = [kf for kf in facts
+            if kf.patterns and not any(a for _, a in kf.patterns)]
+    return outside, guarded, KillFacts(
+        signal, launder, [p for kf in bare or facts for p in kf.patterns])
+
+
+def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
+                     seed_loops=None, base_cwd_unknown=False, seed_funcs=(),
+                     seed_lastpipe=False, seed_unsure=(), scripts=None,
+                     reading=None):
+    """`_analyze_command` for one reading of the string's lists.
 
     Command-substitution bodies (``"$(…)"`` and backtick ``` `…` ```, plus the
     bare ``$(…)`` the group loop also splits out) and shell ``-c`` bodies are
@@ -6286,9 +6409,9 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
 
     ``scripts`` is the :class:`ScriptWrites` every recursion shares, so a write
     inside a body still counts against a script the outer string runs.
+    ``seed_unsure`` names what the enclosing string may have set to a value the
+    hook cannot read, and ``reading`` says which list operands ran.
     """
-    if scripts is None:
-        scripts = ScriptWrites()
     proj, cwd = ctx.proj, base_cwd
     # Alias for readability at the two use sites far below; the group loop's own
     # nesting counter is `paren` so that neither can shadow the other (Q63).
@@ -6314,9 +6437,10 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
                 for m in FUNSUB_MARK_RE.finditer(t)
                 if int(m.group(1)) < len(fun_bodies)]
 
-    scopes, loops = [], []
+    scopes, loops, operands = [], [], []
     groups = split_groups(resume_interrupted_commands(tokens), scopes,
-                          lastpipe=seed_lastpipe, loops=loops)
+                          lastpipe=seed_lastpipe, loops=loops,
+                          operands=operands)
     loop_bodies = {}
     for first, last, _do in loops:
         loop_bodies.setdefault(first, []).append(groups[first:last + 1])
@@ -6619,8 +6743,78 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
     find_runs = []
     saved_shells, left_unknown, restore = [], False, None
     passes, ended = LoopPasses(loops, groups, scopes, moves, lastpipe), set()
+
+    # The operands by where they start and end, what each name held before each
+    # one still open, how each list whose last operand did not run stands, the
+    # last group of an operand that does not run, and the lists that have
+    # succeeded if their last operand did.
+    starting, ending, before, succeeded, skipping = {}, {}, {}, {}, -1
+    reached = {operand[3] for operand in operands}
+    for operand in operands:
+        starting.setdefault(operand[0], []).append(operand)
+        ending.setdefault(operand[1], []).append(operand)
+    # The names the string gave a value the hook cannot read, and every name it
+    # assigns. One it never set before is in neither the maps nor `unsure`.
+    maps, unsure, known = (varmap, textmap, loopmap), set(seed_unsure), set()
+    named = {split_assignment(t)[0] for g, *_ in groups for t in g
+             if is_assignment(t)}
+    named.update(w[1] for w in (strip_sh_keywords(g) for g, *_ in groups)
+                 if w[:1] == ['for'] and len(w) > 1)
+
+    def held(nm):
+        return tuple(names.get(nm) for names in maps)
+
+    def note_unsure():
+        """Move a name between the maps and `unsure` as the last group left it."""
+        now = set().union(*maps)
+        unsure.update(known - now)
+        unsure.difference_update(now)
+        known.clear()
+        known.update(now)
+
+    def end_operands(k):
+        """Put back the values the operands ending at group ``k`` replaced,
+        where this reading says they did not run. A name the string had not set
+        before keeps its new value: `cd sub && D=x` is too common to doubt."""
+        for operand in ending.get(k, ()):
+            _first, _last, op, number = operand
+            was = before.pop(operand, {})         # none if its outcome is known
+            moved = {nm: old for nm, old in was.items() if held(nm) != old}
+            if not propagate or not moved:
+                continue
+            ran = reading.ran()
+            if ran:
+                reached.add(number)
+                continue
+            unsure.update(moved)                  # `note_unsure` has already run
+            for nm, old in moved.items():
+                for names, value in zip(maps, old):
+                    names.pop(nm, None)
+                    if value is not None and ran is False:
+                        names[nm] = value
+            if ran is False:
+                succeeded[number] = op == '||'
+
     for k, ((g, g_redir, persists, pipe, _nhd), (shells, own)) in enumerate(
             zip(groups, scopes)):
+        note_unsure()
+        end_operands(k - 1)
+        for operand in starting.get(k, ()):
+            if k <= skipping:
+                continue
+            op, number = operand[2:]
+            ok = succeeded.pop(number, None)
+            if ok is not None and ok != (op == '&&'):
+                # The reading where the operand before it ran judges it.
+                skipping, succeeded[number] = operand[1], ok
+                continue
+            runs = ok is not None or op == '&&' and number in reached \
+                and always_succeeds(groups[k - 1])
+            if not runs:
+                before[operand] = {nm: held(nm) for nm in unsure.union(*maps)}
+            (reached.add if runs or op == '||' else reached.discard)(number)
+        if k <= skipping:
+            continue
         for body in loop_bodies.get(k, ()):
             # bash runs the body again, so a use above an assignment in it
             # sees that assignment on every pass after the first (Q406).
@@ -6684,6 +6878,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
             assigned = apply_assignment_group(g, varmap, persists, textmap)
             if assigned is not None:
                 bound_vars.update(set(assigned) - subst_vars)
+                unsure.update(assigned)
                 # A name set as a scalar literal is no longer a loop variable.
                 for nm in assigned:
                     loopmap.pop(nm, None)
@@ -6702,6 +6897,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
                 varmap.pop(name, None)            # a loop var isn't a scalar
                 textmap.pop(name, None)
                 bound_vars.add(name)
+                unsure.add(name)
                 if values is None:
                     loopmap.pop(name, None)       # unresolvable list -> poison
                     blacklist_loops([name])
@@ -6719,6 +6915,12 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
             else:
                 poison_vars(sub_g, varmap)
                 poison_vars(sub_g, textmap)
+                # The empty name goes only where every name does, which says
+                # nothing about one the string had not set.
+                probe = dict.fromkeys(named | {''}, '')
+                poison_vars(sub_g, probe)
+                if probe:
+                    unsure |= named - probe.keys()
                 rest = strip_env_prefix(strip_sh_keywords(sub_g))
                 if not rest or os.path.basename(rest[0]) != 'read':
                     # The same rules name what this group may set, mapped or not.
@@ -7073,6 +7275,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
             outside += [(u, 'awktarget', None) for u in unread]
             if runs:
                 signal = signal or 'interpreter'
+    end_operands(len(groups) - 1)
     track_stable()                                # state after the last group
 
     # A grep's pattern is a pid source only when it filters `ps` output, which is
@@ -7123,7 +7326,10 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
     # substitution inherits them: without that, `f=docs/x; echo "$(grep p "$f")"`
     # prompts on an unresolvable `$f` where the same command without the `$( )`
     # allows (Q66).
-    if subst_depth < MAX_SUBST_DEPTH:
+    #
+    # A reading that skips an operand leaves this to the one that skips none:
+    # no name is stable in it that is not stable, or unset, in the other.
+    if subst_depth < MAX_SUBST_DEPTH and all(reading.taken):
         for body, body_cwd, body_cwd_unknown in substitution_bodies(
                 cmd, base_cwd, base_cwd_unknown, stable_vars,
                 inherited=seed_vars, funcs=cd_funcs, lastpipe=lastpipe):
@@ -7134,7 +7340,9 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
                                                   base_cwd_unknown=body_cwd_unknown,
                                                   seed_funcs=cd_funcs,
                                                   seed_lastpipe=lastpipe,
-                                                  scripts=scripts)
+                                                  seed_unsure=unsure,
+                                                  scripts=scripts,
+                                                  budget=reading.budget)
             outside.extend(sub_off)
             signal = merge_nested_signal(signal, sub_kf.signal)
             launder = launder or sub_kf.launder
@@ -7158,7 +7366,9 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
         b_off, _, b_kf = _analyze_command(body, ctx, body_cwd, subst_depth + 1,
                                           in_subst,
                                           base_cwd_unknown=body_cwd_unknown,
-                                          scripts=scripts)
+                                          seed_unsure=unsure,
+                                          scripts=scripts,
+                                          budget=reading.budget)
         outside.extend(b_off)
         signal = merge_nested_signal(signal, b_kf.signal)
         launder = launder or b_kf.launder
@@ -7174,7 +7384,9 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, seed_vars=None
         f_off, _, f_kf = _analyze_command(body, ctx, body_cwd, subst_depth + 1,
                                           in_subst,
                                           base_cwd_unknown=body_cwd_unknown,
-                                          scripts=scripts)
+                                          seed_unsure=unsure,
+                                          scripts=scripts,
+                                          budget=reading.budget)
         outside.extend(f_off)
         signal = merge_nested_signal(signal, f_kf.signal)
         launder = launder or f_kf.launder

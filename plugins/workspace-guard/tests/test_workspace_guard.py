@@ -5888,6 +5888,151 @@ class LoopReassignTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 
+
+class ListAssignmentTests(OutsideParentFixture, unittest.TestCase):
+    """Q445: an assignment behind `&&` or `||` may not run, so a later use is
+    judged under the value it replaces as well as its own.
+    """
+
+    OUT = "/etc/q8-fake"
+
+    def _all(self, want, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, self._decision(cmd.replace("%s", self.OUT)))
+
+    def test_the_value_a_skipped_assignment_leaves_is_judged(self):
+        self._all("ask", (
+            "D=%s; false && D=./a; cat \"$D/x\"",
+            "D=%s; true || D=./a; cat \"$D/x\"",
+            "D=%s; test -d x && D=./a; cat \"$D/x\"",
+            "D=%s; false && export D=./a; cat \"$D/x\"",
+            "D=%s; false && for D in ./a; do true; done; cat \"$D/x\"",
+            "for D in %s; do false && D=./a; cat \"$D/x\"; done",
+            "D=%s; false && D=./a\ncat \"$D/x\"",
+            "D=%s; false &&\n D=./a; cat \"$D/x\"",
+            "D=%s; false && true && D=./a; cat \"$D/x\"",
+            "D=%s; true || D=./b && true; cat \"$D/x\"",
+            "D=%s; false && { true; D=./a; }; cat \"$D/x\"",
+            "D=%s; true || { D=./b; D=./a && true; }; cat \"$D/x\"",
+            "D=%s; if false && D=./a; then true; fi; cat \"$D/x\"",
+            "D=%s; [[ -n $Q && -d x ]] && D=./a; cat \"$D/x\"",
+            "eval 'D=%s; false && D=./a; cat \"$D/x\"'",
+            # And the value it sets, where that is the outside one.
+            "D=./a; false && D=%s; cat \"$D/x\""))
+
+    def test_every_use_of_the_name_is_judged_under_both(self):
+        self._all("ask", (
+            "D=%s; false && D=./a; echo hi > \"$D/x\"",
+            "D=%s; false && D=./a; cd \"$D\"; cat x",
+            "D=%s; false && D=./a; sh -c \"cat $D/x\"",
+            "D=%s; false && D=./a; E=$D/y; cat \"$E/x\"",
+            "D=%s; false && D=./a; ln -s \"$D/x\" l",
+            "D=%s; false && D=./a; echo s | sed \"w $D/x\"",
+            "C=rm; false && C=true; $C %s/x",
+            "C=true; false && C=rm; $C %s/x"))
+
+    def test_two_values_inside_the_project_are_allowed(self):
+        self._all("allow", (
+            "D=./a; false && D=./b; cat \"$D/x\"",
+            "D=./a; test -d x && D=./b; cd \"$D\"; cat x"))
+
+    def test_a_list_carries_whether_its_last_operand_ran(self):
+        self._all("allow", (
+            # One of the two always runs.
+            "D=%s; test -d x && D=./a || D=./b; cat \"$D/x\"",
+            # The use runs only where the assignment did.
+            "D=%s; test -d x && D=./a && cat \"$D/x\"",
+            # An assignment succeeds, so the next one always runs.
+            "D=%s; E=1 && D=./a; cat \"$D/x\"",
+            "D=%s; E=1 && F=2 && D=./a; cat \"$D/x\"",
+            "D=%s; false && E=1 || F=2 && D=./a; cat \"$D/x\""))
+        self._all("ask", (
+            # Unless the one before it was skipped.
+            "D=%s; false && E=1 && D=./a; cat \"$D/x\"",
+            "D=%s; false && E=1 && F=2 && D=./a; cat \"$D/x\"",
+            "D=%s; E=0; false && E=1 && D=./a; cat \"$D/x\"",
+            "D=%s; E=1 && false && D=./a; cat \"$D/x\"",
+            "C=rm; false && E=1 && C=true; $C %s/x",
+            "D=%s; false && D=./a && true || rm \"$D/x\"",
+            "D=%s; true || D=./a && rm \"$D/x\"",
+            "D=%s; E=$(false) && D=./a; cat \"$D/x\"",
+            "D=%s; E=1 > /dev/null && D=./a; cat \"$D/x\"",
+            "D=%s; false | E=1 && D=./a; cat \"$D/x\"",
+            # No reading leaves a command out that another does not judge.
+            "true || D=./a || rm %s/x",
+            "A=1 || rm %s/x"))
+
+    def test_a_value_the_hook_cannot_read_is_kept_too(self):
+        self._all("deny", (
+            "D=$HOME/x; false && D=./a; cat \"$D/x\"",
+            "D=$(mktemp -d); false && D=./a; cat \"$D/x\"",
+            "read D; false && D=./a; cat \"$D/x\"",
+            "read D; false && for D in ./a; do true; done; cat \"$D/x\"",
+            "for D in $Q; do true; done; false && D=./a; cat \"$D/x\"",
+            "D=./a; source env.sh; false && D=./a; cat \"$D/x\"",
+            "D=$HOME/x; echo \"$(false && D=./a; cat \"$D/x\")\"",
+            "D=$HOME/x; eval 'false && D=./a; cat \"$D/x\"'",
+            "export D=$HOME/x; find . -exec bash -c "
+            "'false && D=./a; cat \"$D/x\"' \\;",
+            "D=./a; false && D=$HOME/x; cat \"$D/x\""))
+
+    def test_a_name_the_string_had_not_set_keeps_its_new_value(self):
+        self._all("allow", (
+            "cd sub && D=./a; cat \"$D/x\"",
+            "test -d x && D=./a || D=./b; cat \"$D/x\""))
+
+    def test_a_substitution_in_a_skipped_operand_still_reads_its_names(self):
+        self._all("allow", (
+            "D=./b; test -d x && D=./a && E=./c && echo \"$(cat \"$E/x\")\"; "
+            "cat in.txt",))
+
+    def test_an_anchored_reading_does_not_clear_a_kill(self):
+        self._all("deny", (
+            "P=ginkgo; test -d x && P=%s; pgrep -f \"$P\" | xargs kill"
+            % sh(self.workspace),))
+
+    def test_the_readings_of_one_string_are_bounded(self):
+        # Each choice doubles the readings, so the fifth goes past the limit.
+        def lists(n):
+            return "; ".join(["D=./a"] + ["test -d x && D=./b%d" % i
+                                          for i in range(n)]) + "; cat \"$D/x\""
+        self.assertEqual("allow", self._decision(lists(4)))
+        self.assertEqual("deny", self._decision(lists(5)))
+        # One test decides a whole chain, so it is one choice.
+        names = ["D%d" % i for i in range(guard.MAX_LIST_READINGS + 1)]
+        self.assertEqual("allow", self._decision(
+            "; ".join(n + "=./a" for n in names) + "; test -d x && "
+            + " && ".join(n + "=./b" for n in names) + "; cat \"$D0/x\""))
+        # Text past the limit takes no further reading.
+        self.assertEqual("deny", self._decision(
+            lists(1) + " #" + "x" * guard.MAX_LIST_TEXT))
+
+    def test_the_value_an_operand_sets_is_judged_past_the_limit(self):
+        spent = "; ".join(["k=1"] + ["test -d x && k=%d" % i for i in
+                                     range(guard.MAX_LIST_READINGS + 1)]) + "; "
+        self._all("ask", (
+            spent + "C=true; test -d x && C=rm; $C %s/x",
+            spent + "C=echo; test -d x && C=cat; $C %s/x"))
+        self._all("deny", (
+            spent + "K=true; test -d x && K=pkill; $K -f node",
+            spent + "D=%s; test -d x && D=./a; cat \"$D/x\"",
+            spent + "D=%s; test -d x && D=./a; sh -c 'cat \"'\"$D\"'/x\"'",
+            # The second operand still finds a name the string had set.
+            spent + "D=%s; test -d x || D=./a || D=./b; cat \"$D/x\"",
+            spent + "D=%s; test -d x && D=./a && D=./b; rm -rf \"$D/x\""))
+
+    def test_a_reading_does_not_vouch_for_another(self):
+        for cmd in ("C=cat; which bat && C=bat; $C in.txt",
+                    "C=cat; test -d x && C=./run.sh; $C in.txt",
+                    "C=cat; true || C=cat; test -d x && C=./run.sh; $C in.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self._decision(cmd))
+        # A command a list may skip still answers for itself.
+        self.assertEqual("allow", self._decision(
+            "D=./a; test -d x && D=./b && cat \"$D/x\""))
+
+
 class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
     """Q447: a `cd` below a read in a loop body moves the read on the next pass.
 
