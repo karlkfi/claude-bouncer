@@ -2955,12 +2955,12 @@ check "[overlap] cd out of the overlapping worktree -> none" none \
 check "[overlap] cd . in the overlapping worktree -> deny" deny \
   "$(decision_for "$(bash_payload 'cd . && git push')" "$OVL_WT_DIRTY")"
 #      A target only the shell can compute stands the probe down instead of
-#      guessing at it, so the deny goes -- for a different reason than the
-#      case above, which is why both are here.
-check "[overlap] cd \$VAR stands the probe down -> none" none \
+#      guessing at it, and the push asks because its branch is unread too
+#      (Q347), where the case above reads the other tree and finds it clean.
+check "[overlap] cd \$VAR stands the probe down -> ask" ask \
   "$(decision_for "$(bash_payload 'cd "$ELSEWHERE" && git push')" \
      "$OVL_WT_DIRTY")"
-check "[overlap] cd - stands the probe down -> none" none \
+check "[overlap] cd - stands the probe down -> ask" ask \
   "$(decision_for "$(bash_payload 'cd - && git push')" "$OVL_WT_DIRTY")"
 #      A `cd` inside a substitution (Q383). A `$( )` body runs in a subshell, so
 #      its `cd` moves nothing and the push is still measured where it sits; a
@@ -3538,9 +3538,9 @@ done
 #     `$(pwd)` is followed (Q347), so the commit is judged on the branch where
 #     it lands. From the feature branch, one into the sibling on `main` asks
 #     instead of reading the session's branch; from `main`, one into the
-#     feature checkout no longer asks on `main`'s account. `cd "$X"` is the
-#     control that still falls back. Quoted so bash reads it as text, or
-#     spelled another way, the target is not followed.
+#     feature checkout no longer asks on `main`'s account. Quoted so bash reads
+#     it as text, or spelled another way, the target is not followed, and
+#     29i's ask is what is left.
 mkdir -p "$WRAP/sub"
 for c in 'cd "$(git rev-parse --show-toplevel)"' 'cd "$( git  rev-parse --show-toplevel )"' \
          'cd "$(pwd)"' 'cd -P "$(pwd)"/..' ; do
@@ -3557,20 +3557,20 @@ check "[cd-subst] feature: a commit in a substitution after the cd -> ask" ask \
   "$(decision_for "$(bash_payload "cd \"\$(pwd)/$SIB\"; echo \"\$(git commit -m x)\"")" "$WRAP")"
 for c in 'cd "$X"' "cd '\$(pwd)'/$SIB" "cd \"\\\$(pwd)/$SIB\"" "cd \"\$(pwd -P)/$SIB\"" \
          "cd \"\$(pwd)\$X/$SIB\""; do
-  check "[cd-subst] feature: $c && git commit -> none" none \
+  check "[cd-subst] feature: $c && git commit -> ask" ask \
     "$(decision_for "$(bash_payload "$c && git commit -m x")" "$WRAP")"
 done
 check "[cd-subst] main: cd \"\$(git rev-parse --show-toplevel)\" && git commit -> ask" ask \
   "$(decision_for "$(bash_payload 'cd "$(git rev-parse --show-toplevel)" && git commit -m x')" "$WRAP_MAIN")"
 check "[cd-subst] main: cd <toplevel>/<feature> && git commit -> none" none \
   "$(decision_for "$(bash_payload "cd \"\$(git rev-parse --show-toplevel)/$WRAP_FEAT\" && git commit -m x")" "$WRAP_MAIN")"
+check "[cd-subst] main: an escaped \$( ) elsewhere does not hide the cd -> none" none \
+  "$(decision_for "$(bash_payload "cd \"\$(pwd)/$WRAP_FEAT\" && git commit -m '\\\$(COSIGN)'")" "$WRAP_MAIN")"
 rmdir "$WRAP/sub"
 
 #     29h. A `cd` to a variable a leading literal assignment set is followed
 #     too (Q347), the binder substituting the value into the `cd` target as it
-#     does into git words. An assignment the binder does not take -- behind a
-#     non-git segment, or a `$S` single-quoted into a literal -- leaves the
-#     `cd` unfollowed, which is the fallback these were measured against.
+#     does into git words. A `$S` single-quoted into a literal is not one.
 WRAP_UP="$(nat "$(dirname "$WRAP")")"
 WRAP_MAIN_N="$(nat "$WRAP_MAIN")"
 check "[cd-bound] feature: S=<parent>; cd \"\$S/<main>\" && git commit -> ask" ask \
@@ -3581,9 +3581,7 @@ check "[cd-bound] feature: S=<itself>; cd \"\$S\" && git commit -> allow" allow 
   "$(decision_for "$(bash_payload "S='$(nat "$WRAP")'; cd \"\$S\" && git commit -m x")" "$WRAP")"
 check "[cd-bound] main: S=<feature>; cd \"\$S\" && git commit -> none" none \
   "$(decision_for "$(bash_payload "S='$(nat "$WRAP")'; cd \"\$S\" && git commit -m x")" "$WRAP_MAIN")"
-check "[cd-bound] feature: echo; S=<main>; cd \"\$S\" && git commit -> none" none \
-  "$(decision_for "$(bash_payload "echo hi; S='$WRAP_MAIN_N'; cd \"\$S\" && git commit -m x")" "$WRAP")"
-check "[cd-bound] feature: S=<main>; cd '\$S' (a literal) && git commit -> none" none \
+check "[cd-bound] feature: S=<main>; cd '\$S' (a literal) && git commit -> ask" ask \
   "$(decision_for "$(bash_payload "S='$WRAP_MAIN_N'; cd '\$S' && git commit -m x")" "$WRAP")"
 #      Crossing a leading `cd` also lets an assignment after it bind, which is
 #      the commoner shape in the replay: a `cd` to the worktree's own path, then
@@ -3592,6 +3590,128 @@ check "[cd-bound] feature: cd <itself>; S=<dir>; git commit -F \"\$S/m\" -> allo
   "$(decision_for "$(bash_payload "cd '$(nat "$WRAP")'; S='$WRAP_UP'; git commit -F \"\$S/m\"")" "$WRAP")"
 check "[cd-bound] feature: cd <main>; S=<dir>; git commit -F \"\$S/m\" -> ask" ask \
   "$(decision_for "$(bash_payload "cd '$WRAP_MAIN_N'; S='$WRAP_UP'; git commit -F \"\$S/m\"")" "$WRAP")"
+
+#      The walk crosses a command that sets no shell variable, which is the
+#      commonest way the target is out of reach: a scratch directory cleared and
+#      remade before the `cd`. From `main`, a literal target leaves no decision,
+#      so an ask is the walk having stopped; from the feature branch the
+#      sibling on `main` asks either way, and the allow is what tells them apart.
+CROSS_F="S='$(nat "$WRAP")'"
+for x in 'rm -rf "$S/none" && mkdir -p "$S"' 'set -euo pipefail' "printf '%s\\n' S" \
+         'ls "${S%/}" "${S:-x}" >/dev/null' 'H=$PWD/x' 'H="$(date)"' 'true && H=x' 'H=x | cat' \
+         "awk 'NR>1' /dev/null" '/bin/echo S=x' "bash -c 'S=x'" 'printf -- --- S' \
+         'echo "${PIPESTATUS[0]} ${T:0:7}"' 'echo "\$T"' '(cd / && ls)' '(T=x)' \
+         "printf '\$T%s' x" "(true); $CROSS_F"; do
+  check "[cd-cross] feature: S=<itself>; $x; cd \"\$S\" -> followed" none \
+    "$(decision_for "$(bash_payload "$CROSS_F; $x; cd \"\$S\" && git commit -m x")" "$WRAP_MAIN")"
+done
+check "[cd-cross] feature: echo; S=<itself>; cd \"\$S\" && git commit -> allow" allow \
+  "$(decision_for "$(bash_payload "echo hi; $CROSS_F; cd \"\$S\" && git commit -m x")" "$WRAP")"
+check "[cd-cross] feature: mkdir; S=<main>; cd \"\$S\" && git commit -> ask" ask \
+  "$(decision_for "$(bash_payload "mkdir -p x; S='$WRAP_MAIN_N'; cd \"\$S\" && git commit -m x")" "$WRAP")"
+check "[cd-cross] main: S=<feature>; (cd \"\$S\" && git commit) -> none" none \
+  "$(decision_for "$(bash_payload "$CROSS_F; (cd \"\$S\" && git commit -m x)")" "$WRAP_MAIN")"
+#      A function body runs with the value `$S` has when it is called.
+for f in 'f() { cd "$S" && git commit -m x; }' 'f() ( cd "$S" && git commit -m x )' \
+         'function f { cd "$S" && git commit -m x; }' 'ls() ( cd "$S" && git commit -m x )'; do
+  check "[cd-cross] feature: S=<itself>; $f; S=<main>; <call> -> ask" ask \
+    "$(decision_for "$(bash_payload "$CROSS_F; $f; S='$WRAP_MAIN_N'; f; ls")" "$WRAP")"
+done
+#      What may set the variable stops it, whichever command holds it: bash runs
+#      an expansion in the shell itself, so `mkdir "$((S=5))"` assigns. The
+#      last two leave `$S` alone and only cost the ask, and `mkcd` stands for a
+#      function the profile defines; the rest change it in bash 5.3.
+for x in 'mkdir -p "$((S=5))"' 'rm -f "$[S=6]"' 'ls ${A[S=7]}' 'ls "${T:0:S=1}"' 'ls ${T:-$((S=4))}' \
+         'echo ${ S=x; }' 'echo x {S}>/dev/null' 'printf -v S x' "printf '%n' S" "printf '%-5n' S" \
+         'printf "$F" S' 'unset S' 'read -r S </dev/null' 'export S=x' 'eval S=x' '. ./env.sh' 'S+=x' \
+         'f() { S=x; }; f' '{ S=x; }' 'for S in x; do :; done' 'S="$(date)"' 'true && S=x' 'S=x || true' \
+         'IFS=/' 'mkcd x' 'let S=5' 'git log -n "$((S=1))"' "printf -- '%n' S" '((S=5))' 'S=(x)' \
+         'rm() { S=x; }; rm' '(S=x)' 'echo "\$S"' \
+         '((T=S=5))' 'echo x {S[0]}>/dev/null' 'echo ${?:S=1}' 'echo ${#:S=1}' 'echo ${-:S=0}' 'echo ${T@P}' \
+         'printf {-v,S,x}' 'printf {-v,"S",x}' $'printf \\\n-v S x' "printf \$X'-v' S x" 'printf [-]v S x' \
+         $'echo $\\\n{A[S=5]}'; do
+  check "[cd-cross] feature: S=<itself>; $x; cd \"\$S\" -> ask" ask \
+    "$(decision_for "$(bash_payload "$CROSS_F; $x; cd \"\$S\" && git commit -m x")" "$WRAP")"
+done
+for x in 'printf "{%s}\n" x' "printf '\$S'" 'echo "${T:-x}${T%/*}${#T}${T[0]}${T:0:7}${T@Q}${?}${#}"'; do
+  check "[cd-cross] feature: S=<itself>; $x; cd \"\$S\" -> allow" allow \
+    "$(decision_for "$(bash_payload "$CROSS_F; $x; cd \"\$S\" && git commit -m x")" "$WRAP")"
+done
+#      A quote or an escape inside a reference makes it another one or none, and
+#      the lexer joins what it split: `$"S"` is the word `S`, and `$S"x"` is `$S`
+#      with an `x` after it.
+for t in '$"S"' '$\S' '"$"S' '$""S' '$"{S}"' '\$S' '"\$S"' '$T"S"' '$T\S'; do
+  check "[cd-cross] main: S=<feature>; cd $t -> ask" ask \
+    "$(decision_for "$(bash_payload "$CROSS_F; TS=\$S; ls; cd $t; git commit -m x")" "$WRAP_MAIN")"
+done
+for t in '"$S"' '${S}""' '"$S"/.' '"$S/"."/"'; do
+  check "[cd-cross] main: S=<feature>; cd $t -> none" none \
+    "$(decision_for "$(bash_payload "$CROSS_F; TS=\$S; ls; cd $t; git commit -m x")" "$WRAP_MAIN")"
+done
+
+#     29i. A `cd` the hook can't follow leaves the branch unread, as a repository
+#     it can't name does (Q347), so the branch-sensitive verbs ask from any
+#     branch. The session's own was the answer before, which let a commit there
+#     through from a feature branch wherever `$X` pointed.
+for c in 'cd "$X"' 'cd -' 'cd' 'cd "$(dirname "$X")"' 'cd ~nobody/x' '{ cd "$X"; }' 'cd "$X" || exit' \
+         'if true; then cd "$X"; fi' 'cd "$X"; cd sub'; do
+  for g in 'git commit -m x' 'git merge y' 'git push' 'git branch -m y' 'echo "$(git commit -m x)"' "sh -c 'git commit -m x'"; do
+    check "[unfollowed] feature: $c; $g -> ask" ask \
+      "$(decision_for "$(bash_payload "$c; $g")" "$WRAP")"
+  done
+done
+check "[unfollowed] feature: sh -c 'cd \"\$X\" && git commit' -> ask" ask \
+  "$(decision_for "$(bash_payload "sh -c 'cd \"\$X\" && git commit -m x'")" "$WRAP")"
+#      `-m <new>` renames the branch checked out, so it is one of them; `-m <old>
+#      <new>` names its own, and a detached HEAD has none to rename.
+for c in 'cd - && git branch --move y' 'git -C "$X" branch -m y'; do
+  check "[unfollowed] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$WRAP_MAIN")"
+done
+for c in 'cd "$X" && git branch -m z y' 'cd new && git branch -m y' 'cd "$X" && git branch -c y'; do
+  check "[unfollowed] feature: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$WRAP")"
+done
+check_text "[unfollowed] the ask says the repository can't be named" has "can't name" \
+  "$(reason_for "$(bash_payload 'cd "$X" && git commit -m x')" "$WRAP")"
+check "[unfollowed][dontAsk] cd \"\$X\" && git commit -> deny" deny \
+  "$(decision_for "$(bash_mode 'cd "$X" && git commit -m x' dontAsk)" "$WRAP")"
+#      A read, a verb that adds nothing to the branch, and a `cd` bash undoes
+#      ask nothing, and a target named after one is judged where it lands.
+for c in 'cd "$X" && git status' 'cd "$X" && git add .' 'cd "$X" && git fetch' '(cd "$X"); git commit -m x' \
+         'cd "$X" | cat; git commit -m x' "cd \"\$X\"; git -C '$(nat "$WRAP")' commit -m x" \
+         "cd \"\$X\"; cd '$(nat "$WRAP")'; git commit -m x"; do
+  check "[unfollowed] feature: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$WRAP")"
+done
+#      A push that names a protected branch needs no branch read, so it asks
+#      from a directory the hook can't name, or one the command makes, while a
+#      push of anything else into the second is still undecided (Q455).
+for c in 'cd "$X" && git push origin main' 'git clone -q u new && cd new && git push origin main' \
+         'S=/nonexist/new; git clone -q u $S; cd $S && git push -q origin HEAD:main' \
+         'git -C ./new push origin +HEAD:refs/heads/master' 'cd new && git push origin x main'; do
+  check "[unfollowed] feature: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$WRAP")"
+done
+check_text "[unfollowed] the push ask names the branch" has "protected branch 'main'" \
+  "$(reason_for "$(bash_payload 'cd "$X" && git push origin main')" "$WRAP")"
+check "[unfollowed] feature: cd new && git push origin x -> none" none \
+  "$(decision_for "$(bash_payload 'cd new && git push origin x')" "$WRAP")"
+check "[unfollowed] off policy: cd new && git push origin main -> none" none \
+  "$(decision_for "$(bash_payload 'cd new && git push origin main')" "$WRAP" BRANCH_GUARD_PUSH_POLICY=off)"
+#      An unquoted `~` is the home directory, so it is followed. Quoted or
+#      escaped it is a name, and a command that sets HOME moves it.
+for c in 'cd ~' 'cd ~/.' 'cd ~ && cd .'; do
+  check "[tilde] HOME=<main>, feature: $c; git commit -> ask" ask \
+    "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP" HOME="$WRAP_MAIN_N")"
+  check "[tilde] HOME=<itself>, feature: $c; git commit -> allow" allow \
+    "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP" HOME="$(nat "$WRAP")")"
+done
+for c in 'cd ~/"."' "cd ~/'.'" 'T=.; cd ~/$T'; do
+  check "[tilde] HOME=<itself>, main: $c; git commit -> none" none \
+    "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP_MAIN" HOME="$(nat "$WRAP")")"
+done
+for c in 'cd "~"' "cd '~/.'" 'cd \~' 'cd ~"/."' 'cd ~\/.' 'cd ~""/.' 'T=/.; cd ~$T' 'T=.; cd "~/$T"' \
+         'HOME=/x; cd ~' 'unset HOME; cd ~'; do
+  check "[tilde] HOME=<itself>, feature: $c; git commit -> ask" ask \
+    "$(decision_for "$(bash_payload "$c; git commit -m x")" "$WRAP" HOME="$(nat "$WRAP")")"
+done
 
 #     The ref probes run in the followed tree, and stand down to the unprobed ask
 #     where the hook can't name one. A tip nothing else reaches denies when probed.
@@ -3714,9 +3834,9 @@ done
 check "[group] from main, { cd <feat>; } && git commit -> none" none \
   "$(decision_for "$(bash_payload "{ cd $GRP_FEAT; } && git commit -m x")" "$GRP")"
 
-#     A body that may not run leaves the cwd unknown after it, so the commit is
-#     judged against the session's own checkout, as after a `cd \$VAR`. Each of
-#     these lands on `main` whenever the body did not run.
+#     A body that may not run leaves the cwd unknown after it, so the commit
+#     asks, as after a `cd \$VAR`. Each of these lands on `main` whenever the
+#     body did not run.
 for w in 'if false; then cd %s; fi' 'for i in; do cd %s; done' \
          'f() { cd %s; }' 'function f { cd %s; }' \
          'if false; then cd %s; else git status; fi' \
@@ -3774,8 +3894,8 @@ check "[and-or] from feat/sub, true && cd ..; git commit -> allow" allow \
   "$(decision_for "$(bash_payload 'true && cd ..; git commit -m x')" "$GRP.feat/sub")"
 check "[and-or][dontAsk] from feat, true && cd sub; git commit -> allow" allow \
   "$(decision_for "$(bash_mode 'true && cd sub; git commit -m x' dontAsk)" "$GRP.feat")"
-#     A `cd` the hook could not follow anyway keeps the `cd \$VAR` reading.
-check "[and-or] from feat, true && cd \"\$X\"; git commit -> none" none \
+#     A `cd` the hook could not follow anyway asks the same way.
+check "[and-or] from feat, true && cd \"\$X\"; git commit -> ask" ask \
   "$(decision_for "$(bash_payload 'true && cd "$X"; git commit -m x')" "$GRP.feat")"
 
 #     30c. A `cd` that may fail (Q436). bash prints an error and stays where it
@@ -4022,21 +4142,25 @@ check "[subst][dontAsk] OVERRIDE echo \"\$(git reset --hard)\" dirty on feature 
 #     A funsub runs in the current shell as its word expands (Q427), so a
 #     literal `cd` in one moves its own segment and everything after it, the
 #     way the same `cd` inside `{ }` does. Forked, in a pipeline stage or a
-#     `$( )`, it moves nothing; one the body's own walk cannot follow leaves
-#     the session's branch as the fallback, as before.
+#     `$( )`, it moves nothing; one the body's own walk cannot follow, or whose
+#     walk ends in either of two trees (Q435), leaves the branch unread.
 check "[funsub] control: feature: { cd <main>; }; git commit -> ask" ask \
   "$(decision_for "$(bash_payload "{ cd $SUB_MAIN; }; git commit -m x")" "$SUB.feat")"
 for c in "echo \${ cd $SUB_MAIN; }; git commit -m x" "echo \"\${ cd $SUB_MAIN; }\"; git commit -m x" \
          "echo \${| cd $SUB_MAIN; REPLY=1; }; git commit -m x" "x=\${ cd $SUB_MAIN; pwd; }; git commit -m x" \
          "git commit -m \"\${ cd $SUB_MAIN; }\"" "true && echo \${ cd $SUB_MAIN; }; git commit -m x" \
          "echo \${ cd $SUB_MAIN; }; echo \"\$(git commit -m x)\"" \
-         "echo \"\${ cd $SUB_MAIN; } \$(git commit -m x)\""; do
+         "echo \"\${ cd $SUB_MAIN; } \$(git commit -m x)\"" 'echo ${ cd "$X"; }; git commit -m x' \
+         "echo \${ true && cd $SUB_MAIN; }; git commit -m x" \
+         "echo \${ true || cd $SUB_MAIN; }; git commit -m x"; do
   check "[funsub] feature: $c -> ask" ask \
     "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
 done
 for c in "echo \${ cd $SUB_MAIN; } | cat; git commit -m x" \
+         "echo \"\$(git commit -m x) \${ cd $SUB_MAIN; }\"" \
          "echo \"\$(echo \${ cd $SUB_MAIN; })\"; git commit -m x" \
-         "echo \"\$(git commit -m x) \${ cd $SUB_MAIN; }\"" 'echo ${ cd "$X"; }; git commit -m x' \
+         "echo \`echo \${ cd $SUB_MAIN; }\`; git commit -m x" \
+         "git commit -m \"a \\\${ cd $SUB_MAIN; }\"" "git commit -m 'a \${ cd $SUB_MAIN; }'" \
          'echo ${ cd .; }; git commit -m x'; do
   check "[funsub] feature: $c -> none" none \
     "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
