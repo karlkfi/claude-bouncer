@@ -6017,7 +6017,20 @@ class ListAssignmentTests(OutsideParentFixture, unittest.TestCase):
         self._all("deny", (
             spent + "K=true; test -d x && K=pkill; $K -f node",
             spent + "D=%s; test -d x && D=./a; cat \"$D/x\"",
-            spent + "D=%s; test -d x && D=./a; sh -c 'cat \"'\"$D\"'/x\"'"))
+            spent + "D=%s; test -d x && D=./a; sh -c 'cat \"'\"$D\"'/x\"'",
+            # The second operand still finds a name the string had set.
+            spent + "D=%s; test -d x || D=./a || D=./b; cat \"$D/x\"",
+            spent + "D=%s; test -d x && D=./a && D=./b; rm -rf \"$D/x\""))
+
+    def test_a_reading_does_not_vouch_for_another(self):
+        for cmd in ("C=cat; which bat && C=bat; $C in.txt",
+                    "C=cat; test -d x && C=./run.sh; $C in.txt",
+                    "C=cat; true || C=cat; test -d x && C=./run.sh; $C in.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self._decision(cmd))
+        # A command a list may skip still answers for itself.
+        self.assertEqual("allow", self._decision(
+            "D=./a; test -d x && D=./b && cat \"$D/x\""))
 
 
 class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):

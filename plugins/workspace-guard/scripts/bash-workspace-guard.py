@@ -6325,15 +6325,16 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
     one a later command reads. The string is analyzed once per way its lists can
     go, as far as ``budget`` allows, and every reading's offenders are kept
     (Q445). Where that runs out, one more reading forgets every name an operand
-    changed. The first reading takes every operand to have run, so the others
-    only ever add to what it finds. ``budget`` of None is that last reading's,
-    which a body inside it is given alone. See `_analyze_reading` for the rest.
+    changed; ``budget`` is None in it and in the bodies it holds. The first takes
+    every operand to have run, and it alone answers ``guarded``: another's `cat`
+    must not earn an ``allow`` for `C=cat; which bat && C=bat; $C f`, which may
+    run a program nothing here judged. See `_analyze_reading` for the rest.
     """
     if scripts is None:
         scripts = ScriptWrites()
     if budget == ():
         budget = [min(MAX_LIST_READINGS, MAX_LIST_TEXT // (len(cmd) + 1))]
-    outside, guarded, facts = [], False, []
+    outside, guarded, facts = [], None, []
     todo, spent = [None if budget is None else []], budget is None
     while todo:
         fixed = todo.pop()
@@ -6342,7 +6343,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
             cmd, ctx, base_cwd, depth, in_subst, scripts=scripts,
             reading=reading, **seeds)
         outside += [o for o in found if o not in outside]
-        guarded = guarded or was_guarded
+        guarded = was_guarded if guarded is None else guarded
         facts.append(kf)
         todo += [reading.taken[:i] + [False]
                  for i in range(len(fixed or ()), len(reading.taken))]
@@ -6785,6 +6786,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
             if ran:
                 reached.add(number)
                 continue
+            unsure.update(moved)                  # `note_unsure` has already run
             for nm, old in moved.items():
                 for names, value in zip(maps, old):
                     names.pop(nm, None)
