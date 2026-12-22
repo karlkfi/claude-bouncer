@@ -1249,7 +1249,8 @@ def _expand(value, env, held):
         return out
     alts = _alternatives(env, forked)
     if alts is None:
-        return sub({k: v for k, v in env.items() if k not in forked})
+        alts, _ = _singles(env, forked, [name for _, _, name in refs])
+        out = sub(alts[0])
     return Readings.of(out, {sub(a) for a in alts})
 
 
@@ -1340,8 +1341,8 @@ def _choices(value):
 _READINGS_MAX = 8
 _SINGLES_MAX = 64
 # Commands judged under another reading, for one hook run. They multiply at
-# each call and `eval` inside another, and past this many a name with several
-# readings is only unknown.
+# each call and `eval` inside another, so those draw on a budget apart from
+# the outermost commands'.
 _READINGS_BUDGET = 2000
 
 
@@ -1374,17 +1375,17 @@ def _alternatives(env, names):
     return out
 
 
-def _singles(env, names, read):
+def _singles(env, names, read, limit=_SINGLES_MAX):
     """What stands in for `_alternatives` past its cap: `env` with all of
     `names` unknown, so a target that needs one prompts, and a copy for each
     value of each name in `read` with the rest unknown, so a production value
-    still denies (Q444)."""
+    still denies (Q444). They come in the order of `read`, at most `limit`.
+    Returns the copies, and whether any were left out."""
     base = {k: str(v) for k, v in env.items() if k not in names}
-    single = [(n, v) for n in names if n in read
+    single = [(n, v) for n in dict.fromkeys(read) if n in names
               for v in sorted(_choices(env[n]) - {None})]
-    if len(single) > _SINGLES_MAX:
-        single = []
-    return [base] + [{**base, n: v} for n, v in single]
+    return [base] + [{**base, n: v} for n, v in single[:limit]], \
+        len(single) > limit
 
 
 class MayVanish(str):
@@ -3886,7 +3887,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     # there; where the stretch ends the scopes keep both readings (Q301).
     blocks, outer, inside, frames = [], [], (), []
     local = set()
-    budget = ctx.setdefault('budget', [_READINGS_BUDGET])
+    budget = ctx.setdefault('budget', [_READINGS_BUDGET] * 2)
 
     def merge(frame):
         """Give each name assigned in `frame` every reading it may hold."""
@@ -3910,7 +3911,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 or not any(frame['held']) or ctx.get('again') \
                 or frame.get('deep'):
             return
-        around = [f for f in frames if f['kind'] == 'loop']
+        around = [f for f in frames if f['kind'] == 'loop' and f['body']]
         if len(around) < _LOOPS_MAX:
             run_again(frame)
         else:
@@ -4018,8 +4019,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # Only the names this segment can read: the exported ones and those
         # its words reference. The rest wait for a segment that reads them,
         # so they do not count toward the cap (Q377).
-        named = set(_REFERENCED_RE.findall(' '.join(group)))
-        read = set(exported) | named
+        named = _REFERENCED_RE.findall(' '.join(group))
+        read = set(exported) | set(named)
         # Every word is split on IFS, so it is read wherever a word expands.
         # A value holding a substitution the guard did not run may be the
         # default.
@@ -4030,15 +4031,16 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         read.add('IFS')
         forked = sorted(n for n in (set(shell_env) | set(exported)) & read
                         if isinstance(shell_env.get(n, exported.get(n)), Readings))
+        unread = False
         if forked:
             # Judge the command once more under each other reading (Q301).
             view = {**exported, **shell_env}
             alts = _alternatives(view, forked)
-            if alts is None:
-                alts = _singles(view, forked, named | {'IFS'})
-            if budget[0] < len(alts):
-                alts = _singles(view, forked, ())
-            budget[0] -= len(alts)
+            if alts is None or budget[depth > 0] < len(alts):
+                alts, unread = _singles(
+                    view, forked, [*named, 'IFS'],
+                    max(0, min(_SINGLES_MAX, budget[depth > 0])))
+            budget[depth > 0] -= len(alts)
             for alt in alts:
                 alt_shell = {k: alt[k] for k in shell_env if k in alt}
                 alt_exported = {k: alt[k] if k in forked else str(v)
@@ -4089,6 +4091,15 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # IFS may hold a value the guard cannot read, so the word as written
         # is judged too.
         unsplit_raw = strip_wrappers(list(argv_raw), {})
+        head = unsplit_raw[0] if unsplit_raw else ''
+        if unread and ('$' in head or os.path.basename(head) in
+                       SHELL_NAMES | {'eval'}):
+            # An unknown command word would pass with no verdict, where an
+            # unknown target asks.
+            findings.append((ASK, 'prod-guard: `%s` runs a variable that may '
+                             'hold more values than the guard judges, so what '
+                             'it runs may be unknown. Confirm it is safe.'
+                             % ' '.join(group)[:80], None))
         argv_raw = strip_wrappers(split_raw, {})
         for alt, alt_env in alternates:
             # Already expanded, so the child's env is all it needs (Q287). An

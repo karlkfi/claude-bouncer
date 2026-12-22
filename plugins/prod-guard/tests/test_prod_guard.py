@@ -4565,18 +4565,62 @@ class SpecialCaseTests(unittest.TestCase):
 
     def test_readings_do_not_multiply_through_nested_calls(self):
         # Three calls deep, 30 names of two readings each ran past the hook's
-        # 60s limit (Q444).
+        # 60s limit, and so do 3 names where each body makes 8 calls (Q444).
         home = make_home(kubeconfig=KUBECONFIG_KIND)
-        names = ["N%d" % i for i in range(30)]
-        fork = "if x; then %s; fi; " % "; ".join(n + "=1" for n in names)
-        refs = " ".join("$" + n for n in names)
-        body = ("a() { %secho %s; %%s; }; b() { %sa %s; }; c() { %sb %s; }; "
-                "%sc %s" % ((fork, refs) * 4))
+        for count, calls in ((30, 1), (3, 8)):
+            names = ["N%d" % i for i in range(count)]
+            fork = "if x; then %s; fi; " % "; ".join(n + "=1" for n in names)
+            refs = " ".join("$" + n for n in names)
+            body = "a() { %secho %s; %%s; }; b() { %s%s}; c() { %s%s}; %sc %s" \
+                % (fork, refs, fork, ("a %s; " % refs) * calls,
+                   fork, ("b %s; " % refs) * calls, fork, refs)
+            for cmd, want in (
+                    ("kubectl --context gke_acme_prod-us delete ns x", "deny"),
+                    ("kubectl --context $N0 delete ns x", "ask")):
+                with self.subTest(count=count, cmd=cmd):
+                    self.assertEqual(run_hook(body % cmd, home=home,
+                                              timeout=20)[0], want)
+
+    def test_a_command_word_past_a_limit_is_never_passed_over(self):
+        # An unknown command word gets no verdict, so a name dropped past a
+        # limit would run unjudged where one in `--context` only asks (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+
+        def fork(k):
+            return "if x; then %s; fi; " % "; ".join(
+                "N%d=1" % i for i in range(k))
+
+        def refs(k):
+            return " ".join("$N%d" % i for i in range(k))
+        # The production reading is not the first one.
+        x = ('X="kubectl --context gke_acme_prod-us delete ns x"; '
+             'y && X="echo hi"; ')
+        nested = ("a() { %secho %s; }; b() { %sa %s; }; c() { %sb %s; }; "
+                  "%sc %s; " % ((fork(30), refs(30)) * 4))
+        many = " ".join('y && X="echo %d";' % i for i in range(70))
+        k = '"kubectl --context $C -n $N0 delete $N1 $N2 $N3"'
         for cmd, want in (
-                ("kubectl --context gke_acme_prod-us delete ns x", "deny"),
-                ("kubectl --context $N0 delete ns x", "ask")):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(run_hook(body % cmd, home=home,
+                (fork(4) + x + "$X " + refs(4), "deny"),
+                (fork(70) + x + "$X " + refs(70), "deny"),
+                (x + nested + "$X", "deny"),
+                (x + nested + 'eval "$X"', "deny"),
+                # A word built from more names than are combined.
+                (fork(4) + "y && C=gke_acme_prod-us; K=%s; $K" % k, "deny"),
+                (fork(4) + "C=gke_acme_prod-us; y && C=kind-ci; K=%s; $K" % k,
+                 "deny"),
+                # Values left unread ask, since any may be the command.
+                ('X="kubectl --context gke_acme_prod-us delete ns x"; '
+                 + many + " $X", "ask"),
+                ('X="kubectl --context gke_acme_prod-us delete ns x"; '
+                 + many + " sudo $X", "ask"),
+                # A report line a loop builds up runs nothing.
+                ('for i in 1 2; do L="$i"; for j in 1 2; do if x; then '
+                 'L="$L  ok"; else L="$L  no"; fi; if y; then L="$L  a"; '
+                 'else L="$L  b"; fi; done; echo "$L"; done', None),
+                (many + ' echo "$X"; Y=$X', None),
+                (fork(4) + "echo " + refs(4), None)):
+            with self.subTest(cmd=cmd[:120], end=cmd[-40:]):
+                self.assertEqual(run_hook(cmd, home=home,
                                           timeout=20)[0], want)
 
     def test_deeply_nested_loops_ask_rather_than_stall(self):
@@ -4593,9 +4637,11 @@ class SpecialCaseTests(unittest.TestCase):
                 self.assertEqual(run_hook(
                     nest(n, cmd), home=home, timeout=20)[0], want)
         # Prose in a heredoc opens loops nothing closes, which run nothing.
-        self.assertIsNone(run_hook(
-            "cat > f.md <<EOF\n" + "for a row\nC=x\n" * 12 + "EOF\n",
-            home=home)[0])
+        for end in ("", "done\n"):
+            with self.subTest(end=end):
+                self.assertIsNone(run_hook(
+                    "cat > f.md <<EOF\n" + "for a row\nC=x\n" * 12 + end
+                    + "EOF\n", home=home)[0])
 
     def test_a_loop_that_assigns_many_names_does_not_stall(self):
         # Past the readings cap the names are dropped, not multiplied out.
