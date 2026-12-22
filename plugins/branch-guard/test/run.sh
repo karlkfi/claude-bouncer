@@ -671,6 +671,9 @@ check "[owned] switch -c -> allow" allow \
 own_create 'git checkout -q -b feat/q309-g && git checkout -q claude/x'
 check "[owned] checkout -b -> allow" allow \
   "$(own_push 'git push -u origin feat/q309-g')"
+own_create $'# don\'t\ngit branch \\\n  feat/q381-c'
+check "[owned] a create under a comment, on two lines -> allow" allow \
+  "$(own_push 'git push -u origin feat/q381-c')"
 own_create 'git worktree add -q -b feat/q309-h ../q309-wt'
 check "[owned] worktree add -b -> allow" allow \
   "$(own_push 'git push -u origin feat/q309-h')"
@@ -3310,6 +3313,11 @@ check "[grants] a non-worktree command records nothing" absent \
 GRANT_HOME_B="$(mktemp -d "$REPO_ROOT/tmp/grant-b.XXXXXX")"
 decision_for "$(post_payload 'git worktree add -b topic ../wt-b' "$(nat "$WORK")")" \
   "$WORK" HOME="$GRANT_HOME_B" BRANCH_GUARD_WORKTREE_GRANTS=1 >/dev/null
+GRANT_HOME_C="$(mktemp -d "$REPO_ROOT/tmp/grant-c.XXXXXX")"
+decision_for "$(post_payload $'# don\'t\ngit worktree add ../wt-c feature' "$(nat "$WORK")")" \
+  "$WORK" HOME="$GRANT_HOME_C" BRANCH_GUARD_WORKTREE_GRANTS=1 >/dev/null
+check "[grants] an add under a comment is recorded" \
+  "$(nat "$(cd "$WORK" && cd .. && pwd -P)/wt-c")" "$(grant_target "$GRANT_HOME_C")"
 check "[grants] add -b records the path, not the branch name" \
   "$(nat "$(cd "$WORK" && cd .. && pwd -P)/wt-b")" \
   "$(grant_target "$GRANT_HOME_B")"
@@ -4178,8 +4186,7 @@ check "[funsub] main: cat <(true) \${ cd <feature>; }; git commit -> none" none 
   "$(decision_for "$(bash_payload "cat <(true) \${ cd $SUB_FEAT; }; git commit -m x")" "$SUB")"
 
 # 33. A backslash ending the command (Q349). bash 5.3.15 reads it as itself and
-#     runs each of these; the lexer raised on it and the command deferred. The
-#     `#` case reached the lexer because this guard strips no comment (Q381).
+#     runs each of these; the lexer raised on it and the command deferred.
 for c in 'git commit -m x \' 'git commit -m x\' 'git commit -m x # \' \
          'echo \\`git commit -m x\\`' 'echo `git commit -m x\\`' \
          'echo "`git commit -m x\\`"' 'bash -c "echo \\`git commit -m x\\`"' \
@@ -4218,6 +4225,88 @@ for c in "bash -n <<< 'git commit -m x'" "bash f.sh <<< 'git commit -m x'" \
          'cat f | bash'; do
   check "[sh stdin] on main: $c -> none" none \
     "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+
+# 35. A comment is no part of the command (Q381). An apostrophe in one opened a
+#     quote, so the lines up to the next apostrophe were hidden, or the lexer
+#     raised and the command deferred. A `<<E` in one hid the lines after it.
+for c in $'echo a # don\'t\nCD # don\'t\ngit commit -m x' $'# don\'t\nCD\ngit commit -m x' \
+         $'# say "hi\nCD && git commit -m x\n# bye"' $'CD # `x\ngit commit -m x' \
+         $'# see <<E\nCD; git commit -m x\nE' $'echo a # <<\'E\'\nCD; git commit -m x\nE' \
+         $'echo `true` # `x` <<E\nCD; git commit -m x\nE' $'echo `true\n` # ` <<E\nCD; git commit -m x\nE' $'echo `true # <<E x`\nCD; git commit -m x\nE' $'cat <<\'E\'\nx\nE\n# <<F\nCD; git commit -m x\nF' \
+         $'# don\'t\nCD\ncat <<\'E\'\nit\'s\nE\ngit commit -m x' \
+         $'# don\'t\ncat <<E\n$(date)\nE\nCD; git commit -m x' \
+         $'echo "$(true # don\'t\nCD; git commit -m x)"' $'bash -c "# don\'t\nCD\ngit commit -m x"' \
+         $'for i in 1 # don\'t\ndo CD; git commit -m x; done # don\'t' \
+         $'echo ${ # don\'t\nCD; }; git commit -m x' $'echo $\'a\\\'#\' # don\'t\nCD; cat <<\'E\'\nit\'s\nE\ngit commit -m x' \
+         $'echo $((1<<2))\n# don\'t\nCD; git commit -m x'; do
+  c="${c//CD/cd $SUB_MAIN}"
+  check "[comment] feature: $c -> ask" ask \
+    "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
+done
+#     A backslash-newline joins the lines around it, before `git` or inside it.
+for c in $'echo x; \\\ngit commit -m x' $'true && \\\ngit commit -m x' $'git \\\n  commit -m x' \
+         $'gi\\\nt commit -m x' $'bash -c \'echo x; \\\ngit commit -m x\'' \
+         $'bash -c "echo x; \\\ngit commit -m x"' $'echo a\\\n# b; git commit -m x'; do
+  check "[continued] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+check "[continued] feature: cd \\<newline> <main> && git commit -> ask" ask \
+  "$(decision_for "$(bash_payload $'cd \\\n'"$SUB_MAIN && git commit -m x")" "$SUB.feat")"
+#     What only looks like a comment stays, and so does a heredoc body the hook
+#     keeps to judge the `$( )` in it, whose `#` lines bash expands as well.
+for c in 'echo a#b; git commit -m x' 'echo $(true)#b; git commit -m x' 'echo \# b; git commit -m x' \
+         'echo "a # b"; git commit -m x' "echo 'a # b'; git commit -m x" 'echo ${x:- #}; git commit -m x' \
+         'echo \ #b; git commit -m x' '[[ a =~ (#x) ]]; git commit -m x' \
+         $'cat <<E\n# $(git commit -m x)\nE' $'cat <<E # don\'t\n$(git commit -m x)\nE' \
+         $'cat <<\'E\' # note\nx\nE\ngit commit -m x' "cd $SUB_FEAT \\#x; git commit -m x"; do
+  check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+#     The heredoc reader takes `strip_comments`' word for what is a comment.
+#     Where it guessed, each `#` here hid the `<<E` after it, and the body's
+#     apostrophe then paired with the last line's.
+for c in 'echo `echo a #`' 'echo `true # it'"'"'s`' 'echo `echo a #`#b' '[[ a =~ (#x) ]] && cat' 'A[a #b]=x cat' 'echo @(a #b)' \
+         $'echo `cat <<F\nit\'s\nF\n`; cat' $'echo ${x:-a\n#}' \
+         $'echo $(true\n)#b' $'cat <(true\n)#b' $'echo $(case a in a) true\nesac\n)#b' \
+         $'echo $(cat <<F\nit\'s\nF\n)#b' $'[[ a =~ b ||\n a =~ (#x) ]] && cat' $'A[a\n #b]=x cat' \
+         $'echo ] $(true\n)#b' $'A[)\n#]=x cat' 'echo `echo "hi`' $'echo `true\n`#b' $'echo ]; A[\n#b]=x cat' \
+         'echo `((`' 'echo `((` $((1))' 'echo ${x:-((}' 'A[((]=x cat' $'echo `echo $\'` \'x\'' \
+         $'echo ${\\\n true; # it\'s\n}\ncat' $'echo `echo ${x`\n# it\'s\ncat'; do
+  c+=$' <<E\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
+  check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+for c in 'echo ${x:-((}; cat' 'A[((]=x cat'; do
+  c+=$' <<E # ))\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
+  check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+#     Of an unquoted heredoc body only the substitutions run, so its quotes hide
+#     nothing after it, with or without one in a comment to pair with.
+for c in $'cat <<E\nit\'s $(date)\nE\ngit commit -m x' $'# don\'t\ncat <<E\nit\'s $(date)\nE\ngit commit -m x' \
+         $'cat <<E\n$(date)\nE\n# don\'t\ngit commit -m x' $'cat <<E\nit\'s $(git commit -m x)\nE' \
+         $'cat <<E\nit\'s `git commit -m x`\nE' $'cat <<-E <<\'F\'\n\tsay " $(date)\n\tE\nit\'s\nF\ngit commit -m x' \
+         $'echo ${x:- #}; cat <<E # don\'t\nit\'s\nE\ngit commit -m x' \
+         $'echo ${x:-$(cat <<E\nit\'s\nE\n)}\ngit commit -m x' $'echo ${ cat <<E\nit\'s\nE\n}\ngit commit -m x' \
+         $'echo "$(cat <<\'E\'\nsay "\nE\n)"\ncat <<E\nit\'s\nE\ngit commit -m x' \
+         $'echo \\ #b \'c\nd\'\ncat <<E\nit\'s\nE\ngit commit -m x' \
+         $'echo $\'it\\\'s\'\ncat <<E\nit\'s\nE\ngit commit -m x' \
+         $'echo $(true)#b \'c\nd\'\ncat <<E\nit\'s\nE\ngit commit -m x' \
+         $'# don\'t\necho $[1<<2]\n# it\'s\ngit commit -m x' \
+         $'cat <<E\n$((1+1)) it\'s\nE\ngit commit -m x' $'cat <<E\n# $(git commit -m x)'; do
+  check "[heredoc] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+for c in $'git log\ncat <<E\nit\'s $(date)\nE' $'git log\ncat <<E\n$((1+1))\nE' \
+         $'git log\ncat <<E\ngit push origin main $(date)\nE' $'git log\ncat <<E\n\\$(git push origin main)\nE'; do
+  check "[heredoc] feature: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
+done
+#     And bash runs nothing in one.
+for c in $'# $(git commit -m x)\nls' 'echo a # `git commit -m x`' 'ls # ; git push origin main' \
+         "S=$SUB_FEAT # ((note"$'\ncd "$S"; git commit -m x' "cd $SUB_FEAT # the other"$'\ngit commit -m x' \
+         $'echo a \\\n# b; git commit -m x' $'echo ${ # don\'t\ncd '"$SUB_FEAT"$'; }; git commit -m x' \
+         $'git status # x \\\nrm -rf y'; do
+  check "[comment] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+for c in 'git status # $(x)' $'git status # don\'t\ngit log' $'git log \\\n  --oneline' \
+         $'git push origin <<- main\nx\nmain'; do
+  check "[comment] feature: $c -> allow" allow "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
 done
 rm -rf "$SUB" "$SUB.feat"
 

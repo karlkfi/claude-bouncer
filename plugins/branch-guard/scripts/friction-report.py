@@ -176,7 +176,7 @@ def has_override(command):
         _hook = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_hook)
     try:
-        tokens = _hook.tokenize(_hook.strip_heredocs(command))
+        tokens = _hook.tokenize(_hook.command_text(command))
     except ValueError:
         return False                # the hook defers on a command it can't lex
     return _hook.override_reason(_hook.command_segments(tokens)) is not None

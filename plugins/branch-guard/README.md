@@ -265,7 +265,7 @@ A `cd` anywhere else, or one this hook cannot place, stays outside the safe set 
 Heredoc bodies are treated as **opaque data**, not command segments, unless a shell reads the body as its script (`bash <<'EOF'`), where it is judged as a `-c` body.
 A body (`git commit -F- <<'EOF' … EOF`, `gh pr create --body-file - <<'EOF' … EOF`) is dropped before the command is lexed, so its lines can't split into foreign segments and drop the surrounding git chain to a prompt (or unbalance the lexer with an apostrophe).
 The operator line and anything after the terminator still classify normally, so a `git push origin main` after the heredoc still asks.
-One security nuance: the shell expands an **unquoted** heredoc body, so a command substitution in it runs (`<<EOF … $(rm -rf /) … EOF`). Such a body is *not* dropped — it's left in the stream so the substitution guard defers. A **quoted** delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) suppresses all expansion, so its body is inert and always safe to drop. An unterminated or unparseable heredoc is left unchanged (the body lexes and the command defers) rather than guessed at.
+One security nuance: the shell expands an **unquoted** heredoc body, so a command substitution in it runs (`<<EOF … $(rm -rf /) … EOF`). Only the text around the substitutions is dropped from such a body: they are judged as commands, and the command defers. A **quoted** delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) suppresses all expansion, so its body is inert and always safe to drop. An unterminated or unparseable heredoc is left unchanged (the body lexes and the command defers) rather than guessed at.
 
 The **ask** rows assume a session where a prompt can be answered, which includes `auto`.
 In a mode where none can (`dontAsk`, `bypassPermissions`) the same commands return **deny** — equally blocking, with recoverable feedback for the agent instead of a prompt no one can answer.
@@ -616,7 +616,8 @@ If the `version` or `gitCommitSha` still shows the old release, the update didn'
 ## How it works
 
 0. **Strip heredoc bodies** first, quote-aware, so a heredoc's (data) contents aren't lexed as command segments (`git commit -F- <<'EOF' … EOF`).
-   A quoted delimiter makes the body inert and always safe to drop; an unquoted body that the shell would expand (a command substitution in it runs) is kept so the substitution guard still defers; an unterminated one is left unchanged.
+   A quoted delimiter makes the body inert and always safe to drop; an unquoted body is replaced by the command substitutions in it, which the shell runs, so the substitution guard still defers; an unterminated one is left unchanged.
+   **Comments go too**, and a line continued with a backslash is joined to the next, so an apostrophe in a comment can't open a quote that hides the commands after it.
 1. **Tokenize** the command with Python's `shlex` (POSIX mode, punctuation grouping) so quotes are respected and shell operators (`|`, `|&`, `&&`, `>`, `;`, newlines) become their own tokens. shlex glues adjacent operators into one token, so a run made only of separators (`);`, `)&&`, `))`) is split back into them.
    A run holding a redirect or an unknown operator (`<>`) stays whole, and step 5 defers on it.
 2. **Split** into simple-command segments on those operators and drop redirect targets aside, including fd-redirect forms (`git push … 2>&1`, `git log 2>/dev/null`) — the leading fd digit and the operator's target are both stripped so they aren't read as command arguments.
