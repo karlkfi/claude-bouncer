@@ -126,7 +126,7 @@ import sys, os, json, re, shlex, subprocess, fnmatch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
 from bouncer_parse import (                                   # noqa: E402
     ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
-    _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks,
+    _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks, _subscript_end,
     command_substitutions, is_assignment, lex, note_discarded_writes,
     process_substitutions, split_assignment, split_operator_runs, strip_comments,
     strip_sh_keywords,
@@ -1066,6 +1066,7 @@ def strip_heredocs(cmd):
     opened = {'(': 0, '[': 0}     # brackets still open, which carry it back
     tick = -1             # the backtick closing the span this is in
     quiet = 0             # inside a `${…}`, where `#` is text, before this
+    square = 0            # inside a `[…]` before this
     pending = []          # queued (delim, strip_tabs, quoted) awaiting bodies
     operators = []        # where in `out` each queued operator is
     arith_ends = {}       # `_dq_expansion_end`'s memo
@@ -1102,8 +1103,8 @@ def strip_heredocs(cmd):
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
             end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
                       _arith_end(cmd, i) if c == '(' else i)
-            if end >= n or i < tick < end or i < quiet < end:   # never closes
-                end = i
+            if any(i < span < end for span in (tick, quiet, square)):
+                end = i                             # never closes where it opened
         else:
             end = i
         if end > i:
@@ -1130,6 +1131,8 @@ def strip_heredocs(cmd):
         if c in '()[]':
             k = '(' if c in '()' else '['
             opened[k] = max(0, opened[k] + (1 if c == k else -1))
+            if c == '[':
+                square = max(square, _subscript_end(cmd, i - 1))
         if c == '\n' and i > tick and not any(opened.values()) \
                 and 'case' not in ''.join(out[line:]):
             line = len(out)                         # a `case` arm's `)` miscounts

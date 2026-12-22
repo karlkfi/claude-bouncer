@@ -4274,8 +4274,10 @@ for c in 'echo `echo a #`' 'echo `true # it'"'"'s`' 'echo `echo a #`#b' '[[ a =~
   c+=$' <<E\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
   check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
-c=$'echo ${x:-((}; cat <<E # ))\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
-check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+for c in 'echo ${x:-((}; cat' 'A[((]=x cat'; do
+  c+=$' <<E # ))\ndon\'t\nE\ngit commit -m x\necho it\\\'s'
+  check "[comment] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
 #     Of an unquoted heredoc body only the substitutions run, so its quotes hide
 #     nothing after it, with or without one in a comment to pair with.
 for c in $'cat <<E\nit\'s $(date)\nE\ngit commit -m x' $'# don\'t\ncat <<E\nit\'s $(date)\nE\ngit commit -m x' \
