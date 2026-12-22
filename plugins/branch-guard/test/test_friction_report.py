@@ -256,6 +256,8 @@ class OverrideTests(unittest.TestCase):
                 ('git commit -m "BRANCH_GUARD_OVERRIDE=r git"', False),
                 ("cat > f <<'E'\nBRANCH_GUARD_OVERRIDE=r git restore f\nE",
                  False),
+                ("# don't\nBRANCH_GUARD_OVERRIDE=r git restore f", True),
+                ('# BRANCH_GUARD_OVERRIDE=r git restore f\ngit status', False),
                 ('BRANCH_GUARD_OVERRIDE=r git "', False),
                 ('git status', False)):
             with self.subTest(command=command):

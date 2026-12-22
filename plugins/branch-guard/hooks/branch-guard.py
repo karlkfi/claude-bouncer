@@ -125,9 +125,11 @@ import sys, os, json, re, shlex, subprocess, fnmatch
 # copy under this plugin's `lib/` is vendored; see scripts/sync-lib.py.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
 from bouncer_parse import (                                   # noqa: E402
-    ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, PUNCT_CHARS, QuotedStr, command_substitutions,
-    is_assignment, lex, note_discarded_writes, process_substitutions, split_assignment,
-    split_operator_runs, strip_sh_keywords,
+    ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
+    _arith_end, _comment_free_end, _dq_expansion_end, _scan_dollar_paren,
+    command_substitutions, is_assignment, lex, note_discarded_writes,
+    process_substitutions, split_assignment, split_operator_runs, strip_comments,
+    strip_sh_keywords,
 )
 from bouncer_grants import load_grants, record_grants         # noqa: E402
 from bouncer_session import claude_tmp_root, is_session_tmp_path  # noqa: E402
@@ -983,29 +985,45 @@ def _read_heredoc_delim(cmd, i):
 
 def _consume_heredoc_bodies(cmd, i, pending):
     """Advance past the body lines of each queued heredoc (in order), returning
-    the index just after the last terminator line — or None to signal the caller
-    to leave the command unstripped. A body ends at the first line that, after
-    stripping leading tabs for a `<<-` heredoc, equals the delimiter exactly
-    (bash's rule). Returns None when a heredoc runs to EOF with no terminator, or
-    when an UNQUOTED-delimiter body contains a command/process substitution the
-    shell would execute — in that case the body must stay in the stream so the
-    normal substitution guard sees it and defers (fail safe)."""
+    the index just after the last terminator line and what the shell runs from
+    the bodies, or None when a heredoc runs to EOF with no terminator. A body
+    ends at the first line that, after stripping leading tabs for a `<<-`
+    heredoc, equals the delimiter exactly (bash's rule).
+
+    What an UNQUOTED-delimiter body runs is its substitutions, whatever quotes
+    or `#` surround them, so they come back as the operand of a `:` and the
+    text around them is dropped: an apostrophe there would open a quote over
+    the commands after the body. A body `_has_body_substitution` doubts always
+    leaves one, so the command still never reaches `allow`."""
     n = len(cmd)
+    live = ''
     for delim, strip_tabs, quoted in pending:
-        found = False
-        while i < n:
+        start, doubted = i, False
+        while True:
+            if i >= n:
+                return None
             end = cmd.find('\n', i)
             line, nxt = (cmd[i:], n) if end == -1 else (cmd[i:end], end + 1)
-            candidate = line.lstrip('\t') if strip_tabs else line
-            if candidate == delim:
-                i = nxt; found = True
+            if (line.lstrip('\t') if strip_tabs else line) == delim:
                 break
-            if not quoted and _has_body_substitution(line):
-                return None
+            doubted = doubted or not quoted and _has_body_substitution(line)
             i = nxt
-        if not found:
-            return None
-    return i
+        if doubted:
+            body, spans = cmd[start:i], []
+            command_substitutions(body, quotes=False, spans=spans)
+            live += ''.join(body[a:b] for a, b in spans) or '$(:)'
+        i = nxt
+    return i, live and f': "{live}"\n'
+
+
+def command_text(cmd):
+    """`cmd` as it is lexed and scanned for substitutions: heredoc bodies,
+    comments and backslash-newlines removed. The scanners track quotes as
+    `lex` does, so an apostrophe in a comment misleads each of them, and all
+    have to read the same text. A heredoc that never ends is left whole, since
+    a `#` line in one is no comment and bash runs a `$(…)` it holds."""
+    text, kept = strip_heredocs(cmd)
+    return strip_comments(text) + kept
 
 
 def strip_heredocs(cmd):
@@ -1014,10 +1032,10 @@ def strip_heredocs(cmd):
     foreign segments (or contain an apostrophe that unbalances `shlex`), dropping
     an all-git chain from `allow` to a prompt (or a parse failure). Detects real
     `<<WORD` / `<<-WORD` operators (quote- and escape-aware, so a `<<` inside a
-    string or a `<<<` here-string is not one) and drops each operator together
-    with its body up to the terminator line; the rest of the command line — the
-    git/gh invocation and anything after the terminator — is left to classify
-    normally. Dropping the whole `<<WORD` operator (rather than re-emitting it)
+    string, a comment or arithmetic, or a `<<<` here-string, is not one) and drops
+    each operator together with its body up to the terminator line; the rest of
+    the command line — the git/gh invocation and anything after the terminator —
+    is left to classify normally. Dropping the whole `<<WORD` operator (rather than re-emitting it)
     sidesteps `shlex`'s tokenization of `<<-` and quoted delimiters; the input
     redirection is irrelevant to git/gh classification.
 
@@ -1025,20 +1043,29 @@ def strip_heredocs(cmd):
     UNQUOTED — bash then expands the body, so a command substitution in it runs.
     A QUOTED delimiter (`<<'EOF'`, `<<"EOF"`, `<<\\EOF`) suppresses all expansion,
     so the body is inert data and is always safe to drop. An unquoted body is
-    dropped only when it contains no command/process substitution; otherwise —
-    and on any parse uncertainty (unterminated heredoc, missing delimiter) — the
-    original command is returned unchanged so the normal pipeline sees it and
-    defers (fail safe)."""
+    dropped for the substitutions in it (`_consume_heredoc_bodies`). On any
+    parse uncertainty (unterminated heredoc, missing delimiter) it and its
+    operator stay, so the normal pipeline sees them and defers (fail safe).
+
+    Returns the text, and separately the unterminated body and all after it."""
     if '<<' not in cmd:
-        return cmd
+        return cmd, ''
     n = len(cmd)
     out = []
     i = 0
     quote = None
+    last = ''             # the previous character, or 'x' where no word starts
+    quiet = 0             # inside a `${…}`, where `#` is text, before this
     pending = []          # queued (delim, strip_tabs, quoted) awaiting bodies
+    operators = []        # where in `out` each queued operator is
+    arith_ends = {}       # `_dq_expansion_end`'s memo
+    closes = set()        # each `)` that ends a substitution, so not a word
     while i < n:
         c = cmd[i]
         if quote is not None:                       # inside '…' or "…"
+            end = _dq_expansion_end(cmd, i, arith_ends) if quote == '"' else -1
+            if end > i:                             # quotes in it are its own
+                out.append(cmd[i:end]); i = end; continue
             out.append(c)
             if quote == '"' and c == '\\' and i + 1 < n:
                 out.append(cmd[i + 1]); i += 2; continue
@@ -1047,16 +1074,31 @@ def strip_heredocs(cmd):
             i += 1
             continue
         if c == '\\':                               # escaped next char
-            out.append(c)
-            if i + 1 < n:
-                out.append(cmd[i + 1]); i += 2; continue
-            i += 1; continue
+            out.append(cmd[i:i + 2])
+            if cmd[i + 1:i + 2] != '\n':            # a continuation joins words
+                last = 'x'
+            i += 2; continue
         if c in ('"', "'"):
-            quote = c; out.append(c); i += 1; continue
+            quote = c; out.append(c); last = 'x'; i += 1; continue
+        if c == '#' and i >= quiet and (not last or last in COMMENT_PRECEDERS):
+            end = cmd.find('\n', i)                 # comment: no quote, no `<<`
+            end = n if end == -1 else end
+            out.append(cmd[i:end]); last = 'x'; i = end
+            continue
+        if cmd.startswith('${', i) and not FUNSUB_RE.match(cmd, i):
+            quiet, end = max(quiet, _comment_free_end(cmd, i, False)), i
+        elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
+            end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
+                      _arith_end(cmd, i) if c == '(' else i)
+        else:
+            end = i
+        if end > i:
+            out.append(cmd[i:end]); last = 'x'; i = end
+            continue
         if cmd.startswith('<<<', i):                # here-string: no body
-            out.append('<<<'); i += 3; continue
+            out.append('<<<'); last = '<'; i += 3; continue
         if cmd.startswith('<<', i):                 # heredoc operator: drop it
-            j = i + 2
+            start, j = i, i + 2
             if j < n and cmd[j] == '-':
                 strip_tabs = True; j += 1
             else:
@@ -1065,20 +1107,24 @@ def strip_heredocs(cmd):
                 j += 1
             delim, quoted, j = _read_heredoc_delim(cmd, j)
             if delim is None:
-                return cmd                          # no delimiter -> leave as-is
+                return ''.join(out) + cmd[start:], ''   # no delimiter -> as-is
             pending.append((delim, strip_tabs, quoted))
-            i = j
+            operators.append(len(out))
+            out.append(cmd[start:j]); last = 'x'; i = j
             continue
-        out.append(c); i += 1
+        if c == '(' and last in ('$', '<', '>'):
+            closes.add(_scan_dollar_paren(cmd, i + 1)[1] - 1)
+        out.append(c); last = 'x' if i in closes else c; i += 1
         if c == '\n' and pending:                   # bodies follow the newline
             r = _consume_heredoc_bodies(cmd, i, pending)
-            if r is None:
-                return cmd                          # unterminated / unsafe body
-            i = r
-            pending = []
-    if pending:
-        return cmd                                  # operator with no body -> as-is
-    return ''.join(out)
+            if r is None:                           # unterminated body
+                return ''.join(out), cmd[i:]
+            i, live = r
+            for k in operators:
+                out[k] = ''
+            out.append(live)
+            pending, operators = [], []
+    return ''.join(out), ''              # an operator with no body stays in it
 
 
 def tokenize(cmd):
@@ -1312,7 +1358,7 @@ def record_worktree_grant(data):
     if not cmd.strip():
         return
     try:
-        tokens = tokenize(strip_heredocs(cmd))
+        tokens = tokenize(command_text(cmd))
     except ValueError:
         return
     cwd = data.get('cwd') or os.getcwd()
@@ -1375,7 +1421,7 @@ def branch_creations(data):
     a grant keyed to the wrong repository is a grant on a peer's branch."""
     cmd = (data.get('tool_input') or {}).get('command') or ''
     try:
-        tokens = tokenize(strip_heredocs(cmd))
+        tokens = tokenize(command_text(cmd))
     except ValueError:
         return []
     cwd = data.get('cwd') or os.getcwd()
@@ -1775,15 +1821,12 @@ def cd_may_fail(tokens, cwd):
     make it; or it has a second operand or an option some bash rejects. bash 5
     fails `cd a b`, and bash 3.2 takes the first operand.
 
-    A target only the shell can compute is not doubted here, and neither is a
-    trailing comment, which the lexer leaves in the segment."""
+    A target only the shell can compute is not doubted here."""
     i = 0
     while i < len(tokens) and is_assignment(tokens[i]):
         i += 1
     operands, options = [], True
     for t in tokens[i + 1:]:
-        if t.startswith('#') and not getattr(t, 'quotes', None):
-            break
         if options and t.startswith('-') and t != '-':
             options = t != '--'
             if options and not set(t[1:]) <= set('LP'):
@@ -1929,7 +1972,7 @@ def list_exit(text, cwd, depth):
     around it is, or None where that walk ends unknown."""
     if cwd is None or depth >= MAX_BODY_DEPTH:
         return None
-    masked, bodies = mask_funsubs(text)
+    masked, bodies = mask_funsubs(command_text(text))
     try:
         tokens = tokenize(masked + '\n:')
     except ValueError:
@@ -2125,8 +2168,7 @@ def bind_assignments(seg, values, sure, escaped=frozenset()):
 def keeps_variables(seg):
     """True for a segment that runs one of VARIABLE_KEEPERS. `printf -v NAME`
     and a `%n` set a variable, and so may a format the shell computes or a
-    brace or glob expands to several words. An escaped newline is no part of
-    the word, though the lexer keeps it."""
+    brace or glob expands to several words."""
     prog = seg[0].rsplit('/', 1)[-1] if seg else ''
     if prog != 'printf':
         return prog in VARIABLE_KEEPERS
@@ -2138,7 +2180,7 @@ def keeps_variables(seg):
         if c in '$`' and how not in ("'", '\\') or c in '{*?[' and how is None:
             return False
     return not (PRINTF_N_RE.search(fmt[0])
-                or not dashed and fmt[0].lstrip('\n').startswith('-'))
+                or not dashed and fmt[0].startswith('-'))
 
 
 def bind_literal_vars(cmd, segments, tail):
@@ -2162,7 +2204,7 @@ def bind_literal_vars(cmd, segments, tail):
     that follows a `\\$` anywhere never binds, since the lexer cannot say which
     `$` it escaped inside double quotes, and an expansion that can assign stops
     the walk, since the shell runs it whichever command holds it."""
-    if ASSIGNING_RE.search(cmd.replace('\\\n', '')):
+    if ASSIGNING_RE.search(cmd):
         return segments, frozenset()
     flat, apart = compound_layout(segments, tail)
     out, values, bound, depth = list(segments), {}, set(), 0
@@ -3954,7 +3996,7 @@ def judged_body(body, env, seg_cwd, cwd, ctx, depth):
     """The `ask`/`ask-shared`/DENY_ROUTES verdicts in a body bash runs as a
     command of its own, judged from `seg_cwd`, none of them liftable, so a
     body never grants an allow."""
-    text = strip_heredocs(shell_stdin_as_c(body))
+    text = command_text(shell_stdin_as_c(body))
     masked, funsubs = mask_funsubs(text)
     try:
         tokens = tokenize(masked)
@@ -4182,17 +4224,18 @@ def main():
         # Drop heredoc bodies before lexing so their (data) contents aren't
         # parsed as command segments — a large heredoc would otherwise split
         # into foreign segments and defer an all-git chain (see strip_heredocs).
-        cmd = strip_heredocs(shell_stdin_as_c(cmd))
+        cmd = command_text(shell_stdin_as_c(cmd))
         # The segments read each funsub as one word, so the cwd walk can
-        # follow it; the raw tokens still show it to `has_shell_substitution`.
+        # follow it. `hides_commands` is what `has_shell_substitution` would
+        # say of the text with the funsubs written out.
         masked, funsubs = mask_funsubs(cmd)
         try:
-            tokens = tokenize(cmd)
-            masked_tokens = tokenize(masked)
+            tokens = tokenize(masked)
         except ValueError:
             return                                 # unbalanced quotes -> defer
+        hides_commands = bool(funsubs) or has_shell_substitution(tokens)
         tail = []
-        segments, bound = bind_literal_vars(cmd, command_segments(masked_tokens, tail), tail)
+        segments, bound = bind_literal_vars(cmd, command_segments(tokens, tail), tail)
         invs = [parse_invocation(seg) for seg, _, _ in segments]
         cwd = data.get('cwd') or os.getcwd()
         seen = set()
@@ -4246,7 +4289,7 @@ def main():
                         and all(v in ('allow', 'filter', 'benign', 'ask')
                                 or v in DENY_ROUTES
                                 for v, _, _ in verdicts)
-                        and not has_shell_substitution(tokens))
+                        and not hides_commands)
             override = override_reason(segments) if liftable else None
             if override:
                 emit('allow', f"{asks[0][0]} — {OVERRIDE_VAR} is set "
@@ -4268,7 +4311,7 @@ def main():
             # operator would run code the classifier never saw, so it can't ride
             # along into an auto-approve — defer (the protective `ask` above is
             # left untouched).
-            if has_shell_substitution(tokens):
+            if hides_commands:
                 return
             # Name the branch only where every git/gh segment agreed on one:
             # after a `cd` or a `-C` the segments can sit in different trees,
