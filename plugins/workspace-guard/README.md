@@ -680,7 +680,8 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
    That holds even where the body assigns another in-workspace literal, which then denies where it need not; a body that may change `IFS` drops every name.
 
    An assignment behind `&&` or `||` may not run, so where it replaces a value set earlier in the string, everything after it is judged under both: `D=/elsewhere; test -d x && D=./a; cat "$D/x"` prompts on `/elsewhere/x`, and two values inside the project still allow. A command later in the same list is judged only where bash would run it, so `test -d x && D=./a && cat "$D/x"` allows.
-   Past 16 such choices in one string, a name set by a further one is dropped instead.
+   Each choice that changes a value doubles the readings, and the hook takes at most 16 more than the first, or fewer for a command longer than about 12,000 characters.
+   Past that a further name is judged at its new value and as unreadable, so a path built from it denies, while a command name held in it (`C=rm; …; test -d x && C=true; $C f`) is judged at the new value alone.
 
    A `for VAR in <list>` loop is resolved the same way when every item in the list is a plain literal: instead of poisoning `VAR`, the hook records its candidate value set, and a later `$VAR` in a file argument is expanded to *every* candidate and checked.
    All candidates in-root → allow; any candidate outside (or host-temp) → prompt, naming the offending resolved path.

@@ -5899,9 +5899,11 @@ def _substitution_close(tokens, start):
     return None
 
 
-# How many more readings of one string's `&&` and `||` lists the hook judges, past
-# the first. It bounds the time, since a hook that times out enforces nothing.
+# How many more readings of one string's `&&` and `||` lists the hook judges past
+# the first, and how much text those may re-read in all. A hook that times out
+# enforces nothing.
 MAX_LIST_READINGS = 16
+MAX_LIST_TEXT = 200000
 
 
 class ListReading:
@@ -5910,17 +5912,22 @@ class ListReading:
     ``fixed`` are the answers a caller wants, in the order the analysis asks.
     Past those each operand is taken to have run, and ``taken`` records it so
     the caller can go back for the reading where it did not. ``budget`` is a
-    one-item list every recursion shares.
+    one-item list every recursion shares. Once it is spent nothing is recorded
+    and ``spent`` is set. ``fixed`` of None answers that nobody can say.
     """
 
     def __init__(self, fixed, budget):
-        self.taken, self.asked, self.budget = list(fixed), 0, budget
+        self.unsaid, self.taken = fixed is None, list(fixed or ())
+        self.asked, self.budget, self.spent = 0, budget, False
 
     def ran(self):
-        """The next answer, or None once the budget is spent."""
+        """Whether the next operand ran, None where nobody can say."""
+        if self.unsaid:
+            return None
         if self.asked == len(self.taken):
             if self.budget[0] <= 0:
-                return None
+                self.spent = True
+                return True
             self.budget[0] -= 1
             self.taken.append(True)
         self.asked += 1
@@ -6311,22 +6318,26 @@ def analyze_command(cmd, ctx, base_cwd, depth=0, suppressed=None):
 
 
 def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
-                     budget=None, **seeds):
+                     budget=(), **seeds):
     """Analyze one command string; returns ``(offenders, guarded, KillFacts)``.
 
     An operand of `&&` or `||` may not run, so a value it assigns may not be the
     one a later command reads. The string is analyzed once per way its lists can
     go, as far as ``budget`` allows, and every reading's offenders are kept
-    (Q445). See `_analyze_reading` for the parameters.
+    (Q445). Where that runs out, one more reading forgets every name an operand
+    changed. The first reading takes every operand to have run, so the others
+    only ever add to what it finds. ``budget`` of None is that last reading's,
+    which a body inside it is given alone. See `_analyze_reading` for the rest.
     """
-    if budget is None:
-        budget = [MAX_LIST_READINGS]
     if scripts is None:
         scripts = ScriptWrites()
-    outside, guarded, facts, todo = [], False, [], [[]]
+    if budget == ():
+        budget = [min(MAX_LIST_READINGS, MAX_LIST_TEXT // (len(cmd) + 1))]
+    outside, guarded, facts = [], False, []
+    todo, spent = [None if budget is None else []], budget is None
     while todo:
         fixed = todo.pop()
-        reading = ListReading(fixed, budget)
+        reading = ListReading(fixed, None if fixed is None else budget)
         found, was_guarded, kf = _analyze_reading(
             cmd, ctx, base_cwd, depth, in_subst, scripts=scripts,
             reading=reading, **seeds)
@@ -6334,7 +6345,10 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
         guarded = guarded or was_guarded
         facts.append(kf)
         todo += [reading.taken[:i] + [False]
-                 for i in range(len(fixed), len(reading.taken))]
+                 for i in range(len(fixed or ()), len(reading.taken))]
+        if reading.spent and not spent:
+            spent = True
+            todo.insert(0, None)
     signal = launder = None
     for kf in facts:
         signal = merge_nested_signal(signal, kf.signal)
@@ -6730,9 +6744,11 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     passes, ended = LoopPasses(loops, groups, scopes, moves, lastpipe), set()
 
     # The operands by where they start and end, what each name held before each
-    # one still open, how each list whose last operand did not run stands, and
-    # the last group of an operand that does not run.
+    # one still open, how each list whose last operand did not run stands, the
+    # last group of an operand that does not run, and the lists that have
+    # succeeded if their last operand did.
     starting, ending, before, succeeded, skipping = {}, {}, {}, {}, -1
+    reached = {operand[3] for operand in operands}
     for operand in operands:
         starting.setdefault(operand[0], []).append(operand)
         ending.setdefault(operand[1], []).append(operand)
@@ -6760,14 +6776,14 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         where this reading says they did not run. A name the string had not set
         before keeps its new value: `cd sub && D=x` is too common to doubt."""
         for operand in ending.get(k, ()):
-            first, _last, op, number = operand
+            _first, _last, op, number = operand
             was = before.pop(operand, {})         # none if its outcome is known
             moved = {nm: old for nm, old in was.items() if held(nm) != old}
-            if not propagate or not moved \
-                    or op == '&&' and always_succeeds(groups[first - 1]):
+            if not propagate or not moved:
                 continue
             ran = reading.ran()
             if ran:
+                reached.add(number)
                 continue
             for nm, old in moved.items():
                 for names, value in zip(maps, old):
@@ -6782,14 +6798,19 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         note_unsure()
         end_operands(k - 1)
         for operand in starting.get(k, ()):
-            if k > skipping:
-                ok = succeeded.pop(operand[3], None)
-                if ok is None:
-                    before[operand] = {nm: held(nm) for nm in
-                                       unsure.union(*maps)}
-                elif ok != (operand[2] == '&&'):
-                    # The reading where the operand before it ran judges it.
-                    skipping, succeeded[operand[3]] = operand[1], ok
+            if k <= skipping:
+                continue
+            op, number = operand[2:]
+            ok = succeeded.pop(number, None)
+            if ok is not None and ok != (op == '&&'):
+                # The reading where the operand before it ran judges it.
+                skipping, succeeded[number] = operand[1], ok
+                continue
+            runs = ok is not None or op == '&&' and number in reached \
+                and always_succeeds(groups[k - 1])
+            if not runs:
+                before[operand] = {nm: held(nm) for nm in unsure.union(*maps)}
+            (reached.add if runs or op == '||' else reached.discard)(number)
         if k <= skipping:
             continue
         for body in loop_bodies.get(k, ()):
@@ -7361,6 +7382,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         f_off, _, f_kf = _analyze_command(body, ctx, body_cwd, subst_depth + 1,
                                           in_subst,
                                           base_cwd_unknown=body_cwd_unknown,
+                                          seed_unsure=unsure,
                                           scripts=scripts,
                                           budget=reading.budget)
         outside.extend(f_off)

@@ -5944,8 +5944,16 @@ class ListAssignmentTests(OutsideParentFixture, unittest.TestCase):
             # The use runs only where the assignment did.
             "D=%s; test -d x && D=./a && cat \"$D/x\"",
             # An assignment succeeds, so the next one always runs.
-            "D=%s; E=1 && D=./a; cat \"$D/x\""))
+            "D=%s; E=1 && D=./a; cat \"$D/x\"",
+            "D=%s; E=1 && F=2 && D=./a; cat \"$D/x\"",
+            "D=%s; false && E=1 || F=2 && D=./a; cat \"$D/x\""))
         self._all("ask", (
+            # Unless the one before it was skipped.
+            "D=%s; false && E=1 && D=./a; cat \"$D/x\"",
+            "D=%s; false && E=1 && F=2 && D=./a; cat \"$D/x\"",
+            "D=%s; E=0; false && E=1 && D=./a; cat \"$D/x\"",
+            "D=%s; E=1 && false && D=./a; cat \"$D/x\"",
+            "C=rm; false && E=1 && C=true; $C %s/x",
             "D=%s; false && D=./a && true || rm \"$D/x\"",
             "D=%s; true || D=./a && rm \"$D/x\"",
             "D=%s; E=$(false) && D=./a; cat \"$D/x\"",
@@ -5965,6 +5973,8 @@ class ListAssignmentTests(OutsideParentFixture, unittest.TestCase):
             "D=./a; source env.sh; false && D=./a; cat \"$D/x\"",
             "D=$HOME/x; echo \"$(false && D=./a; cat \"$D/x\")\"",
             "D=$HOME/x; eval 'false && D=./a; cat \"$D/x\"'",
+            "export D=$HOME/x; find . -exec bash -c "
+            "'false && D=./a; cat \"$D/x\"' \\;",
             "D=./a; false && D=$HOME/x; cat \"$D/x\""))
 
     def test_a_name_the_string_had_not_set_keeps_its_new_value(self):
@@ -5983,12 +5993,31 @@ class ListAssignmentTests(OutsideParentFixture, unittest.TestCase):
             % sh(self.workspace),))
 
     def test_the_readings_of_one_string_are_bounded(self):
+        # Each choice doubles the readings, so the fifth goes past the limit.
         def lists(n):
             return "; ".join(["D=./a"] + ["test -d x && D=./b%d" % i
                                           for i in range(n)]) + "; cat \"$D/x\""
-        self.assertEqual("allow", self._decision(lists(3)))
+        self.assertEqual("allow", self._decision(lists(4)))
+        self.assertEqual("deny", self._decision(lists(5)))
+        # One test decides a whole chain, so it is one choice.
+        names = ["D%d" % i for i in range(guard.MAX_LIST_READINGS + 1)]
+        self.assertEqual("allow", self._decision(
+            "; ".join(n + "=./a" for n in names) + "; test -d x && "
+            + " && ".join(n + "=./b" for n in names) + "; cat \"$D0/x\""))
+        # Text past the limit takes no further reading.
         self.assertEqual("deny", self._decision(
-            lists(guard.MAX_LIST_READINGS + 1)))
+            lists(1) + " #" + "x" * guard.MAX_LIST_TEXT))
+
+    def test_the_value_an_operand_sets_is_judged_past_the_limit(self):
+        spent = "; ".join(["k=1"] + ["test -d x && k=%d" % i for i in
+                                     range(guard.MAX_LIST_READINGS + 1)]) + "; "
+        self._all("ask", (
+            spent + "C=true; test -d x && C=rm; $C %s/x",
+            spent + "C=echo; test -d x && C=cat; $C %s/x"))
+        self._all("deny", (
+            spent + "K=true; test -d x && K=pkill; $K -f node",
+            spent + "D=%s; test -d x && D=./a; cat \"$D/x\"",
+            spent + "D=%s; test -d x && D=./a; sh -c 'cat \"'\"$D\"'/x\"'"))
 
 
 class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
