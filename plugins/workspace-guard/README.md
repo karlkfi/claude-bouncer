@@ -679,6 +679,9 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
    A `for` or `select` written with a brace body, `for i in 1 2; { …; }`, is read the same way.
    That holds even where the body assigns another in-workspace literal, which then denies where it need not; a body that may change `IFS` drops every name.
 
+   An assignment behind `&&` or `||` may not run, so where it replaces a value set earlier in the string, everything after it is judged under both: `D=/elsewhere; test -d x && D=./a; cat "$D/x"` prompts on `/elsewhere/x`, and two values inside the project still allow. A command later in the same list is judged only where bash would run it, so `test -d x && D=./a && cat "$D/x"` allows.
+   Past 16 such choices in one string, a name set by a further one is dropped instead.
+
    A `for VAR in <list>` loop is resolved the same way when every item in the list is a plain literal: instead of poisoning `VAR`, the hook records its candidate value set, and a later `$VAR` in a file argument is expanded to *every* candidate and checked.
    All candidates in-root → allow; any candidate outside (or host-temp) → prompt, naming the offending resolved path.
    Since bash visits every value, one outside item taints the whole loop — which is exactly the decision the hook reaches.
@@ -1253,7 +1256,8 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
   A heredoc (`<<`) does not: its body is dropped before parsing, so a body line shaped like an assignment never reaches the map, and a value assigned before the heredoc still resolves after it.
   Setting `IFS` counts whether it is a plain `IFS=`/`export IFS=` assignment, an assigning builtin naming it (`declare`, `local`, `typeset`, `readonly`, `read`, `printf -v`, `for IFS in …`), or an `eval`/`source` that could set it out of sight.
   Only `unset IFS` is exempt: bash falls back to the default splitting the guard already assumes.
-  Uncertainty always falls back to blocking — propagation only ever adds allows for expansions bash performs deterministically.
+  Three shapes are read as though the assignment ran, and can miss: one behind `&&` or `||` to a name the string had not set before, where bash keeps whatever the environment held; one on a line of its own inside an `if`, `case`, loop or function body; and one in an `&&` or `||` list sent to the background as a whole.
+  Other uncertainty falls back to blocking.
 - Propagation reaches *into* a command substitution (step 14) only for names holding one literal throughout the string, because that scan has no position at which to snapshot the map.
   The residual gap is a name the environment already exports and the string assigns exactly once, *after* the substitution: `cat "$(cat "$f")"; f=docs/ok` checks `docs/ok` where bash reads the inherited `$f`.
   Writing the assignment before the substitution — the order bash itself requires for the value to be used — resolves it correctly.
