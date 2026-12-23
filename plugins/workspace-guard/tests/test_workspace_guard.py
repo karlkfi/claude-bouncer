@@ -6083,7 +6083,68 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "cd sub && make; cd ..; cat in.txt",
             "mkdir -p new; cd new; cat ../in.txt",
             "mkdir -p new/er; cd new; cat ../in.txt",
+            "mkdir ./new; cd new; cat ../in.txt",
+            "mkdir new; cd ./new; cat ../in.txt",
+            "mkdir @/new; cd new; cat ../in.txt",
+            "D=new; mkdir $D; cd new; cat ../in.txt",
             "git worktree add \"$PWD/new\" && cd nosuch && cat ../in.txt"))
+
+    def test_what_an_earlier_command_did_to_the_directory_counts(self):
+        self._all("ask", (
+            # Reading it, or sharing an option with the `cd`, makes nothing.
+            "ls nosuch; cd nosuch; cd ..; cat x",
+            "[[ -d nosuch ]]; cd nosuch; cd ..; cat x",
+            "cd nosuch | cat; cd nosuch; cat ../x",
+            "git diff -- in.txt; cd -- nosuch; cd ..; cat x",
+            "cp -P in.txt b; cd -P nosuch; cd ..; cat x",
+            "rm -rf sub; cd sub; cd ..; cat x",
+            "rm -rf ./sub; cd @/sub; cd @; cd ..; cat x",
+            "env rm -rf sub; cd sub; cd ..; cat x",
+            "/bin/mv sub old; cd sub; cd ..; cat x",
+            "mkdir -p a/b; rm -rf a; cd a/b; cd ..; cat x"))
+        self._all("allow", (
+            "mv sub old; cd old; cat ../in.txt",
+            "rm -rf sub; mkdir sub; cd sub; cat ../in.txt"))
+
+    def test_a_status_bash_does_not_promise_is_not_relied_on(self):
+        self._all("ask", (
+            "cd sub > nosuch/f; cd ..; cat x",
+            "true > nosuch/f && cd sub; cd ..; cat x",
+            "cd sub extra; cd ..; cat x",
+            "! ! false && cd sub; cd ..; cat x",
+            "false && cd sub; cd ..; [[ -n a && false ]] && cat x",
+            "false && cd sub; exec {fd}>/dev/null; cd ..; cat x",
+            "false && cd sub; exec $Q; cd ..; cat x",
+            "pushd -n sub; cd ..; cat x",
+            # Outside a function or a loop these only print an error.
+            "cd nosuch || return 1; cat ../x",
+            "cd nosuch || break; cat ../x",
+            "false && cd sub; cd ..; continue; cat x",
+            # A definition runs none of its body.
+            "{ f() { exit 1; }; true; }; false && cd sub; cd ..; cat x",
+            "if true; then f() { exit; }; fi; false && cd sub; cd ..; cat x"))
+        self._all("allow", (
+            "cd sub 2>/dev/null; cat ../in.txt",
+            "f() { cd nosuch || return; cat ../in.txt; }",
+            "exec true; false && cd sub; cd ..; cat x"))
+
+    def test_errexit_ends_only_what_bash_lets_it_end(self):
+        self._all("ask", (
+            "set -e; { cd nosuch; cat ../x; } || true",
+            "set -e; (cd nosuch; cat ../x) || true",
+            "set -e; if cd nosuch; true; then cat ../x; fi",
+            "set -e; test -d x && cd sub; ! cd ..; cat x",
+            "eval 'set -e; cd nosuch; cat ../x' || true",
+            "test -d x && set -e; cd nosuch; cat ../x",
+            "set -- -e; cd nosuch; cat ../x",
+            "set -e; set +o errexit; cd nosuch; cat ../x",
+            "set -e; set -u +e; cd nosuch; cat ../x",
+            "set -e; test -d x && set +e; cd nosuch; cat ../x",
+            "set -e; f() { set +e; }; f; cd nosuch; cat ../x",
+            "set -e; shopt -uo errexit; cd nosuch; cat ../x"))
+        self._all("allow", (
+            "set -euo pipefail; cd nosuch; cat ../in.txt",
+            "set -e; set -u; cd nosuch; cat ../in.txt"))
 
     def test_a_path_the_shell_cannot_take_is_not_judged(self):
         self._all("allow", (
@@ -6156,6 +6217,20 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
         self._all("ask", (spent + "cd ..; cat x",))
         self._all("deny", ("test -d x && cd sub; cat x; echo \"$(cat x)\" #"
                            + "x" * guard.MAX_LIST_TEXT,))
+
+    def test_a_directory_too_deep_to_open_is_unknown(self):
+        self._all("allow", ("cd " + "d/" * 500 + "; cat in.txt",))
+        self._all("deny", (
+            "cd " + "d/" * (guard.MAX_CWD_CHARS // 2) + "; cat in.txt",))
+
+    def test_the_readings_share_what_they_resolve(self):
+        def resolved(cmd):
+            ctx = guard.build_context({"cwd": self.workspace}, cmd)
+            guard.analyze_command(cmd, ctx, self.workspace)
+            return guard.cached_realpath.cache_info().misses
+        one = "cd sub; cat in.txt; "
+        self.assertLess(resolved(("test -d x && " + one) * 6),
+                        3 * resolved(one * 6))
 
     def test_nesting_does_not_double_the_work(self):
         def work(name, opener, body, closer, n):

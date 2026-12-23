@@ -509,6 +509,10 @@ def _resolve_literal(base, raw):
         return None
 
 
+# The readings of one command resolve the same paths. Emptied for each command.
+cached_realpath = functools.lru_cache(maxsize=None)(os.path.realpath)
+
+
 def entry_realpath(p):
     """``realpath`` with the final component left unresolved.
 
@@ -524,8 +528,8 @@ def entry_realpath(p):
     """
     head, tail = os.path.split(p)
     if not tail or tail in (os.curdir, os.pardir):
-        return os.path.realpath(p)
-    return os.path.join(os.path.realpath(head or os.curdir), tail)
+        return cached_realpath(p)
+    return os.path.join(cached_realpath(head or os.curdir), tail)
 
 
 def host_temp_roots(base):
@@ -3397,6 +3401,8 @@ def classify_cd(tokens):
     name = os.path.basename(tokens[0])
     if name not in ('cd', 'pushd', 'popd'):
         return (None, None)
+    if name != 'cd' and '-n' in tokens[1:]:
+        return (None, None)                       # changes the stack alone
     if name == 'popd':
         return ('unknown', None)                  # stack not tracked
     for t in tokens[1:]:
@@ -5238,12 +5244,13 @@ def apply_cd(kind, arg, cwd, unknown):
     tracked cwd: `$(pwd)` is the identity, `$(git rev-parse --show-toplevel)`
     the nearest `.git` ancestor. Unresolvable — no `.git` boundary,
     git-discovery env vars set — leaves the cd untracked, as does every other
-    shape `classify_cd` could not read, and a relative target from a cwd that is
-    already unknown.
+    shape `classify_cd` could not read, a relative target from a cwd that is
+    already unknown, and a directory past `MAX_CWD_CHARS`.
     """
     if kind == 'arg' and (os.path.isabs(arg) or not unknown):
-        return os.path.realpath(
-            arg if os.path.isabs(arg) else os.path.join(cwd, arg)), False
+        to = cached_realpath(
+            arg if os.path.isabs(arg) else os.path.join(cwd, arg))
+        return (to, False) if len(to) <= MAX_CWD_CHARS else (cwd, True)
     if kind == 'subst' and not unknown:
         nxt = cwd if arg == 'pwd' else git_toplevel(cwd)
         return (cwd, True) if nxt is None else (nxt, False)
@@ -5462,7 +5469,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
             elif own and (calls_cd_function(wrap, funcs)
                           or runs_in_shell(wrap, funcs, lastpipe)):
                 unknown, fun = True, untracked
-            steps.append((fun, cd))
+            steps.append((fun, cd, [''] * bool(wrap.external) + list(wrap.argv)))
             unknown = unknown or k in ended
             moved = moved or (cwd, unknown) != fallback
             # Recorded after this group's own `cd`, so a `cd $d` cannot read an
@@ -5490,14 +5497,14 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
         else:
             if saved_shells:                      # the string ends at top level
                 cwd, unknown = saved_shells[0][1], saved_shells[0][2]
-            sure = starts[-1] <= {(os.path.realpath(cwd), False)}
+            sure = starts[-1] <= {(cached_realpath(cwd), False)}
             end.append((cwd, unknown or left_unknown or blind or not sure, funcs))
 
     def note_others(at, k, cwd, unknown):
         """Record the other states a body in group ``k`` may start in."""
         if others is None or unknown or k is None:
             return
-        states = sorted(starts[k] - {(os.path.realpath(cwd), False)})
+        states = sorted(starts[k] - {(cached_realpath(cwd), False)})
         if states:
             others[at] = states
 
@@ -5541,7 +5548,7 @@ def step_between(start, end):
     """The function from a state to the one a group's words leave, from what
     they did in ``start``. A funsub that moved it is not followed again from
     another state, since each level of nesting would double the work."""
-    start, end = [(os.path.realpath(cwd), lost) for cwd, lost in (start, end)]
+    start, end = [(cached_realpath(cwd), lost) for cwd, lost in (start, end)]
 
     def step(cwd, unknown):
         if (cwd, unknown) == start:
@@ -5685,7 +5692,7 @@ class LoopPasses(object):
             # drifted and cannot make one drift that did not.
             self.found = {at: was for at, was in self.found.items()
                           if was == (False, False)}
-        cwd = os.path.realpath(cwd)               # `apply_cd` resolves links
+        cwd = cached_realpath(cwd)                # `apply_cd` resolves links
         if (loop, cwd) not in self.found:
             self.found[loop, cwd] = self._drift(loop, cwd, words, funcs, depth)
         return self.found[loop, cwd]
@@ -5958,6 +5965,14 @@ MAX_LIST_READINGS = 16
 MAX_LIST_TEXT = 200000
 # How many directories `PossibleCwds` follows before it calls the cwd unknown.
 MAX_CWDS = 8
+# Resolving a path takes a system call per part, so a string of `cd sub` could
+# hold the hook until its timeout. No longer path can be opened by name on Linux.
+MAX_CWD_CHARS = 4096
+# Commands that create no directory they name.
+READING_CMDS = frozenset((
+    'test', '[', 'ls', 'cat', 'head', 'tail', 'echo', 'printf', 'grep', 'rg',
+    'find', 'stat', 'file', 'wc', 'du', 'diff', 'readlink', 'realpath',
+    'command', 'type', 'which', 'cd', 'pushd', 'popd'))
 
 
 class ListReading:
@@ -6008,20 +6023,25 @@ class PossibleCwds:
     This keeps the ``(cwd, unknown)`` states of every path, split by the status
     each command returns: `&&` goes on from the states where the list succeeded,
     `||` and `else` from those where it failed, and `exit` leaves none (Q466).
-    ``events`` is what `split_groups` records, and ``moves`` holds a pair per
-    group for what the walk saw it do: a function from a state to the one its
-    words leave, and what `apply_cd` takes, each None where it does not apply.
+    ``events`` is what `split_groups` records, and ``moves`` holds three
+    things per group: a function from a state to the one its words leave, and
+    what `apply_cd` takes, each None where it does not apply.
+    The third is the command it ran, behind its wrappers and with the names the
+    hook knows filled in, or None; it opens with '' behind a program of its own.
     `follow` returns the states each group may start in, then those the string
-    may end in.
+    may end in. A state is dropped only where bash cannot be in it, so a status
+    counts as known only for the few commands `ran` names. ``whole`` says the
+    string is all its shell runs, so `set -e` in it ends that shell; a body's
+    caller may be one bash ignores it in, such as an `if`.
     """
 
-    def __init__(self, events, groups, scopes, moves):
-        self.events, self.moves = events, moves
+    def __init__(self, events, groups, scopes, moves, whole=False):
+        self.events, self.moves, self.whole = events, moves, whole
         self.groups, self.scopes = groups, scopes
 
     def follow(self, cwd, unknown):
-        if not any(fun or cd for fun, cd in self.moves):
-            return [{(os.path.realpath(cwd), unknown)}] * (len(self.groups) + 1)
+        if not any(fun or cd for fun, cd, _ in self.moves):
+            return [{(cached_realpath(cwd), unknown)}] * (len(self.groups) + 1)
         # A loop whose next pass may start somewhere the first did not is
         # followed again from an unknown cwd, which can do the same to one in
         # it. Past a few rounds every loop is.
@@ -6034,11 +6054,11 @@ class PossibleCwds:
         return self.once(cwd, unknown, None)[0]
 
     def once(self, cwd, unknown, lost):
-        self.frames, self.closed, self.last = [], None, None
-        self.named, self.errexit = set(), False
+        self.frames, self.closed, self.last, self.base = [], None, None, cwd
+        self.named, self.errexit, self.testing = {}, False, False
         self.lost, self.drifted = lost, set()
         self.skip_ok = self.skip_err = frozenset()
-        self.start({(os.path.realpath(cwd), unknown)})
+        self.start({(cached_realpath(cwd), unknown)})
         starts, at = [], 0
         for k in range(len(self.groups) + 1):
             while at < len(self.events) and self.events[at][0] <= k:
@@ -6061,7 +6081,8 @@ class PossibleCwds:
         if self.idle:
             return
         self.last = self.ok | self.skip_ok, self.err | self.skip_err
-        failed = self.skip_err if self.errexit else self.last[1]
+        failed = self.skip_err if self.errexit and not self.frames \
+            else self.last[1]
         self.skip_ok = self.skip_err = frozenset()
         self.start(self.last[0] | failed)
 
@@ -6135,58 +6156,107 @@ class PossibleCwds:
         elif word in ('fi', 'esac'):
             self.close(here | top['out'] | top['over'])
 
-    def ran(self, k, fun, cd):
+    def ran(self, k, fun, cd, argv):
         """Take group ``k``'s move, as in ``moves``."""
         g, redir = self.groups[k][:2]
-        own, states = self.scopes[k][1], self.ok | self.err
-        words = strip_env_prefix(strip_sh_keywords(g))
-        lead, name = g[:len(g) - len(words)], words[0] if words else ''
-        if not words and not redir and all(is_reserved_word(t) for t in g):
+        (shells, own), states = self.scopes[k], self.ok | self.err
+        lead = g[:len(g) - len(strip_env_prefix(strip_sh_keywords(g)))]
+        if len(lead) == len(g) and not redir \
+                and all(is_reserved_word(t) for t in g):
             return                                # only a `then` or a `}`
         if fun is not None:
             states = {fun(*st) for st in states}
+        name, words = (argv or [''])[0], (argv or [''])[1:]
+        sure = all(t.startswith('/dev/') for t in redir)
+        loops = [f for f in self.frames
+                 if COMPOUND_CLOSERS.get(f['word']) == 'done'
+                 and self.scopes[f['first']][0] == shells]
+        self.testing = self.testing or '[[' in lead
         ok = err = states
         if own is None:
             ok = err = {(cwd, True) for cwd, _ in states}
-        elif not own:
+        elif not own or self.testing:
             pass
         elif cd is not None:
             to = {st: apply_cd(*cd, *st) for st in states}
             ok = to.values()
-            err = () if not self.named.isdisjoint(words[1:]) else {
-                st for st, (cwd, unknown) in to.items()
-                if unknown or not os.path.isdir(cwd)}
+            sure = sure and len([w for w in words if w[:1] != '-']) < 2
+            err = {st for st, (cwd, unknown) in to.items()
+                   if not sure or unknown or not self.there(cd[1], cwd)}
+        elif not sure:
+            pass
+        # `exec {fd}>f` and `exec $EMPTY` run nothing.
+        elif name == 'exit' or g[len(lead):][:1] == ['exec'] \
+                and g[len(lead) + 1:] and g[len(lead) + 1][:1] not in '-{$':
+            ok = err = ()
         elif always_succeeds(self.groups[k]) or name in ('true', ':'):
             err = ()
         elif name == 'false':
             ok = ()
-        elif name in ('exit', 'return') or name == 'exec' and len(words) > 1:
+        elif name == 'return' and any(isinstance(sh, tuple) for sh in shells):
             ok = err = ()
-        elif name in ('break', 'continue'):
-            for frame in reversed(self.frames):
-                if len(self.scopes[frame['first']][0]) < len(self.scopes[k][0]):
-                    break                         # it only ends this subshell
-                if COMPOUND_CLOSERS.get(frame['word']) == 'done':
-                    frame['out' if name == 'break' else 'again'] |= states
-                    if len(words) == 1:
-                        break
+        elif name in ('break', 'continue') and loops:
+            for loop in loops if words else loops[-1:]:
+                loop['out' if name == 'break' else 'again'] |= states
             ok = err = ()
-        elif name == 'set' and not self.frames:
-            for w in words[1:]:
-                if w == 'errexit' or re.match(r'[-+][a-z]*e', w):
-                    self.errexit = w[0] != '+' and '+o' not in words
+        elif name == 'set' and self.whole and not self.frames \
+                and not self.skip_ok and not self.skip_err:
+            self.errexit |= words[:2] == ['-o', 'errexit'] or bool(
+                words and re.match(r'-[a-z]*e', words[0]))
+        if name in ('eval', 'source', '.', 'shopt') \
+                or name == 'set' and any(w[:1] in '+$' for w in words):
+            self.errexit = False                  # as far as this can tell
+        self.testing = self.testing and ']]' not in g
         if '!' in lead:
-            ok, err = (err, ok) if '{' not in lead else (states, states)
+            if '{' in lead:
+                ok = err = states
+            elif lead.count('!') % 2:
+                ok, err = err, ok
+            if self.errexit:                      # which `!` is exempt from
+                self.skip_err |= frozenset(err)
         self.start(ok)
         good = self.ok
         self.start(err)
         self.ok, self.idle = good, False
-        if cd is None and name not in ('test', '['):
-            # It may create a directory it names, or one on the way to it.
-            for w in g:
-                while w and w not in self.named:
-                    self.named.add(w)
-                    w = w.rpartition('/')[0]
+        prog = os.path.basename(name or ''.join(words[:1]))
+        if '[[' not in lead and prog not in READING_CMDS:
+            self.name(prog, words or g)
+
+    def name(self, cmd, words):
+        """Record what ``cmd`` may have made, or removed, of the paths it names.
+        One it makes may bring the directories above it."""
+        paths = [self.path(w) for w in words]
+        gone = paths if cmd in ('rm', 'rmdir') else paths[:-1] \
+            if cmd == 'mv' else ()
+        for p in gone:
+            self.named = {q: made for q, made in self.named.items()
+                          if not q.startswith(p + os.sep)}
+            self.named[p] = False
+        for p in paths:
+            for q in () if p in gone else self.above(p):
+                if self.named.get(q):
+                    break
+                self.named[q] = True
+
+    def path(self, word):
+        """``word`` as one spelling, taken from where the string starts."""
+        return os.path.normpath(os.path.join(self.base, word))
+
+    @staticmethod
+    def above(path):
+        """``path`` and each directory it is in."""
+        yield path
+        while os.path.dirname(path) != path:
+            path = os.path.dirname(path)
+            yield path
+
+    def there(self, arg, cwd):
+        """Whether a `cd` to ``arg`` finds a directory, which is ``cwd``."""
+        path = self.path(arg or '.')
+        if self.named.get(path):
+            return True
+        return not any(self.named.get(q) is False for q in self.above(path)) \
+            and os.path.isdir(cwd)
 
 
 class ListOperands:
@@ -6348,9 +6418,10 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
             if top[4] == 0 or (t == 'in' and is_reserved_word(t)):
                 top[4] += 1
             pdepth, pstarted = 0, False
-        if (t == '(' and tokens[i + 1:i + 2] == [')'] and len(cur) == 1
-                and not (cur_redir or cur_hs) and not is_reserved_word(cur[0])
-                and not re.search(r'[=$`(]', cur[0])):
+        if (t == '(' and tokens[i + 1:i + 2] == [')']
+                and len(strip_sh_keywords(cur)) == 1
+                and not (cur_redir or cur_hs)
+                and not re.search(r'[=$`(]', cur[-1])):
             fn = cur.pop()                        # `f ()` heads a definition
             i += 2; cmd_pos = True; continue
         if is_operator(t, SEPARATORS):
@@ -6584,6 +6655,7 @@ def analyze_command(cmd, ctx, base_cwd, depth=0, suppressed=None):
       ``pkill`` rule, and is what keeps the bare-word pattern of a
       ``grep -v grep`` stage from denying an otherwise anchored pipeline.
     """
+    cached_realpath.cache_clear()
     scripts = ScriptWrites()
     offenders, guarded, kf = _analyze_command(cmd, ctx, base_cwd, depth,
                                               scripts=scripts)
@@ -6785,7 +6857,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         the contents of what it points at (see ENTRY_OPERANDS), and resolves it
         with :func:`entry_realpath` so its final component isn't followed.
         """
-        realpath = entry_realpath if entry else os.path.realpath
+        realpath = entry_realpath if entry else cached_realpath
         if not f or f == '-' or f.startswith('-'):
             return ('skip', None)
         if is_allowed_device(f):
@@ -7049,7 +7121,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     saved_shells, left_unknown, restore = [], False, None
     passes, ended = LoopPasses(loops, groups, scopes, moves, lastpipe), set()
     # How each group moved the cwd, as `PossibleCwds` takes it.
-    fun, cd, steps = None, None, []
+    fun, cd, argv, steps = None, None, None, []
 
     # The operands by where they start and end, what each name held before each
     # one still open, how each list whose last operand did not run stands, the
@@ -7105,8 +7177,8 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     for k, ((g, g_redir, persists, pipe, _nhd), (shells, own)) in enumerate(
             zip(groups, scopes)):
         if k:
-            steps.append((fun, cd))
-        fun, cd = None, None
+            steps.append((fun, cd, argv))
+        fun, cd, argv = None, None, None
         if not place:
             cwds.append([])
         note_unsure()
@@ -7149,7 +7221,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
             k, group_cwd, group_cwd_unknown or passes.runs_on(k, ended),
             lambda ws: [substitute_vars(t, varmap) for t in ws], cd_funcs, ended)
         if not place:
-            cwds[k] = [(os.path.realpath(group_cwd), group_cwd_unknown)]
+            cwds[k] = [(cached_realpath(group_cwd), group_cwd_unknown)]
         else:
             group_cwd, group_cwd_unknown = \
                 cwds[k][place if place < len(cwds[k]) else 0]
@@ -7266,6 +7338,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         # group's alone; a redirect above already resolved against the shell's.
         raw_g, wrap = g, peel_wrappers(g)
         g = wrap.argv
+        argv = [''] * bool(wrap.external) + list(g)
         cmd_cwd, cmd_cwd_unknown = group_cwd, group_cwd_unknown
         dirs = [(cmd_cwd, cmd_cwd_unknown)]
         for d in wrap.chdirs:
@@ -7629,8 +7702,8 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         patterns.append((UNREADABLE_PATTERN, False))
 
     if groups and not place:
-        steps.append((fun, cd))
-        starts = PossibleCwds(events, groups, scopes, steps).follow(
+        steps.append((fun, cd, argv))
+        starts = PossibleCwds(events, groups, scopes, steps, not depth).follow(
             base_cwd, base_cwd_unknown)
         for states, start in zip(cwds, starts):
             if states and not states[0][1]:
