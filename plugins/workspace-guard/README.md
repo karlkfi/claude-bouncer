@@ -128,6 +128,9 @@ In `auto` and `bypassPermissions` each of those cells is a defer.
 | `d=sub; cd $d && cat x.txt`          | allow    |
 | `for i in 1 2; do cat x; cd sub; cat y; cd ..; done` | allow |
 | `for i in 1 2; do cat x; cd ..; done` (the second pass reads `../x`) | **deny** |
+| `test -d x && cd sub; cat ../x` · `if test -d x; then cd sub; fi; cat ../x` (the `cd` may not run) | **ask** |
+| `cd nosuch; cd ..; cat x` (a `cd` to no directory fails) | **ask** |
+| `cd nosuch \|\| exit 1; cat ../x`    | allow    |
 | `cp x "$(git rev-parse --show-toplevel)/backup/"` | allow |
 | `cat "$(pwd)/notes.md"`              | allow    |
 | `grep secret /etc/passwd`            | **ask**  |
@@ -719,6 +722,17 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
    A pass that comes back (`do cd sub; cat x; cd ..; done`), or that ends on an absolute `cd` to where it started, is followed as usual.
    A `break`, a `continue` or a `while` condition can end the loop partway through a pass, so where one of those can leave it in another directory, the cwd after the `done` is unknown too: `for i in 1 2; do cd ..; test -e x && break; cd proj; done; cat x` denies.
    Passes are not counted, so a loop over one word is treated like any other.
+
+   A `cd` may also not run, or fail, so the commands after it are judged from every directory the shell may be in: `test -d x && cd sub; cat ../x` prompts, because without the `cd` it reads above the project.
+   That covers a `cd` behind `&&` or `||` and one in an `if`, `case` or loop body, and follows what ends a path, so `cd sub || exit 1` leaves only `sub`.
+   A `cd` may fail where its target is not a directory when the hook runs, unless an earlier command in the string may have made it, as in `mkdir -p build; cd build`.
+   Any command that names the directory counts, bar those that only read, such as `ls` and `grep`.
+   One that `rm`, `rmdir` or `mv` took away earlier in the string may fail too.
+   `set -e` is not taken to end the string at a failed `cd`: Claude Code runs the command in an `eval` ahead of `&&`, where bash ignores it.
+   Each further directory costs one more reading, from the same limit the assignments in step 4 have.
+   Past it, or past 8 directories, a relative path after such a `cd` denies.
+   So does one after a `cd` to a path longer than 4,096 characters, which would take too long to resolve.
+
    Two pure, deterministic command substitutions are also recognised as `cd`/`pushd` targets and resolved from the tracked cwd instead of dropping tracking: `$(git rev-parse --show-toplevel)` (computed by walking up to the nearest `.git` entry — git is never executed) and `$(pwd)` (the identity).
    The whitelist is closed and matched on the exact whitespace-normalized token — there is no general `$( )` evaluation. When the new cwd can't be resolved at hook time — bare `cd`, `cd -`, `cd $HOME`, `popd`, any other substitution, or a relative target once the cwd is already unknown — later relative paths short-circuit to `deny`, naming the literal-target rewrite (the hook couldn't read the `cd`, and neither could you).
 7. **Check and stage** `ln`.
@@ -1273,7 +1287,7 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
   Globstar is off by default in bash; with it on, prefer an explicit pattern over `**` in a loop list.
 - A nested loop's list may be built from the outer loop's variable (`for d in docs/*; do for f in "$d"/*.md`), and the inner variable binds the cross product. A candidate set larger than 256 values poisons the variable instead, so a loop over very long literal lists keeps today's prompt. The same 256 cap applies to a file argument that names several loop variables at once: under three nested loops of 256 literals, `cat $a/$b/$c` stands for 16.7 million paths, so it keeps the runtime-expanded `deny` rather than being enumerated.
   Enumerating it ran the hook past two minutes — and because Claude Code treats a failed `PreToolUse` hook as a non-blocking error, a guard that never answers enforces nothing at all.
-- **Following a `cd` through control flow is approximate, and it can miss.** Among the shapes measured to read outside with no prompt: a `cd` that a false `&&`, `if` or `case` skips, which is followed as though it ran; a function called from a directory other than the one it was defined in; and a `break` or `continue` reached through a variable, a substitution or a function.
+- **Following a `cd` through control flow is approximate, and it can miss.** Among the shapes measured to read outside with no prompt: a `cd` that fails although its directory is there, as where permissions refuse it, or although an earlier command named it; a directory removed through a glob or braces, or removed before a nested command string (`bash -c`, `eval`, `$(…)`) whose own `cd` needs it; a function or a `shopt` that changes what `cd`, `true` or `exec` does; a function called from a directory other than the one it was defined in; and a `break` or `continue` reached through a variable, a substitution or a function.
   A `Set-Location` late in a PowerShell loop body is not applied to the next pass either.
   Other shapes may exist, so treat the tracking as a guardrail and not as a proof.
 - Command substitutions nested more than 25 deep stop being recursed into, for the same reason the loop cap exists: unbounded recursion exhausts the interpreter stack, and a hook that dies mid-decision is one Claude Code treats as a non-blocking error — enforcing nothing.
