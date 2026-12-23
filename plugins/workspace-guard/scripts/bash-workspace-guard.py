@@ -5971,8 +5971,9 @@ MAX_CWD_CHARS = 4096
 # Commands that create no directory they name.
 READING_CMDS = frozenset((
     'test', '[', 'ls', 'cat', 'head', 'tail', 'echo', 'printf', 'grep', 'rg',
-    'find', 'stat', 'file', 'wc', 'du', 'diff', 'readlink', 'realpath',
-    'command', 'type', 'which', 'cd', 'pushd', 'popd'))
+    'find', 'stat', 'file', 'wc', 'du', 'diff', 'readlink', 'realpath', 'sed',
+    'awk', 'jq', 'sort', 'command', 'type', 'which', 'true', 'false', ':', 'cd',
+    'pushd', 'popd'))
 
 
 class ListReading:
@@ -6030,13 +6031,13 @@ class PossibleCwds:
     hook knows filled in, or None; it opens with '' behind a program of its own.
     `follow` returns the states each group may start in, then those the string
     may end in. A state is dropped only where bash cannot be in it, so a status
-    counts as known only for the few commands `ran` names. ``whole`` says the
-    string is all its shell runs, so `set -e` in it ends that shell; a body's
-    caller may be one bash ignores it in, such as an `if`.
+    counts as known only for the few commands `ran` names. `set -e` ends no
+    path: Claude Code runs the string in an `eval` ahead of `&&`, where bash
+    ignores it.
     """
 
-    def __init__(self, events, groups, scopes, moves, whole=False):
-        self.events, self.moves, self.whole = events, moves, whole
+    def __init__(self, events, groups, scopes, moves):
+        self.events, self.moves = events, moves
         self.groups, self.scopes = groups, scopes
 
     def follow(self, cwd, unknown):
@@ -6054,8 +6055,8 @@ class PossibleCwds:
         return self.once(cwd, unknown, None)[0]
 
     def once(self, cwd, unknown, lost):
-        self.frames, self.closed, self.last, self.base = [], None, None, cwd
-        self.named, self.errexit, self.testing = {}, False, False
+        self.frames, self.closed, self.last = [], None, None
+        self.named, self.testing = {}, False
         self.lost, self.drifted = lost, set()
         self.skip_ok = self.skip_err = frozenset()
         self.start({(cached_realpath(cwd), unknown)})
@@ -6081,10 +6082,8 @@ class PossibleCwds:
         if self.idle:
             return
         self.last = self.ok | self.skip_ok, self.err | self.skip_err
-        failed = self.skip_err if self.errexit and not self.frames \
-            else self.last[1]
         self.skip_ok = self.skip_err = frozenset()
-        self.start(self.last[0] | failed)
+        self.start(self.last[0] | self.last[1])
 
     def open(self, word, k):
         enter = self.ok | self.err
@@ -6183,7 +6182,7 @@ class PossibleCwds:
             ok = to.values()
             sure = sure and len([w for w in words if w[:1] != '-']) < 2
             err = {st for st, (cwd, unknown) in to.items()
-                   if not sure or unknown or not self.there(cd[1], cwd)}
+                   if not sure or unknown or not self.there(st[0], cd[1], cwd)}
         elif not sure:
             pass
         # `exec {fd}>f` and `exec $EMPTY` run nothing.
@@ -6200,32 +6199,25 @@ class PossibleCwds:
             for loop in loops if words else loops[-1:]:
                 loop['out' if name == 'break' else 'again'] |= states
             ok = err = ()
-        elif name == 'set' and self.whole and not self.frames \
-                and not self.skip_ok and not self.skip_err:
-            self.errexit |= words[:2] == ['-o', 'errexit'] or bool(
-                words and re.match(r'-[a-z]*e', words[0]))
-        if name in ('eval', 'source', '.', 'shopt') \
-                or name == 'set' and any(w[:1] in '+$' for w in words):
-            self.errexit = False                  # as far as this can tell
         if '!' in lead:
-            if '{' in lead:
-                ok = err = states
+            if '{' in lead:                       # it may negate the whole group
+                ok = err = {*ok, *err}
             elif lead.count('!') % 2:
                 ok, err = err, ok
-            if self.errexit:                      # which `!` is exempt from
-                self.skip_err |= frozenset(err)
         self.start(ok)
         good = self.ok
         self.start(err)
         self.ok, self.idle = good, False
         prog = os.path.basename(name or ''.join(words[:1]))
         if not testing and prog not in READING_CMDS:
-            self.name(prog, words or g)
+            for cwd in {cwd for cwd, _ in states}:
+                self.name(prog, words or g, cwd)
 
-    def name(self, cmd, words):
-        """Record what ``cmd`` may have made, or removed, of the paths it names.
-        One it makes may bring the directories above it."""
-        paths = [self.path(w) for w in words]
+    def name(self, cmd, words, cwd):
+        """Record what ``cmd``, run in ``cwd``, may have made or removed of the
+        paths it names. One it makes may bring the directories above it, though
+        not ``cwd``, which may be where a `cd` that failed would have gone."""
+        paths = [os.path.normpath(os.path.join(cwd, w)) for w in words]
         gone = paths if cmd in ('rm', 'rmdir') else paths[:-1] \
             if cmd == 'mv' else ()
         for p in gone:
@@ -6234,13 +6226,9 @@ class PossibleCwds:
             self.named[p] = False
         for p in paths:
             for q in () if p in gone else self.above(p):
-                if self.named.get(q):
+                if q == cwd or self.named.get(q):
                     break
                 self.named[q] = True
-
-    def path(self, word):
-        """``word`` as one spelling, taken from where the string starts."""
-        return os.path.normpath(os.path.join(self.base, word))
 
     @staticmethod
     def above(path):
@@ -6250,13 +6238,13 @@ class PossibleCwds:
             path = os.path.dirname(path)
             yield path
 
-    def there(self, arg, cwd):
-        """Whether a `cd` to ``arg`` finds a directory, which is ``cwd``."""
-        path = self.path(arg or '.')
+    def there(self, cwd, arg, to):
+        """Whether a `cd` from ``cwd`` to ``arg`` finds a directory, ``to``."""
+        path = os.path.normpath(os.path.join(cwd, arg or '.'))
         if self.named.get(path):
             return True
         return not any(self.named.get(q) is False for q in self.above(path)) \
-            and os.path.isdir(cwd)
+            and os.path.isdir(to)
 
 
 class ListOperands:
@@ -7703,7 +7691,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
 
     if groups and not place:
         steps.append((fun, cd, argv))
-        starts = PossibleCwds(events, groups, scopes, steps, not depth).follow(
+        starts = PossibleCwds(events, groups, scopes, steps).follow(
             base_cwd, base_cwd_unknown)
         for states, start in zip(cwds, starts):
             if states and not states[0][1]:

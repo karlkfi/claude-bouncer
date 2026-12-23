@@ -6037,7 +6037,8 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
     """Q466: a `cd` a condition may skip, or that may fail, is judged both ways.
 
     Every shape was driven under bash 5.3.15, with what `test` looks for there
-    and not: one that asks reads outside in some run and one that allows in none.
+    and not, and as Claude Code runs it, in an `eval` ahead of `&&`: one that
+    asks reads outside in some run and one that allows in none.
     """
 
     def _all(self, want, cmds):
@@ -6074,8 +6075,7 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "cd nosuch && make; cd ..; cat x",
             "test -d nosuch; cd nosuch; cd ..; cat x",
             "cd nosuch || cat ../x",
-            "if ! cd nosuch; then cat ../x; fi",
-            "set -e; set +e; cd nosuch; cat ../x"))
+            "if ! cd nosuch; then cat ../x; fi"))
         # One that is there does not, nor does one the string may have made.
         self._all("allow", (
             "cd sub; cat ../in.txt",
@@ -6087,6 +6087,8 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "mkdir new; cd ./new; cat ../in.txt",
             "mkdir @/new; cd new; cat ../in.txt",
             "D=new; mkdir $D; cd new; cat ../in.txt",
+            "cd sub; mkdir new; cd new; cat ../../in.txt",
+            "mkdir sub/new; cd sub; cd new; cat ../../in.txt",
             "git worktree add \"$PWD/new\" && cd nosuch && cat ../in.txt"))
 
     def test_what_an_earlier_command_did_to_the_directory_counts(self):
@@ -6096,13 +6098,16 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "[[ -d nosuch ]]; cd nosuch; cd ..; cat x",
             "[[ -d sub && -d nosuch ]]; cd nosuch; cd ..; cat x",
             "cd nosuch | cat; cd nosuch; cat ../x",
+            "test -d nosuch && cd nosuch; make all; cd nosuch; cat ../x",
             "git diff -- in.txt; cd -- nosuch; cd ..; cat x",
             "cp -P in.txt b; cd -P nosuch; cd ..; cat x",
             "rm -rf sub; cd sub; cd ..; cat x",
             "rm -rf ./sub; cd @/sub; cd @; cd ..; cat x",
             "env rm -rf sub; cd sub; cd ..; cat x",
             "/bin/mv sub old; cd sub; cd ..; cat x",
-            "mkdir -p a/b; rm -rf a; cd a/b; cd ..; cat x"))
+            "mkdir -p a/b; rm -rf a; cd a/b; cd ..; cat x",
+            "mkdir -p sub/in; cd sub; rm -rf in; cd in; cd ..; cd ..; cat x",
+            "mkdir -p sub/in; rm -rf sub/in; cd sub; cd in; cd ../..; cat x"))
         self._all("allow", (
             "mv sub old; cd old; cat ../in.txt",
             "rm -rf sub; mkdir sub; cd sub; cat ../in.txt"))
@@ -6113,6 +6118,8 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "true > nosuch/f && cd sub; cd ..; cat x",
             "cd sub extra; cd ..; cat x",
             "! ! false && cd sub; cd ..; cat x",
+            "false && cd sub; { ! cd ..; }; cat x",
+            "false && cd sub; ! { cd .. || exit; }; cat x",
             "false && cd sub; cd ..; [[ -n a && false ]] && cat x",
             "false && cd sub; exec {fd}>/dev/null; cd ..; cat x",
             "false && cd sub; exec $Q; cd ..; cat x",
@@ -6129,23 +6136,14 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "f() { cd nosuch || return; cat ../in.txt; }",
             "exec true; false && cd sub; cd ..; cat x"))
 
-    def test_errexit_ends_only_what_bash_lets_it_end(self):
+    def test_errexit_ends_nothing(self):
+        # The string runs in an `eval` ahead of `&&`, where bash ignores it.
         self._all("ask", (
-            "set -e; { cd nosuch; cat ../x; } || true",
-            "set -e; (cd nosuch; cat ../x) || true",
-            "set -e; if cd nosuch; true; then cat ../x; fi",
-            "set -e; test -d x && cd sub; ! cd ..; cat x",
-            "eval 'set -e; cd nosuch; cat ../x' || true",
-            "test -d x && set -e; cd nosuch; cat ../x",
-            "set -- -e; cd nosuch; cat ../x",
-            "set -e; set +o errexit; cd nosuch; cat ../x",
-            "set -e; set -u +e; cd nosuch; cat ../x",
-            "set -e; test -d x && set +e; cd nosuch; cat ../x",
-            "set -e; f() { set +e; }; f; cd nosuch; cat ../x",
-            "set -e; shopt -uo errexit; cd nosuch; cat ../x"))
-        self._all("allow", (
-            "set -euo pipefail; cd nosuch; cat ../in.txt",
-            "set -e; set -u; cd nosuch; cat ../in.txt"))
+            "set -e; cd nosuch; cat ../x",
+            "set -euo pipefail; cd nosuch; cat ../x",
+            "set -o errexit; cd nosuch; cat ../x",
+            "set -e; cd nosuch; cd ..; cat x",
+            "eval 'set -e; cd nosuch; cat ../x' || true"))
 
     def test_a_path_the_shell_cannot_take_is_not_judged(self):
         self._all("allow", (
@@ -6153,8 +6151,6 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             "cd nosuch || exit 1; cat ../in.txt",
             "cd nosuch || { echo no; exit 1; }; cat ../in.txt",
             "if ! cd nosuch; then exit 1; fi; cat ../in.txt",
-            "set -e; cd nosuch; cat ../in.txt",
-            "set -o errexit; cd nosuch; cat ../in.txt",
             "D=1 && cd sub; cat ../in.txt",
             "true && cd sub; cat ../in.txt",
             "false || cd sub; cat ../in.txt",

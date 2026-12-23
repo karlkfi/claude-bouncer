@@ -728,7 +728,7 @@ Symlink staging (step 7) has no PowerShell equivalent yet.
    A `cd` may fail where its target is not a directory when the hook runs, unless an earlier command in the string may have made it, as in `mkdir -p build; cd build`.
    Any command that names the directory counts, bar those that only read, such as `ls` and `grep`.
    One that `rm`, `rmdir` or `mv` took away earlier in the string may fail too.
-   `set -e` is taken to end the string only where bash does not ignore it, so not in a group, an `if` or a string another command runs, such as an `eval`.
+   `set -e` is not taken to end the string at a failed `cd`: Claude Code runs the command in an `eval` ahead of `&&`, where bash ignores it.
    Each further directory costs one more reading, from the same limit the assignments in step 4 have.
    Past it, or past 8 directories, a relative path after such a `cd` denies.
    So does one after a `cd` to a path longer than 4,096 characters, which would take too long to resolve.
@@ -1287,7 +1287,7 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
   Globstar is off by default in bash; with it on, prefer an explicit pattern over `**` in a loop list.
 - A nested loop's list may be built from the outer loop's variable (`for d in docs/*; do for f in "$d"/*.md`), and the inner variable binds the cross product. A candidate set larger than 256 values poisons the variable instead, so a loop over very long literal lists keeps today's prompt. The same 256 cap applies to a file argument that names several loop variables at once: under three nested loops of 256 literals, `cat $a/$b/$c` stands for 16.7 million paths, so it keeps the runtime-expanded `deny` rather than being enumerated.
   Enumerating it ran the hook past two minutes — and because Claude Code treats a failed `PreToolUse` hook as a non-blocking error, a guard that never answers enforces nothing at all.
-- **Following a `cd` through control flow is approximate, and it can miss.** Among the shapes measured to read outside with no prompt: a `cd` that fails although its directory is there, as where permissions refuse it, or although an earlier command named it; a directory removed by a glob, or removed before a `bash -c` whose own `cd` needs it; a function or a `shopt` that changes what `true` or `exec` does; a function called from a directory other than the one it was defined in; and a `break` or `continue` reached through a variable, a substitution or a function.
+- **Following a `cd` through control flow is approximate, and it can miss.** Among the shapes measured to read outside with no prompt: a `cd` that fails although its directory is there, as where permissions refuse it, or although an earlier command named it; a directory removed through a glob or braces, or removed before a nested command string (`bash -c`, `eval`, `$(…)`) whose own `cd` needs it; a function or a `shopt` that changes what `cd`, `true` or `exec` does; a function called from a directory other than the one it was defined in; and a `break` or `continue` reached through a variable, a substitution or a function.
   A `Set-Location` late in a PowerShell loop body is not applied to the next pass either.
   Other shapes may exist, so treat the tracking as a guardrail and not as a proof.
 - Command substitutions nested more than 25 deep stop being recursed into, for the same reason the loop cap exists: unbounded recursion exhausts the interpreter stack, and a hook that dies mid-decision is one Claude Code treats as a non-blocking error — enforcing nothing.
