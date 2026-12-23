@@ -6033,6 +6033,145 @@ class ListAssignmentTests(OutsideParentFixture, unittest.TestCase):
             "D=./a; test -d x && D=./b && cat \"$D/x\""))
 
 
+class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
+    """Q466: a `cd` a condition may skip, or that may fail, is judged both ways.
+
+    Every shape was driven under bash 5.3.15, with what `test` looks for there
+    and not: one that asks reads outside in some run and one that allows in none.
+    """
+
+    def _all(self, want, cmds):
+        root = sh(self.workspace)
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, self._decision(cmd.replace("@", root)))
+
+    def test_a_cd_that_may_not_run_is_judged_both_ways(self):
+        self._all("ask", (
+            "false && cd sub; cd ..; cat x",
+            "true || cd sub; cd ..; cat x",
+            "true || cd sub && true; cd ..; cat x",
+            "test -d x && cd sub; cat ../x",
+            "test -d x && { true; cd sub; }; cat ../x",
+            "(false && cd sub; cd ..; cat x)",
+            "if false; then cd sub; else cd ..; fi; cat x",
+            "if false; then cd sub; elif true; then cd ..; fi; cat x",
+            "if test -d x; then cd sub; fi; cat ../x",
+            "if test -d x\nthen\ncd sub\nfi\ncat ../x",
+            "case y in x) cd sub;; y) cd ..;; esac; cat x",
+            "case y in x) cd sub;; esac; cat ../x",
+            "case y in '*') cd sub;; esac; cat ../x",
+            "case b in a) cd sub;; b) cd ..;& c) cat x;; esac",
+            "if test -d x; then cd ..; else cd @; fi; cat x",
+            "until cd .. && false && cd @; do cat x; break; done",
+            "false && cd sub; cd ..; exit | true; cat x"))
+        self._all("deny", (
+            "shopt -s lastpipe; true | cd ..; test -d x && cd @; cat x",))
+
+    def test_a_cd_to_no_directory_may_fail(self):
+        self._all("ask", (
+            "cd nosuch; cd ..; cat x",
+            "cd nosuch && make; cd ..; cat x",
+            "test -d nosuch; cd nosuch; cd ..; cat x",
+            "cd nosuch || cat ../x",
+            "if ! cd nosuch; then cat ../x; fi",
+            "set -e; set +e; cd nosuch; cat ../x"))
+        # One that is there does not, nor does one the string may have made.
+        self._all("allow", (
+            "cd sub; cat ../in.txt",
+            "cd sub && make; cat ../in.txt",
+            "cd sub && make; cd ..; cat in.txt",
+            "mkdir -p new; cd new; cat ../in.txt",
+            "mkdir -p new/er; cd new; cat ../in.txt",
+            "git worktree add \"$PWD/new\" && cd nosuch && cat ../in.txt"))
+
+    def test_a_path_the_shell_cannot_take_is_not_judged(self):
+        self._all("allow", (
+            "cd sub && make; cat in.txt",
+            "cd nosuch || exit 1; cat ../in.txt",
+            "cd nosuch || { echo no; exit 1; }; cat ../in.txt",
+            "if ! cd nosuch; then exit 1; fi; cat ../in.txt",
+            "set -e; cd nosuch; cat ../in.txt",
+            "set -o errexit; cd nosuch; cat ../in.txt",
+            "D=1 && cd sub; cat ../in.txt",
+            "true && cd sub; cat ../in.txt",
+            "false || cd sub; cat ../in.txt",
+            "if test -d x; then cd sub; else cd sub; fi; cat ../in.txt",
+            "if test -d x; then cd sub; else exit; fi; cat ../in.txt",
+            "case $Q in x) cd sub;; *) cd sub;; esac; cat ../in.txt",
+            "case $Q in x) cd sub;; y|*) exit;; esac; cat ../in.txt",
+            "for i in 1 2; do test -d x && break; true; done; cat in.txt",
+            "(test -d x && cd ..); cat in.txt",
+            "{ test -d x && cd ..; } | cat; cat in.txt",
+            "f() { test -d x && cd sub; }; cat in.txt"))
+
+    def test_a_loop_whose_next_pass_may_start_elsewhere_is_unknown(self):
+        self._all("deny", (
+            "for i in 1 2; do cat x; if [ $i = 2 ]; then cd sub; else cd ..; fi;"
+            " done",
+            "for i in 1 2 3; do cat x; test $i = 1 && cd sub; cd ..; done",
+            "for i in 1 2; do cat x; test $i = 1 && cd .. && continue; cd @;"
+            " done",
+            "for i in 1 2; do cat x; false && cd sub; cd ..; test $i = 1 && continue;"
+            " cd @; done",
+            "for i in 1; do false && cd sub; cd ..; continue; done; cat x",
+            "for i in 1 2; do for j in 1; do cat x; done; test $i = 1 && cd ..;"
+            " done"))
+        self._all("allow", (
+            "for i in 1 2; do cat in.txt; (cd sub; continue); done",
+            "for i in 1 2; do test -d x && cd sub; cd @; cat in.txt; done",
+            # A loop that cannot drift is not lost because another one is.
+            "for i in 1 2; do test $i = 1 && cd sub; done; cd @;"
+            " for i in 1 2; do cat in.txt; done"))
+
+    def test_every_body_the_string_holds_is_judged_both_ways(self):
+        for body in ("echo \"$(cat x)\"", "echo \"`cat x`\"", "bash -c 'cat x'",
+                     "eval 'cat x'", "cat <<E\n$(cat x)\nE",
+                     "find . -exec sh -c 'cat x' \\;", "echo ${ cat x; }"):
+            self._all("ask", ("false && cd sub; cd ..; " + body,))
+        self._all("ask", (
+            "bash -c 'false && cd sub; cd ..; cat x'",
+            "echo \"$(false && cd sub; cd ..; cat x)\""))
+        # Where a funsub leaves the shell is one answer, so two are none.
+        self._all("deny", ("echo ${ test -d x && cd sub; }; cat in.txt",
+                           "false && cd sub; echo ${ cd ..; }; cat x"))
+
+    def test_the_other_readings_vouch_for_nothing(self):
+        for cmd in ("test -d x && cd sub; make", "cd nosuch; ./run.sh"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self._decision(cmd))
+
+    def test_the_directories_followed_are_bounded(self):
+        for i in range(guard.MAX_CWDS):
+            os.mkdir(os.path.join(self.workspace, "d%d" % i))
+
+        def choices(n):
+            return "".join("test -d x && cd @/d%d; " % i for i in range(n))
+        self._all("allow", (choices(guard.MAX_CWDS - 1) + "cat x",))
+        self._all("deny", (choices(guard.MAX_CWDS) + "cat x",))
+        # A choice of value takes from the same limit. Past it no other cwd is
+        # followed, and the one main took still asks.
+        spent = "k=1; " + "".join("test -d x && k=%d; " % i for i in range(5))
+        self._all("deny", (spent + "test -d x && cd sub; cat x",))
+        self._all("ask", (spent + "cd ..; cat x",))
+        self._all("deny", ("test -d x && cd sub; cat x; echo \"$(cat x)\" #"
+                           + "x" * guard.MAX_LIST_TEXT,))
+
+    def test_nesting_does_not_double_the_work(self):
+        def work(name, opener, body, closer, n):
+            cmd = opener * n + body + closer * n + "; cat in.txt"
+            ctx = guard.build_context({"cwd": self.workspace}, cmd)
+            with mock.patch.object(guard, name,
+                                   side_effect=getattr(guard, name)) as calls:
+                guard.analyze_command(cmd, ctx, self.workspace)
+            return calls.call_count
+        for shape in (("funsub_cwd", "echo ${ ", "cd sub", "; }"),
+                      ("_analyze_reading", "test -d x && cd sub; echo $(",
+                       "cat in.txt", ")")):
+            with self.subTest(shape=shape):
+                self.assertLess(work(*shape, 9), 3 * work(*shape, 6))
+
+
 class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
     """Q447: a `cd` below a read in a loop body moves the read on the next pass.
 
@@ -6238,6 +6377,7 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
         def nested(n):
             return ("for i in 1 2; do cd sub; " * n + "cat in.txt; "
                     + "cd ..; done; " * n)
+        os.makedirs(os.path.join(self.workspace, *["sub"] * 20))
         self.assertEqual("allow", self._decision(nested(20)))
         self.assertEqual("deny", self._decision(
             nested(guard.MAX_LOOP_NESTING + 10)))
@@ -6650,7 +6790,7 @@ class CasePatternCdTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual(want, self._decision(cmd % self.TARGET))
 
     def test_a_cd_in_a_clause_still_moves_the_cwd(self):
-        for cmd in ("case x in x) cd sub;; esac; cat ../in.txt",
+        for cmd in ("case x in *) cd sub;; esac; cat ../in.txt",
                     "(case x in x) cd sub; cat ../in.txt;; esac)"):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
