@@ -6131,6 +6131,9 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             # A definition runs none of its body.
             "{ f() { exit 1; }; true; }; false && cd sub; cd ..; cat x",
             "if true; then f() { exit; }; fi; false && cd sub; cd ..; cat x"))
+        self._all("deny", (
+            "if true; then cd() { :; }; fi; cd sub; cat ../x",
+            "{ pushd() { :; }; }; pushd sub; cat ../x"))
         self._all("allow", (
             "cd sub 2>/dev/null; cat ../in.txt",
             "f() { cd nosuch || return; cat ../in.txt; }",

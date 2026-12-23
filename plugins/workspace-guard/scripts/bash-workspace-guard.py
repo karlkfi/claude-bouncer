@@ -6408,6 +6408,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
             pdepth, pstarted = 0, False
         if (t == '(' and tokens[i + 1:i + 2] == [')']
                 and len(strip_sh_keywords(cur)) == 1
+                # Behind a keyword, a new `cd` still loses the directory.
+                and (len(cur) == 1 or cur[-1] not in ('cd', 'pushd', 'popd'))
                 and not (cur_redir or cur_hs)
                 and not re.search(r'[=$`(]', cur[-1])):
             fn = cur.pop()                        # `f ()` heads a definition
