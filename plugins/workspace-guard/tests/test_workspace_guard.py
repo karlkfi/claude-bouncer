@@ -6094,6 +6094,7 @@ class SkippedCdTests(OutsideParentFixture, unittest.TestCase):
             # Reading it, or sharing an option with the `cd`, makes nothing.
             "ls nosuch; cd nosuch; cd ..; cat x",
             "[[ -d nosuch ]]; cd nosuch; cd ..; cat x",
+            "[[ -d sub && -d nosuch ]]; cd nosuch; cd ..; cat x",
             "cd nosuch | cat; cd nosuch; cat ../x",
             "git diff -- in.txt; cd -- nosuch; cd ..; cat x",
             "cp -P in.txt b; cd -P nosuch; cd ..; cat x",

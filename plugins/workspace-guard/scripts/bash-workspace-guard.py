@@ -6171,11 +6171,12 @@ class PossibleCwds:
         loops = [f for f in self.frames
                  if COMPOUND_CLOSERS.get(f['word']) == 'done'
                  and self.scopes[f['first']][0] == shells]
-        self.testing = self.testing or '[[' in lead
+        testing = self.testing or '[[' in lead
+        self.testing = testing and ']]' not in g
         ok = err = states
         if own is None:
             ok = err = {(cwd, True) for cwd, _ in states}
-        elif not own or self.testing:
+        elif not own or testing:
             pass
         elif cd is not None:
             to = {st: apply_cd(*cd, *st) for st in states}
@@ -6206,7 +6207,6 @@ class PossibleCwds:
         if name in ('eval', 'source', '.', 'shopt') \
                 or name == 'set' and any(w[:1] in '+$' for w in words):
             self.errexit = False                  # as far as this can tell
-        self.testing = self.testing and ']]' not in g
         if '!' in lead:
             if '{' in lead:
                 ok = err = states
@@ -6219,7 +6219,7 @@ class PossibleCwds:
         self.start(err)
         self.ok, self.idle = good, False
         prog = os.path.basename(name or ''.join(words[:1]))
-        if '[[' not in lead and prog not in READING_CMDS:
+        if not testing and prog not in READING_CMDS:
             self.name(prog, words or g)
 
     def name(self, cmd, words):
