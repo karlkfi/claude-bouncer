@@ -5260,14 +5260,16 @@ def apply_cd(kind, arg, cwd, unknown):
 def all_substitutions(text):
     """Each outermost command or process substitution in ``text``, in order, as
     ``(body, span)``. bash runs a `<(…)` body as surely as a `$(…)` one (Q276).
-    A `$(…)` inside a `<(…)` belongs to that body, and is dropped here so the
-    two spans never overlap; the recursion finds it there."""
-    ps, cs = [], []
+    A `$(…)` inside a `<(…)` belongs to that body, and is hidden here so the
+    two spans never overlap; the recursion finds it there. So is a quote in a
+    heredoc there, which the second scan would read as syntax."""
+    ps, cs, rest, last = [], [], [], 0
     procs = list(zip(process_substitutions(text, spans=ps), ps))
-    cmds = [(b, (s, e)) for b, (s, e) in
-            zip(command_substitutions(text, spans=cs), cs)
-            if not any(ps_ <= s < pe for _, (ps_, pe) in procs)]
-    return sorted(procs + cmds, key=lambda pair: pair[1][0])
+    for start, end in ps:
+        rest += (text[last:start], '_' * (end - start))
+        last = end
+    cmds = zip(command_substitutions(''.join(rest) + text[last:], spans=cs), cs)
+    return sorted([*procs, *cmds], key=lambda pair: pair[1][0])
 
 
 def mask_funsubs(text):
@@ -5325,6 +5327,20 @@ def mark_substitutions(text):
     return ''.join(out), bodies, texts
 
 
+def mark_heredocs(text, places):
+    """``text`` with each heredoc's number put in front of its delimiter word,
+    and the pattern that finds one. ``places`` is what `strip_heredoc_bodies`
+    gives."""
+    mark = next(chr(c) for c in range(0xe000, 0xf900) if chr(c) not in text)
+    out, last = [], 0
+    for at, i in sorted((at, i) for i, at in enumerate(places)):
+        while text[at:at+1] in (' ', '\t'):
+            at += 1
+        out += (text[last:at], '%s%d%s' % (mark, i, mark))
+        last = at
+    return ''.join(out) + text[last:], re.compile('%s([0-9]+)%s' % (mark, mark))
+
+
 def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                         inherited=None, funcs=(), lastpipe=False, end=None,
                         others=None):
@@ -5371,8 +5387,10 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
     Pass a dict as ``others`` to receive, by place in the result, the other
     states a body may start in (see :class:`PossibleCwds`).
     """
-    heredocs = []
-    own = strip_heredoc_bodies(cmd, own_level_only=True, bodies=heredocs)
+    heredocs, places = [], []
+    own = strip_heredoc_bodies(cmd, own_level_only=True, bodies=heredocs,
+                               places=places, keep_process=True)
+    own, number_re = mark_heredocs(own, places)
     marked, bodies, texts = mark_substitutions(own)
     # Unmarked, a funsub's effect has no position either. Only a funsub's
     # span opens with `${`.
@@ -5380,7 +5398,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
         marked.startswith('${', s) for _, (s, _) in all_substitutions(marked))
     fallback = (base_cwd, base_cwd_unknown)
     sub_cwd = [fallback] * len(bodies)
-    hd_cwd = [fallback] * len(heredocs)
+    hd_cwd = [(base_cwd, True)] * len(heredocs)
     sub_group, hd_group, starts, steps = {}, {}, None, []
 
     # ``texts`` None means nothing was marked, so there are no positions to
@@ -5389,7 +5407,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
     tokens = tokenize_command(marked, heredocs=False)
     moved = False
     if tokens is not None:
-        cwd, unknown, hd_i = base_cwd, base_cwd_unknown, 0
+        cwd, unknown = base_cwd, base_cwd_unknown
         usable = set(inherited or ())
         scopes, saved_shells, hs, loops, events = [], [], [], [], []
         groups = split_groups(tokens, scopes, hs, lastpipe, loops,
@@ -5416,7 +5434,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
         passes = LoopPasses(loops, groups, scopes, moves, lastpipe)
         left_unknown, ended = False, set()
         defined = defined_functions(scopes)
-        for k, ((g, g_redir, _persists, _pipe, nhd), (shells, own), g_hs) \
+        for k, ((g, g_redir, _persists, _pipe, delims), (shells, own), g_hs) \
                 in enumerate(zip(groups, scopes, hs)):
             # A `lastpipe` stage before this one left the cwd unknown.
             unknown = unknown or left_unknown
@@ -5444,10 +5462,10 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                 if here != (cwd, unknown):
                     fun = step_between((cwd, unknown), here)
                 cwd, unknown = here
-            for _ in range(nhd):
-                if hd_i < len(hd_cwd):
-                    hd_cwd[hd_i], hd_group[hd_i] = (cwd, unknown), k
-                hd_i += 1
+            # A `<<` in arithmetic is a shift, and no number stands behind it.
+            mine = [int(m.group(1)) for m in map(number_re.match, delims) if m]
+            for i in mine:
+                hd_cwd[i], hd_group[i] = (cwd, unknown), k
             restored = restore(g)
             # Decide the peel on `g`, then apply it to `restored` by index.
             # `MARK_RE.sub` and `substitute_vars` both hand back a plain `str`
@@ -5479,8 +5497,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                 words = [t if texts is None else MARK_RE.sub(
                     lambda m: texts[int(m.group(1))], t)
                          for t in g + g_hs]
-                words += [b for b, quoted in heredocs[hd_i - nhd:hd_i]
-                          if not quoted]
+                words += [heredocs[i][0] for i in mine if not heredocs[i][1]]
                 calls = called_functions(defined, argv, words, procs, funcs)
             steps.append((fun, cd, argv, calls))
             unknown = unknown or k in ended
@@ -6391,9 +6408,9 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
     of `|` runs in a subshell), and not backgrounded (`f=x & …` assigns in the
     background copy only). `pipe` numbers the pipeline the group belongs to,
     which is what tells a `grep` filtering `ps` output apart from a `grep`
-    reading ordinary files. `heredocs` counts the `<<WORD` operators armed in
-    the group, whose bodies bash expands with this group's cwd in force (Q169);
-    the delimiter itself is not a path, so it is counted rather than kept.
+    reading ordinary files. `heredocs` holds the word after each `<<` in the
+    group, whose body bash expands with this group's cwd in force (Q169). After
+    a shift in arithmetic it is an operand and has no body.
 
     ``scopes``, when given, receives one ``(shells, own)`` pair per group (Q173).
     ``shells`` numbers each `(` the group sits inside, outermost first, so two
@@ -6456,7 +6473,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
         if events is not None:
             events.append((len(groups), word))
     groups, cur, cur_redir, i = [], [], [], 0
-    paren, prev_sep, pipe, nhd = 0, '', 0, 0
+    paren, prev_sep, pipe, delims = 0, '', 0, []
     shells, opened, cur_hs = [], 0, []
     # One `[closer, scope, first_group, depth, part]` per compound command
     # still open, where the closer of a `( … )` body is the shell number of its
@@ -6516,10 +6533,10 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
             fn = cur.pop()                        # `f ()` heads a definition
             i += 2; cmd_pos = True; continue
         if is_operator(t, SEPARATORS):
-            if cur or cur_redir or cur_hs:
+            if cur or cur_redir or cur_hs or delims:
                 persists = (paren == 0 and prev_sep != '|'
                             and t in (';', '\n', '&&', '||'))
-                groups.append((cur, cur_redir, persists, pipe, nhd))
+                groups.append((cur, cur_redir, persists, pipe, delims))
                 if scopes is not None:
                     scopes.append((tuple(shells),
                                    stage_own(lead, t, last_close, lastpipe)))
@@ -6530,7 +6547,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                         and prev_sep not in ('&&', '||') \
                         and t not in ('&&', '||', '&') + PIPE_OPS:
                     lastpipe = setting
-                cur, cur_redir, nhd, cur_hs = [], [], 0, []
+                cur, cur_redir, delims, cur_hs = [], [], [], []
             lists.separator(t, len(frames) + len(shells), len(groups))
             last_close = False
             if closed and scopes is not None and t in PIPE_OPS + ('&',):
@@ -6669,15 +6686,16 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 # are not file paths — skip without recording a redirect target.
                 if t in ('<<', '<<<'):
                     if t == '<<':
-                        nhd += 1
+                        delims.append(tokens[i+1])
                     elif herestrings is not None:
                         cur_hs.append(tokens[i+1])
                     i += 2; continue
                 cur_redir.append(tokens[i+1]); i += 2; continue
             i += 1; continue
         cur.append(t); i += 1
-    if cur or cur_redir or cur_hs:
-        groups.append((cur, cur_redir, paren == 0 and prev_sep != '|', pipe, nhd))
+    if cur or cur_redir or cur_hs or delims:
+        groups.append((cur, cur_redir, paren == 0 and prev_sep != '|', pipe,
+                       delims))
         if scopes is not None:
             scopes.append((tuple(shells),
                            stage_own(lead, None, last_close, lastpipe)))
@@ -7225,12 +7243,12 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
 
     def step(k):
         """Record how group ``k`` moved the cwd and what it called."""
-        g, _, _, _, nhd = groups[k]
+        g, _, _, _, delims = groups[k]
         words, calls = g + herestrings[k], {}
         if defined:
             calls = called_functions(defined, argv, words, funsubs_in(words),
                                      cd_funcs)
-        if in_heredocs and (nhd or any('<<' in w for w in words)):
+        if in_heredocs and (delims or any('<<' in w for w in words)):
             # Which body is whose is not tracked here.
             calls = {f: calls.get(f) or in_heredocs.get(f)
                      for f in calls.keys() | in_heredocs.keys()}
@@ -7287,7 +7305,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
             if ran is False:
                 succeeded[number] = op == '||'
 
-    for k, ((g, g_redir, persists, pipe, _nhd), (shells, own)) in enumerate(
+    for k, ((g, g_redir, persists, pipe, _delims), (shells, own)) in enumerate(
             zip(groups, scopes)):
         if k:
             step(k - 1)
