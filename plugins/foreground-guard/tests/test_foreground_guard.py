@@ -888,6 +888,14 @@ class ExemptionTests(unittest.TestCase):
         d, _ = run_hook("cat <<EOF\nhello\nEOF\ngh run watch 1")
         self.assertEqual(d, "deny")
 
+    def test_sleep_after_a_double_less_in_a_brace_expansion_is_caught(self):
+        # bash reads the `<<` as text, so the next line runs (Q486).
+        for tail in ('', '\nE}'):
+            d, _ = run_hook('echo ${x:-<<E}\nsleep 600' + tail)
+            self.assertEqual(d, "deny")
+        d, _ = run_hook('cat <<F ${x:-<<E}\nsleep 600\nF')
+        self.assertIsNone(d)
+
     def test_poll_after_quoted_shift_still_caught(self):
         # The `<<` in the quoted string must not over-arm and hide the poll.
         d, _ = run_hook('echo "a << b"\ngh run watch 1')

@@ -656,9 +656,12 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     the substitution early. An unquoted `#` comment is skipped for `<<`
     detection (its text is left for ``strip_comments`` to remove). Arithmetic
     `$((a<<b))` / `((a<<b))` regions are copied verbatim — their `<<` is a shift,
-    not a redirection, so they never arm a bogus delimiter. `<<<` here-strings
-    are a distinct operator and never match. A `<<` with no delimiter word arms
-    nothing; an unterminated body swallows to end-of-input, both matching bash.
+    not a redirection, so they never arm a bogus delimiter. A `<<`, `#` or
+    newline in a `${…}` is text as well, `${x:-<<E}` being one word, except in
+    a substitution there: `${x:-$(cat <<E …)}` holds a heredoc (Q486). `<<<`
+    here-strings are a distinct operator and never match. A `<<` with no
+    delimiter word arms nothing; an unterminated body swallows to end-of-input,
+    both matching bash.
 
     Pass a list as ``unterminated`` to collect the bodies whose terminator line
     never appeared, quoted or not. Bash swallows such a body to end-of-input and
@@ -694,7 +697,8 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     subset — the unquoted ones — so it cannot be counted against the `<<WORD`
     operators the tokenizer still sees: one quoted heredoc earlier in the string
     shifts every later body by one. A caller pairing a body with the command it
-    was written on needs the full sequence to index into (Q169).
+    was written on needs the full sequence to index into (Q169). A `<<` in a
+    `${…}` has no body but the tokenizer sees it, so it adds `('', True)`.
     """
     out = []
     i, n = 0, len(cmd)
@@ -702,9 +706,13 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     last = ''                                     # last emitted char (word start)
     pending = []                                  # (delim, strip_tabs) in order
     depth = 0                                     # unclosed `(` in this context
-    stack = []                                    # (term, in_double, pending, depth)
+    brace, outer = 0, False                       # in a `${…}` before `brace`,
+                                                  # opened with `outer` in_double
+    stack = []                                    # (term, *the state above)
     while i < n:
         c = cmd[i]
+        if brace and i >= brace:                  # no quote in it outlasts it
+            in_single, in_double, brace = False, outer, 0
         if in_single:
             out.append(c); last = c
             if c == "'":
@@ -728,19 +736,21 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
         # openers are recognised whether or not a `"` is still open.
         if c == '$' and i + 2 < n and cmd[i+1] == '(' and (
                 cmd[i+2] != '(' or _arith_end(cmd, i + 1, in_double) < 0):
-            stack.append((')', in_double, pending, depth))
-            in_double = False; pending = []; depth = 0
+            stack.append((')', in_double, pending, depth, brace, outer))
+            in_double = False; pending = []; depth = brace = 0
             out.append('$('); last = SUBST_OPEN; i += 2
             continue
         if c == '`':
             if stack and stack[-1][0] == '`':     # closes the body it opened
-                _, in_double, pending, depth = stack.pop()
+                _, in_double, pending, depth, brace, outer = stack.pop()
                 out.append(c); last = c; i += 1
                 continue
-            stack.append(('`', in_double, pending, depth))
-            in_double = False; pending = []; depth = 0
+            stack.append(('`', in_double, pending, depth, brace, outer))
+            in_double = False; pending = []; depth = brace = 0
             out.append(c); last = SUBST_OPEN; i += 1
             continue
+        if not brace and cmd.startswith('${', i) and not _funsub_at(cmd, i):
+            brace, outer = max(_brace_end(cmd, i), 0), in_double
         if in_double:
             out.append(c); last = c
             if c == '"':
@@ -756,6 +766,17 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
             continue
         if c == '"':
             in_double = True; out.append(c); last = c; i += 1
+            continue
+        if brace:
+            if c in '<>' and cmd[i+1:i+2] == '(':
+                stack.append((')', in_double, pending, depth, brace, outer))
+                pending = []; depth = brace = 0
+                out.append(cmd[i:i+2]); last = SUBST_OPEN; i += 2
+                continue
+            j = i + (3 if cmd.startswith('<<<', i) else 1)
+            if j == i + 1 and cmd.startswith('<<', i):
+                pending.append((None, False, True))   # keeps `bodies` in step
+            out.append(cmd[i:j]); last = c; i = j
             continue
         if c == '#' and (last == '' or last in COMMENT_PRECEDERS):
             while i < n and cmd[i] != '\n':       # comment: no `<<` detection
@@ -774,7 +795,7 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
             if depth:
                 depth -= 1
             elif stack and stack[-1][0] == ')':
-                _, in_double, pending, depth = stack.pop()
+                _, in_double, pending, depth, brace, outer = stack.pop()
             out.append(c); last = c; i += 1
             continue
         if c == '<' and i + 1 < n and cmd[i+1] == '<':
@@ -794,7 +815,11 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                 continue
             while pending and i < n:
                 delim, strip_tabs, quoted = pending.pop(0)
-                end, closed = _consume_heredoc_body_ex(cmd, i, delim, strip_tabs)
+                if delim is None:                 # a `<<` that opened none
+                    end, closed = i, True
+                else:
+                    end, closed = _consume_heredoc_body_ex(
+                        cmd, i, delim, strip_tabs)
                 if bodies is not None:
                     bodies.append((cmd[i:end], quoted))
                 if expanded is not None and not quoted:

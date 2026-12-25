@@ -367,6 +367,13 @@ CASES = [
      'echo "$(make check | tail -30)"', False, True, 'piped into a filter'),
     ('a shift inside a quoted substitution is not a heredoc',
      'echo "$((1<<3))" && git push', False, False, ''),
+    # bash reads the `<<` in a `${x:-<<E}` as text, so the next line runs (Q486).
+    ('a gate after a << in a brace expansion',
+     'echo ${x:-<<E}\nmake check | tail\nE}', False, True, 'piped into a filter'),
+    ('the same with no line that would end a heredoc',
+     'echo ${x:-<<E}\nmake check | tail', False, True, 'piped into a filter'),
+    ('a gate in a heredoc body beside a brace expansion',
+     "cat <<'F' ${x:-<<E}\nmake check | tail\nF", False, False, ''),
     # An ODD number of quotes in the body defeats `_scan_dollar_paren`'s flat
     # quote tracking, so no body is found to recurse into and the strip does not
     # happen. shlex then aborts on the unbalanced quote and the whole call
