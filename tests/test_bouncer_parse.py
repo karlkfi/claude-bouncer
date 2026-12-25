@@ -220,6 +220,52 @@ class StripHeredocBodiesTests(unittest.TestCase):
         self.assertEqual('echo $((1<<3))', bp.strip_heredoc_bodies('echo $((1<<3))'))
         self.assertEqual('((a<<b)); echo hi', bp.strip_heredoc_bodies('((a<<b)); echo hi'))
 
+    # Each runs `id` on bash 5.3.15, which reads the `<<` as text (Q486).
+    BRACE_TEXT = (
+        'echo ${x:-<<E}\nid\nE}', 'echo ${x:-<<E}\nid', "echo ${x:-<<'E'}\nid",
+        'echo ${x:- a <<E }\nid', 'echo ${x:-${y:-<<E}}\nid', 'echo ${x:1<<2}\nid',
+        'echo ${x[1<<1]}\nid', 'echo "${x:-"<<E"}"\nid', 'echo ${x:-a #<<E}\nid',
+        'echo ${x:-(<<E}\nid', 'echo ${x:-<<<E}\nid', 'echo $(echo ${x:-<<E}\nid)',
+        'echo `echo ${x:-<<E}\nid`', 'echo ${x:-$(echo ${y:-<<E}\nid)}')
+
+    def test_a_double_less_in_a_brace_expansion_is_not_a_heredoc(self):
+        for cmd in self.BRACE_TEXT:
+            for own in (False, True):
+                with self.subTest(cmd=cmd, own_level_only=own):
+                    expanded, unterminated = [], []
+                    self.assertEqual(cmd, bp.strip_heredoc_bodies(
+                        cmd, expanded, unterminated, own_level_only=own))
+                    self.assertEqual(([], []), (expanded, unterminated))
+
+    def test_a_heredoc_in_a_substitution_in_a_brace_expansion_is_one(self):
+        for cmd, want in (
+                ("echo ${x:-$(cat <<E\nit's\nE\n)}\nid", 'echo ${x:-$(cat <<E\n)}\nid'),
+                ("echo ${x:-`cat <<E\nit's\nE\n`}\nid", 'echo ${x:-`cat <<E\n`}\nid'),
+                ('cat ${x:-<(cat <<E\na\nE\n)}\nid', 'cat ${x:-<(cat <<E\n)}\nid'),
+                ('echo "${x:-$(cat <<E\nit\'s\nE\n)}"\nid', 'echo "${x:-$(cat <<E\n)}"\nid')):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bp.strip_heredoc_bodies(cmd))
+                self.assertEqual(cmd, bp.strip_heredoc_bodies(cmd, own_level_only=True))
+
+    def test_a_heredoc_beside_a_brace_expansion_is_one(self):
+        # A quote or a newline in the `${…}` is its own, so the body after the
+        # line is still found and a `<<F` past it still armed.
+        for head in ('cat <<F ${x:-<<E}', 'cat <<F ${x:-\n}', 'cat ${x:-<<E} <<F',
+                     'cat ${x:-a #} <<F', 'cat "${x:-"a"}" <<F', 'cat ${x:-(} <<F',
+                     'cat ${x:-)} <<F', 'cat ${x:-((} <<F', 'cat "${x:-\'a"b\'}" <<F'):
+            for own in (False, True):
+                with self.subTest(head=head, own_level_only=own):
+                    self.assertEqual(head + '\nid', bp.strip_heredoc_bodies(
+                        head + "\nit's\nF\nid", own_level_only=own))
+
+    def test_a_heredoc_in_a_funsub_is_one(self):
+        self.assertEqual('echo ${ cat <<E\n}\nid',
+                         bp.strip_heredoc_bodies("echo ${ cat <<E\nit's\nE\n}\nid"))
+
+    def test_an_unclosed_brace_expansion_holds_nothing(self):
+        # bash runs none of it, so the reading before Q486 stands.
+        self.assertEqual('echo ${x:-<<E\n', bp.strip_heredoc_bodies('echo ${x:-<<E\nid\nE'))
+
     def test_a_heredoc_after_an_escaped_blank_and_hash_is_one(self):
         # bash 5.3.15 reads the `#` in the first two as text, so `<<EOF` opens
         # a body; in the last two it is a comment and `id` runs (Q324).
@@ -815,6 +861,20 @@ class HeredocBodySequenceTests(unittest.TestCase):
         bodies = []
         bp.strip_heredoc_bodies(cmd, own_level_only=True, bodies=bodies)
         self.assertEqual([("top\nA\n", False)], bodies)
+
+
+    def test_a_double_less_in_a_brace_expansion_holds_a_place(self):
+        # The tokenizer reads an operator there, so a caller counting them
+        # against the bodies needs an entry, in the order they are written.
+        body = ('$(id)\nF\n', False)
+        for head, want in (('echo ${x:-<<E}; cat <<F', [('', True), body]),
+                           ('cat <<F; echo ${x:1<<2}', [body, ('', True)]),
+                           ('cat <<F ${x:-<<<E}', [body])):
+            with self.subTest(head=head):
+                bodies = []
+                bp.strip_heredoc_bodies(head + '\n$(id)\nF\nid', own_level_only=True,
+                                        bodies=bodies)
+                self.assertEqual(want, bodies)
 
 
 class CasePatternScanTests(unittest.TestCase):

@@ -1043,6 +1043,13 @@ def starts_comment(before, rest):
     return strip_comments(f'{before}#{mark}{rest[1:]}').count(mark) == before.count(mark)
 
 
+def opens_heredoc(spans, i):
+    """True where a `<<` at `i` is an operator. In a `${…}` it is text, and in
+    a substitution there an operator again (Q486). `spans` holds each as
+    `(start, end, is_operator)`, a nested one after what holds it."""
+    return next((live for a, b, live in reversed(spans) if a <= i < b), True)
+
+
 def strip_heredocs(cmd):
     """Remove heredoc bodies from a shell command so their contents aren't lexed
     as command segments. A multi-line heredoc body would otherwise split into
@@ -1076,6 +1083,7 @@ def strip_heredocs(cmd):
     tick = -1             # the backtick closing the span this is in
     quiet = 0             # inside a `${…}`, where `#` is text, before this
     square = 0            # inside a `[…]` before this
+    spans = []            # `opens_heredoc`'s
     pending = []          # queued (delim, strip_tabs, quoted) awaiting bodies
     operators = []        # where in `out` each queued operator is
     arith_ends = {}       # `_dq_expansion_end`'s memo
@@ -1108,6 +1116,11 @@ def strip_heredocs(cmd):
                 continue
         if cmd.startswith('${', i) and not FUNSUB_RE.match(cmd, i):
             end = _comment_free_end(cmd, i, False)
+            if end < n and '<<' in cmd[i:end] and opens_heredoc(spans, i):
+                found = []
+                command_substitutions(cmd[i:end], spans=found)
+                process_substitutions(cmd[i:end], spans=found)
+                spans += [(i, end, False), *((i + a, i + b, True) for a, b in found)]
             quiet, end = quiet if end >= n else max(quiet, end), i
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
             end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
@@ -1121,7 +1134,7 @@ def strip_heredocs(cmd):
             continue
         if cmd.startswith('<<<', i):                # here-string: no body
             out.append('<<<'); i += 3; continue
-        if cmd.startswith('<<', i):                 # heredoc operator: drop it
+        if cmd.startswith('<<', i) and opens_heredoc(spans, i):    # drop it
             start, j = i, i + 2
             if j < n and cmd[j] == '-':
                 strip_tabs = True; j += 1

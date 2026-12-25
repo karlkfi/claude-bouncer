@@ -4365,6 +4365,22 @@ for prog in cat :; do
   c="$prog"$' <<E\n${ cd '"$SUB_FEAT"$'; }\nE\ngit commit -m x'
   check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
+
+# 38. A `<<` in a `${…}` is text (Q486), and one in a substitution there opens
+#     a heredoc. Read as one, it hid every line up to its delimiter.
+for c in 'git status ${x:-<<E}' 'echo ${x:-<<E}' 'echo ${x:1<<2}' 'echo ${x:-${y:-<<E}}' 'echo ${x:-$(true)<<E}' \
+         $'cat <<F ${x:-<<E}\nit\'s\nF' $'cat <<F ${x:-\n}\nit\'s\nF' $'echo ${x:-$(cat <<E\nit\'s\nE\n)}' \
+         $'echo ${x:-`cat <<E\nit\'s\nE\n`}' $'cat ${x:-<(cat <<E\nit\'s\nE\n)}' \
+         $'cat ${x:-<(cat <<E\n )} "\nE\n)a}' \
+         $'echo ${x:-$(echo ${y:-$(cat <<E\nit\'s\nE\n)})}' $'echo ${x:-$(echo ${y:-<<E}; cat <<F\nit\'s\nF\n)}'; do
+  for tail in '' $'\nE}' $'\n2}'; do
+    check "[brace <<] main: $c$tail -> ask" ask \
+      "$(decision_for "$(bash_payload "$c"$'\ngit commit -m x'"$tail")" "$SUB")"
+  done
+done
+for c in $'cat <<F ${x:-<<E}\ngit commit -m x\nF' $'cat ${x:-<(cat <<E\ngit commit -m x\nE\n)}'; do
+  check "[brace <<] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
 rm -rf "$SUB" "$SUB.feat"
 
 # The friction report's own suite, run here so every caller of this harness
