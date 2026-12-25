@@ -1710,6 +1710,61 @@ class DefaultValueTests(unittest.TestCase):
             ("bash -c 'K ${1:-kind-ci}' _ kind-b", None),
         ])
 
+    def test_an_operator_keeps_what_the_guard_lost_track_of(self):
+        self.check([(row, "ask") for row in (
+            "read C; K ${C:=kind-ci}", "read C; K ${C=kind-ci}",
+            'read C; : "${C:=kind-ci}"; K "${C:-kind-ci}"',
+            "read C; test -f x && : ${C:=kind-ci}; K ${C:-kind-ci}",
+            "read C; C+=; K ${C:-kind-ci}", "read C; C+=-dev; K ${C:-kind-ci}",
+            "read C; export C+=; K ${C:-kind-ci}",
+            "read C; : ${C:=a}; C+=-dev; K ${C:-kind-ci}",
+            "source x; C+=-dev; K ${C:-kind-ci}",
+        )] + [
+            ("for C in kind; do C+=-b; K ${C:-kind-ci}; done", None),
+            ("C+=kind-b; K ${C:-kind-ci}", None),
+            ("C=kind; C+=-b; K ${C:-kind-ci}", None),
+            ("read C; C=kind-b; K ${C:-kind-ci}", None),
+        ])
+
+    def test_a_word_bash_drops_or_splits_moves_the_arguments(self):
+        f, g = ("f() { K ${%d:-kind-ci}; }; " % n for n in (1, 2))
+        self.check([(row, "deny") for row in (
+            f + "E=; f $E PROD", f + "E=; f $E${E} PROD",
+            f + "E=; f ${E:-} PROD", "E=; set $E PROD; K ${1:-kind-ci}",
+            "E=; bash -c 'K ${1:-kind-ci}' _ $E PROD",
+            "E=; for C in $E PROD; do true; done; K ${C:-kind-ci}",
+            "A=a; test -f x && A=PROD; for C in $A; do true; done; "
+            "K ${C:-kind-ci}",
+            f + "A=PROD; test -f x && A='kind-b a'; f $A",
+        )] + [(row, "ask") for row in (
+            f + "A=; test -f x && A=kind-b; f $A PROD",
+            f + "A=kind-b; test -f x && A=; f $A PROD",
+            g + "A='a b'; test -f x && A=a; f $A kind-b",
+            "E=; C=($E PROD); K ${C:-kind-ci}",
+            f + "A=a; test -f x && A=; f $A kind-b",
+            f + 'set -- "" PROD; f $@', g + 'set -- "a PROD"; f $@',
+            g + 'set -- a PROD; f "${@:1}" kind-b',
+            g + 'set -- a PROD; f "x$@" kind-b',
+            g + 'set -- a PROD; f ${1+"$@"} kind-b',
+            g + "f {a,b} kind-b", g + 'f {a,"b"} kind-b', g + "f x{1..2} kind-b",
+            g + "f *.yaml kind-b", g + 'f "x"* kind-b', g + "f [ab] kind-b",
+            g + 'f "x"$(cat f) kind-b', g + 'f "x"$X kind-b',
+            g + "A='*'; f $A kind-b",
+            g + "A=a; test -f x && A='a b'; f $A kind-b",
+            g + "IFS=-; A=a-b; f $A$(cat f) kind-b",
+            'f() { K ${3:-kind-ci}; }; IFS=-; set -- a-b; f $@ kind-b',
+            'set -- PROD; for C in "${@:-kind-b}"; do true; done; '
+            "K ${C:-kind-ci}", "set -- a b PROD; shift; K ${2:-kind-ci}",
+        )] + [(row, None) for row in (
+            f + 'E=; f "$E" PROD', f + 'E=; f "$E"$E PROD',
+            'E=; C=("$E" PROD); K ${C:-kind-ci}',
+            g + "A=a; f $A kind-b", g + "A=a; f $A-x kind-b",
+            g + 'f "a b" kind-b', g + "f '{\"a\":[1,2]}' kind-b",
+            g + "f {} kind-b", g + 'f "$X" kind-b',
+            g + "for A in a b; do f $A kind-b; done",
+            f + "set -- kind-b; f $@", "E=; set -- $E; K ${1:-kind-ci}",
+        )])
+
     def test_arguments_that_double_do_not_stall(self):
         double = 'set -- "$@" "$@"; ' * 40
         self.check([
