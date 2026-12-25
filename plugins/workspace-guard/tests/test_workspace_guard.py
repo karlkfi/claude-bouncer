@@ -6616,6 +6616,186 @@ class FunctionCdTests(OutsideParentFixture, unittest.TestCase):
             "f() { cd sub; cat ../in.txt; }"))
 
 
+class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
+    """Q465: a function's body is judged from each directory a call runs it in.
+
+    It was judged once, from where the definition sat, so `m() { cat x; }; cd
+    ..; m` was allowed. Every shape was driven under bash 5.3.15 as Claude Code
+    runs it, in an `eval` ahead of `&&`: one that asks or denies reads outside
+    and one that allows does not. Those exporting a function were not run.
+    """
+
+    _all = SkippedCdTests._all
+
+    def test_a_body_is_judged_from_the_call(self):
+        self._all("ask", (
+            "m() { cat x; }; cd ..; m",
+            "function m { cat x; }; cd ..; m",
+            "m() ( cat x ); cd ..; m",
+            "m() for i in 1; do cat x; done; cd ..; m",
+            "m() { case b in a) ;; *) cat x;; esac; }; cd ..; m",
+            "m() { cat x; }\ncd ..\nm",
+            "m() { cat x; } > out; cd ..; m",
+            "m() { cd sub; cat x; }; cd ..; m",
+            "m() { cat x; }; cd ..; m; cd @; m",
+            "m() { cat x; }; cd ..; m; unset -f m; cd @; cat in.txt",
+            # From a loop, a branch and a list.
+            "m() { cat x; }; test -d t1 && cd ..; m",
+            "m() { cat x; }; while m; do cd ..; break; done; m",
+            "m() { cat x; }; cd nosuch; cd ..; m",
+            "m() { cat x; }; if true; then cd ..; m; fi",
+            "m() { cat x; }; cd ..; if false; then :; elif m; then :; fi",
+            "m() { cat x; [[ $(true) ]]; }; cd ..; m",
+            # Another definition, or one that may not run, takes nothing away.
+            "m() { true; }; cd ..; m() { cat x; }; m",
+            "m() { cat x; }; cd ..; m; m() { true; }",
+            "true && m() { cat x; }; cd ..; m"))
+        self._all("allow", (
+            "m() { cat x; }; m",
+            "m() { cat x; }; cd sub; m",
+            "m() { cat x; }; cd sub; m; cd ..; m",
+            "m() { cat x; }; cd ..; cd @; m",
+            "m() { (cd sub && cat x); }; m; m",
+            "m() { cat x; }; m; cd .."))
+
+    def test_a_call_in_another_shell_or_behind_a_word_counts(self):
+        self._all("ask", [
+            "m() { cat x; }; cd ..; " + call for call in (
+                "A=1 m", "m > out", "m 2>/dev/null", "! m", "time -p m",
+                "(m)", "{ m; }", "m | true", "true | m", "m & wait",
+                "coproc m; wait", "echo $(m)", "echo \"$(m)\"", "echo `m`",
+                "echo ${ m; }", "cat <(m)", "a=($(m))", "[[ $(m) ]]",
+                "case $(m) in *) ;; esac", "cat <<<\"$(m)\"",
+                "cat <<E\n$(m)\nE", "echo \"$(cat <<E\n$(m)\nE\n)\"",
+                "echo $(cat <<E\nx\nE\n); cat <<E\n$(m)\nE",
+                "eval m", "eval 'm; true'")]
+            + ["m() { cat x; }; (cd ..; m)",
+               "m() { echo \"$(cat x)\"; }; cd ..; m",
+               "m() { echo \"$(cat x)\"; }; cd ..; echo \"$(m)\"",
+               "m() { echo \"$(cat x)\"; }; cd ..; cat <<E\n$(m)\nE",
+               "m() { bash -c 'cat x'; }; cd ..; m",
+               "m() { cat <<E\n$(cat x)\nE\n}; cd ..; m",
+               "m() { cat x; }; echo ${ true; }; cd ..; m"])
+        # A `cd` in the string that makes the call goes somewhere not followed.
+        self._all("deny", (
+            "m() { cat x; }; echo \"$(cd ..; m)\"",
+            "m() { cat x; }; eval 'cd ..; m'",
+            "c() { cd ..; }; m() { cat x; }; echo \"$(c; m)\"",
+            "m() { cat x; cd ..; }; echo \"$(m; m)\""))
+        self._all("allow", (
+            "m() { cat x; cd ..; }; echo \"$(m)\"",
+            "m() { cat x; }; echo $(m); cd ..",
+            "m() { cat x; }; cd ..; echo m",
+            "m() { cat x; }; cd ..; grep -c m @/in.txt; cat @/in.txt",
+            "m() { cat x; }; echo \"$(cat <<E\n$(m)\nE\n)\"; cd .."))
+
+    def test_an_exported_function_is_followed_into_a_new_shell(self):
+        self._all("ask", [
+            "m() { cat x; }; export -f m; cd ..; " + call for call in (
+                "bash -c m", "bash -ec m", "bash <<'E'\nm\nE",
+                "find . -maxdepth 0 -exec bash -c m \\;")])
+        self._all("deny", (
+            "m() { cat x; }; export -f m; bash -c 'cd ..; m'",))
+
+    def test_a_name_the_hook_cannot_read_may_be_any_function(self):
+        self._all("ask", (
+            "m() { cat x; }; cd ..; F=m; $F",
+            "m() { cat x; }; cd ..; F=$(echo m); $F",
+            "m() { cat x; }; cd ..; $(echo m)",
+            "m() { cat x; }; cd ..; for f in m; do $f; done",
+            "m_a() { cat x; }; cd ..; for t in a; do \"m_$t\"; done",
+            "m() { cat x; }; F=$(echo m); cd ..; eval \"$F\"",
+            "m() { cat x; }; F=$(echo m); cd ..; echo $($F)",
+            "run() { \"$@\"; }; m() { cat x; }; cd ..; run m",
+            "run() { o=$(\"$@\"); }; m() { cat x; }; cd ..; run m"))
+        # A program's own `-c` takes no shell command.
+        self._all("allow", (
+            "m() { cat x; }; (cd ..; go test \"$1\" -count=1)",))
+
+    def test_a_body_that_calls_is_followed_through(self):
+        self._all("ask", (
+            "m() { cat x; }; n() { cd ..; m; }; n",
+            "m() { cat x; }; n() { m; }; cd ..; n",
+            "n() { m; }; m() { cat x; }; cd ..; n",
+            "m() { cat <<E\n$(n)\nE\n}; n() { cat x; }; cd ..; m",
+            "g() { cd ..; }; m() { cat x; }; g; m",
+            "g() { test -d t1 && return; cd ..; }; m() { cat x; }; g; m",
+            "a() { b; }; b() { c; }; c() { cd ..; }; m() { cat x; }; a; m",
+            # Each way out of the body that moved the shell.
+            "g() { cd ..; true && return; cd @; }; m() { cat x; }; g; m",
+            "g() if true; then cd ..; else cd @; fi; m() { cat x; }; g; m",
+            "g() if ! cd ..; then cd @; fi; m() { cat x; }; g; m",
+            "g() for i in 1; do cd ..; continue; cd @; done; m() { cat x; }; g; m",
+            # The call that would have moved the shell may not run.
+            "m() { cd sub; }; cd sub; n() { cat ../x; }; cd ..; m > nosuch/f; n",
+            "false && m() { cd sub; }; cd sub; n() { cat ../x; }; cd ..; m; n"))
+        # How far up the temporary directory is decides between the two.
+        for cmd in ("m() { cat x; cd ..; }; m; m",
+                    "m() { cat x; cd ..; m; }; m",
+                    "m() { cat x; n; }; n() { cd ..; m; }; m"):
+            with self.subTest(cmd=cmd):
+                self.assertIn(self._decision(cmd), ("ask", "deny"))
+        self._all("deny", (
+            "m() { cat x; }; for i in 1; do cd ..; m; done",
+            "for i in 1 2; do m; cd ..; m() { cat x; }; done"))
+        self._all("allow", (
+            "m() { cd sub; cat x; cd ..; }; m; m",
+            "m() { cat x; m; }; m",
+            "m() { n; cat x; }; n() { m; }; cd sub; m"))
+
+    def test_a_trap_may_run_anywhere_the_shell_goes(self):
+        self._all("ask", (
+            "m() { cat x; }; trap m EXIT; cd ..",
+            "m() { cat x; }; trap 'rm -f t; m' EXIT; cd ..",
+            "m() { cat x; }; F=$(echo m); trap \"$F\" EXIT; cd ..",
+            "m() { cat x; }; trap m DEBUG; cd ..; true",
+            "q() { cd ..; exit; }; m() { cat x; }; trap m EXIT; q",
+            "n() { trap m EXIT; }; m() { cat x; }; n; cd .."))
+        self._all("deny", (
+            "m() { cat x; }; trap 'cd ..; m' EXIT",
+            "m() { cat x; }; eval 'trap m EXIT'; cd .."))
+        self._all("allow", (
+            "m() { cat x; }; trap m EXIT",
+            "m() { cat x; }; trap m EXIT; cd sub"))
+
+    def test_the_rounds_a_string_can_ask_for_are_bounded(self):
+        env = mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=self.workspace)
+        env.start()
+        self.addCleanup(env.stop)
+
+        def rounds(cmd):
+            ctx = guard.build_context({"cwd": self.workspace}, cmd)
+            once = guard.PossibleCwds.once
+            with mock.patch.object(guard.PossibleCwds, "once", autospec=True,
+                                   side_effect=once) as calls:
+                offenders, _ = guard.analyze_command(cmd, ctx, self.workspace)
+            # The groups and the substitutions are each walked.
+            self.assertLessEqual(calls.call_count, 2 * (guard.ROUNDS + 1))
+            return offenders
+
+        def chain(n):
+            return "f0() { cat x; }; " + "".join(
+                "f%d() { f%d; }; " % (i + 1, i) for i in range(n)) \
+                + "cd %%s; f%d" % n
+        # Past the bound a body is taken to start somewhere unknown.
+        self.assertFalse(rounds(chain(2) % "sub"))
+        self.assertTrue(rounds(chain(2 * guard.ROUNDS) % ".."))
+        self.assertTrue(rounds("m() { cat x; cd d; m; }; m"))
+        self.assertTrue(rounds("a() { cd d; b; }; b() { cat x; cd ..; a; }; a"))
+        names = range(200)
+        cmd = "".join("f%d() { cat x; }; " % i for i in names) + "cd ..; "
+        calls = guard.PossibleCwds.ran
+        seen = []
+        with mock.patch.object(
+                guard.PossibleCwds, "ran", autospec=True,
+                side_effect=lambda self, k, fun, cd, argv, called: (
+                    seen.append(len(called)),
+                    calls(self, k, fun, cd, argv, called))[1]):
+            rounds(cmd + "$x; " * 200)
+        # One entry stands for every function, rather than one each.
+        self.assertLessEqual(max(seen), 1)
+
+
 class InShellCdTests(OutsideParentFixture, unittest.TestCase):
     """Q356: a word that runs code in this shell leaves the cwd unknown.
 

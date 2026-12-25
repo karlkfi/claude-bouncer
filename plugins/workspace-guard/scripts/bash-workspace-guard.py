@@ -5415,6 +5415,7 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                              lastpipe=lastpipe)
         passes = LoopPasses(loops, groups, scopes, moves, lastpipe)
         left_unknown, ended = False, set()
+        defined = defined_functions(scopes)
         for k, ((g, g_redir, _persists, _pipe, nhd), (shells, own), g_hs) \
                 in enumerate(zip(groups, scopes, hs)):
             # A `lastpipe` stage before this one left the cwd unknown.
@@ -5436,9 +5437,9 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
                         if texts[idx].startswith('${'):
                             live = {k: v for k, v in (stable_vars or {}).items()
                                     if k in usable}
-                            c, u, defined = funsub_cwd(
+                            c, u, adds = funsub_cwd(
                                 bodies[idx], *here, live, funcs, lastpipe)
-                            here, funcs = (c, u), funcs | defined
+                            here, funcs = (c, u), funcs | adds
             if own:
                 if here != (cwd, unknown):
                     fun = step_between((cwd, unknown), here)
@@ -5469,7 +5470,16 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
             elif own and (calls_cd_function(wrap, funcs)
                           or runs_in_shell(wrap, funcs, lastpipe)):
                 unknown, fun = True, untracked
-            steps.append((fun, cd, [''] * bool(wrap.external) + list(wrap.argv)))
+            argv = [''] * bool(wrap.external) + list(wrap.argv)
+            calls = {}
+            if defined:
+                words = [t if texts is None else MARK_RE.sub(
+                    lambda m: texts[int(m.group(1))], t)
+                         for t in g + g_hs]
+                words += [b for b, quoted in heredocs[hd_i - nhd:hd_i]
+                          if not quoted]
+                calls = called_functions(defined, argv, words, (), funcs)
+            steps.append((fun, cd, argv, calls))
             unknown = unknown or k in ended
             moved = moved or (cwd, unknown) != fallback
             # Recorded after this group's own `cd`, so a `cd $d` cannot read an
@@ -5754,6 +5764,12 @@ def function_scope(shells):
     return None
 
 
+def defined_functions(scopes):
+    """The functions whose bodies hold a group in ``scopes``."""
+    return {sh[1] for shells, _ in scopes for sh in shells
+            if isinstance(sh, tuple)}
+
+
 def cd_functions(groups, scopes, known=(), moves=None, lastpipe=False):
     """Names of the functions a call to which moves the caller's cwd (Q265).
 
@@ -5784,6 +5800,32 @@ def cd_functions(groups, scopes, known=(), moves=None, lastpipe=False):
                 funcs.add(name)
                 grew = True
     return funcs
+
+
+def called_functions(names, argv, words, funsubs, movers):
+    """Which of ``names``, functions this string defines, a group may call.
+
+    Maps each to whether a `cd` may come before the call in a string the group
+    runs: one of ``funsubs``, a substitution in ``words``, or an argument of a
+    command that runs its words. Any mention there counts as a call, and a
+    command name the hook cannot read, recorded as None, may be any of them.
+    ``movers`` names the functions that move the cwd.
+    """
+    name = (argv or [''])[0]
+    calls = {name: False} if name in names else {}
+    runs = name in RUNS_WORDS or any(re.match(r'-\w*c', w) for w in words) \
+        and any(os.path.basename(w) in SHELL_C_CMDS for w in words)
+    texts = [';' + b for b in funsubs] + [
+        ';' * runs + w for w in words
+        if runs or '`' in w or '$(' in w or '${' in w]
+    if re.search(r'[$`]', name) or any(map(COMPUTED_NAME.search, texts)):
+        calls[None] = False
+    said = collections.Counter(
+        w for t in texts for w in re.split(r'[\s;&|(){}<>"\'`$]+', t))
+    moving = (movers | {'cd', 'pushd', 'popd', 'trap'} - {name}) & said.keys()
+    for f in calls.keys() | names & said.keys():
+        calls[f] = bool(moving - {f} or f in moving and said[f] > 1)
+    return calls
 
 
 def calls_cd_function(wrap, funcs):
@@ -5963,8 +6005,16 @@ def _substitution_close(tokens, start):
 # enforces nothing.
 MAX_LIST_READINGS = 16
 MAX_LIST_TEXT = 200000
+# Commands that run what their words spell out.
+RUNS_WORDS = POISON_ALL_CMDS | {'trap', 'mapfile', 'readarray', 'coproc'}
+# A command in a string whose name is an expansion.
+COMPUTED_NAME = re.compile(
+    r'(?:[;&|(`\n!]|\{\s|\b(?:do|then|else|if|elif|while|until|time)\s)[ \t]*'
+    r'(?:\w+=\S*[ \t]+)*"?[\w./-]*\$[\w@*{]')
 # How many directories `PossibleCwds` follows before it calls the cwd unknown.
 MAX_CWDS = 8
+# How often it goes over a string whose loops or calls start somewhere new.
+ROUNDS = 6
 # Resolving a path takes a system call per part, so a string of `cd sub` could
 # hold the hook until its timeout. No longer path can be opened by name on Linux.
 MAX_CWD_CHARS = 4096
@@ -6024,11 +6074,13 @@ class PossibleCwds:
     This keeps the ``(cwd, unknown)`` states of every path, split by the status
     each command returns: `&&` goes on from the states where the list succeeded,
     `||` and `else` from those where it failed, and `exit` leaves none (Q466).
-    ``events`` is what `split_groups` records, and ``moves`` holds three
+    ``events`` is what `split_groups` records, and ``moves`` holds four
     things per group: a function from a state to the one its words leave, and
     what `apply_cd` takes, each None where it does not apply.
     The third is the command it ran, behind its wrappers and with the names the
     hook knows filled in, or None; it opens with '' behind a program of its own.
+    The last is what `called_functions` returns. A function's body starts where
+    it is defined or at any call to it (Q465).
     `follow` returns the states each group may start in, then those the string
     may end in. A state is dropped only where bash cannot be in it, so a status
     counts as known only for the few commands `ran` names. `set -e` ends no
@@ -6041,20 +6093,29 @@ class PossibleCwds:
         self.groups, self.scopes = groups, scopes
 
     def follow(self, cwd, unknown):
-        if not any(fun or cd for fun, cd, _ in self.moves):
+        if not any(fun or cd or any(calls.values())
+                   for fun, cd, _, calls in self.moves):
             return [{(cached_realpath(cwd), unknown)}] * (len(self.groups) + 1)
         # A loop whose next pass may start somewhere the first did not is
         # followed again from an unknown cwd, which can do the same to one in
-        # it. Past a few rounds every loop is.
-        lost = set()
-        for _ in range(4):
+        # it. A call found somewhere new has its function's body followed again
+        # too. Past a few rounds every loop and body is taken as unknown.
+        lost, self.called, self.left = set(), {}, {}
+        self.leads = [g[:len(g) - len(strip_env_prefix(strip_sh_keywords(g)))]
+                      for g, *_ in self.groups]
+        for _ in range(ROUNDS):
+            was = [{f: set(at) for f, at in d.items()}
+                   for d in (self.called, self.left)]
             starts, drifted = self.once(cwd, unknown, lost)
-            if drifted <= lost:
+            if drifted <= lost and was == [self.called, self.left]:
                 return starts
             lost |= drifted
+        for d in self.called, self.left:
+            d.update(dict.fromkeys(self.called, {(cwd, True)}))
         return self.once(cwd, unknown, None)[0]
 
     def once(self, cwd, unknown, lost):
+        self.body, self.trapped = None, set()
         self.frames, self.closed, self.last = [], None, None
         self.named, self.testing = {}, False
         self.lost, self.drifted = lost, set()
@@ -6068,6 +6129,10 @@ class PossibleCwds:
             starts.append(self.ok | self.err)
             if k < len(self.groups):
                 self.ran(k, *self.moves[k])
+        # An `exit` may run a trap wherever the shell is.
+        anywhere = set().union(*starts) if self.trapped else ()
+        for f in self.trapped:
+            self.called[f].update(anywhere)
         return starts, self.drifted
 
     def start(self, states):
@@ -6086,9 +6151,13 @@ class PossibleCwds:
         self.start(self.last[0] | self.last[1])
 
     def open(self, word, k):
-        enter = self.ok | self.err
+        enter = caller = self.ok | self.err
+        body, self.body = self.body, None
+        if body is not None:
+            enter = enter.union(*(self.called.get(f, ()) for f in (body, None)))
         self.frames.append({
-            'word': word, 'enter': enter, 'first': k, 'out': set(),
+            'word': word, 'enter': enter, 'caller': caller, 'body': body,
+            'first': k, 'out': set(),
             'again': set(), 'skip': (self.skip_ok, self.skip_err),
             # The states that pass over the branch being read.
             'over': enter if word in ('for', 'case') else set()})
@@ -6118,6 +6187,9 @@ class PossibleCwds:
             self.start(self.closed['enter'])
             self.idle = False
             return
+        if isinstance(word, tuple):
+            self.body, = word
+            return
         if word in COMPOUND_CLOSERS or word == '(':
             self.open(word, k)
             return
@@ -6126,7 +6198,10 @@ class PossibleCwds:
             return
         top, here = self.frames[-1], self.ok | self.err
         if word == ')':
-            self.close(top['enter'])
+            if top['body'] is not None:
+                self.left.setdefault(top['body'], set()).update(
+                    here, top['out'], top['again'], top['over'])
+            self.close(top['caller'])
         elif word == '}':
             self.close(here)
         elif word in ('then', 'do') and self.last and top['word'] != 'for':
@@ -6155,23 +6230,30 @@ class PossibleCwds:
         elif word in ('fi', 'esac'):
             self.close(here | top['out'] | top['over'])
 
-    def ran(self, k, fun, cd, argv):
+    def ran(self, k, fun, cd, argv, calls):
         """Take group ``k``'s move, as in ``moves``."""
         g, redir = self.groups[k][:2]
         (shells, own), states = self.scopes[k], self.ok | self.err
-        lead = g[:len(g) - len(strip_env_prefix(strip_sh_keywords(g)))]
+        for f, moved in calls.items():
+            self.called.setdefault(f, set()).update(
+                {(cwd, True) for cwd, _ in states} if moved else states)
+        name, words = (argv or [''])[0], (argv or [''])[1:]
+        if name == 'trap':
+            self.trapped.update(calls)
+        lead = self.leads[k]
+        testing = self.testing or '[[' in lead
+        self.testing = testing and ']]' not in g
         if len(lead) == len(g) and not redir \
                 and all(is_reserved_word(t) for t in g):
             return                                # only a `then` or a `}`
-        if fun is not None:
+        if fun is untracked and name in calls:    # or the call never ran
+            states = states | self.left.setdefault(name, set())
+        elif fun is not None:
             states = {fun(*st) for st in states}
-        name, words = (argv or [''])[0], (argv or [''])[1:]
         sure = all(t.startswith('/dev/') for t in redir)
         loops = [f for f in self.frames
                  if COMPOUND_CLOSERS.get(f['word']) == 'done'
                  and self.scopes[f['first']][0] == shells]
-        testing = self.testing or '[[' in lead
-        self.testing = testing and ']]' not in g
         ok = err = states
         if own is None:
             ok = err = {(cwd, True) for cwd, _ in states}
@@ -6194,6 +6276,10 @@ class PossibleCwds:
         elif name == 'false':
             ok = ()
         elif name == 'return' and any(isinstance(sh, tuple) for sh in shells):
+            for frame in self.frames[::-1]:
+                if frame['body'] is not None:
+                    frame['out'].update(states)
+                    break
             ok = err = ()
         elif name in ('break', 'continue') and loops:
             for loop in loops if words else loops[-1:]:
@@ -6345,7 +6431,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
 
     ``events``, when given, receives ``(group, word)`` for each separator and
     reserved word that decides which group runs next, ahead of the group it
-    comes before. `;;` and `;&` end a clause, ``'clause'`` starts one and
+    comes before. A function's body has ``(name,)`` ahead of the word opening it. `;;` and `;&` end a clause, ``'clause'`` starts one and
     ``'default'`` says it takes every word; a compound that is a shell of its
     own closes with `)`, or with ``'subshell'`` once the separator says so.
     """
@@ -6442,6 +6528,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                     scopes[k] = (sh[:depth] + (opened,) + sh[depth:], ow)
                 note('subshell')
             closed = None
+            if t == '(' and fn is not None:
+                note((fn,))
             note(word)
             if t == '(':
                 if fn is not None:                # `f () ( … )`
@@ -6484,6 +6572,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 i += 4 if tokens[i + 2:i + 4] == ['(', ')'] else 2
                 continue
             if t in COMPOUND_CLOSERS:
+                if fn is not None:
+                    note((fn,))
                 note('for' if t == 'select' else t)
                 body_of = headers.pop() if t == '{' and headers \
                     and headers[-1] is frames[-1] else None
@@ -6804,8 +6894,9 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
                 for m in FUNSUB_MARK_RE.finditer(t)
                 if int(m.group(1)) < len(fun_bodies)]
 
-    scopes, loops, operands, events = [], [], [], []
+    scopes, loops, operands, events, herestrings = [], [], [], [], []
     groups = split_groups(resume_interrupted_commands(tokens), scopes,
+                          herestrings=herestrings,
                           lastpipe=seed_lastpipe, loops=loops,
                           operands=operands, events=events)
     loop_bodies = {}
@@ -7112,6 +7203,23 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     passes, ended = LoopPasses(loops, groups, scopes, moves, lastpipe), set()
     # How each group moved the cwd, as `PossibleCwds` takes it.
     fun, cd, argv, steps = None, None, None, []
+    defined, in_heredocs = defined_functions(scopes), {}
+    if defined:
+        strip_heredoc_bodies(cmd, expanded=(heredocs := []))
+        in_heredocs = called_functions(defined, None, heredocs, (), cd_funcs)
+
+    def step(k):
+        """Record how group ``k`` moved the cwd and what it called."""
+        g, _, _, _, nhd = groups[k]
+        words, calls = g + herestrings[k], {}
+        if defined:
+            calls = called_functions(defined, argv, words, funsubs_in(words),
+                                     cd_funcs)
+        if in_heredocs and (nhd or any('<<' in w for w in words)):
+            # Which body is whose is not tracked here.
+            calls = {f: calls.get(f) or in_heredocs.get(f)
+                     for f in calls.keys() | in_heredocs.keys()}
+        steps.append((fun, cd, argv, calls))
 
     # The operands by where they start and end, what each name held before each
     # one still open, how each list whose last operand did not run stands, the
@@ -7167,7 +7275,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     for k, ((g, g_redir, persists, pipe, _nhd), (shells, own)) in enumerate(
             zip(groups, scopes)):
         if k:
-            steps.append((fun, cd, argv))
+            step(k - 1)
         fun, cd, argv = None, None, None
         if not place:
             cwds.append([])
@@ -7225,10 +7333,10 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
             if own is False:
                 restore = start
             for body in fun_here:
-                group_cwd, group_cwd_unknown, defined = funsub_cwd(
+                group_cwd, group_cwd_unknown, adds = funsub_cwd(
                     body, group_cwd, group_cwd_unknown, dict(varmap), cd_funcs,
                     seed_lastpipe)
-                cd_funcs |= defined
+                cd_funcs |= adds
                 funsub_poison(body, varmap)
                 had = set(loopmap)
                 funsub_poison(body, loopmap)
@@ -7692,7 +7800,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         patterns.append((UNREADABLE_PATTERN, False))
 
     if groups and not place:
-        steps.append((fun, cd, argv))
+        step(len(groups) - 1)
         starts = PossibleCwds(events, groups, scopes, steps).follow(
             base_cwd, base_cwd_unknown)
         for states, start in zip(cwds, starts):
