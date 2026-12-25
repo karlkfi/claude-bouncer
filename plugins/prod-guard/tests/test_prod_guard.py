@@ -4809,6 +4809,7 @@ class SpecialCaseTests(unittest.TestCase):
                 ("declare -n R=C; R=%s;" % p, "ask"),
                 ("declare -n R=C; C=kind-dev; R=%s;" % p, "ask"),
                 ("declare -n R; R=C; R=%s;" % p, "ask"),
+                ("declare -n R; C=kind-dev; R=C; R=%s;" % p, "ask"),
                 ("declare -n R=C; read R <<< %s;" % p, "ask"),
                 ("f() { local -n R=$1; R=%s; }; f C;" % p, "ask"),
                 ("trap 'C=%s' DEBUG;" % p, "ask"),
@@ -4819,6 +4820,7 @@ class SpecialCaseTests(unittest.TestCase):
                 ("trap 'C=%s' EXIT;" % p, None),
                 ("trap -- 'C=%s' EXIT;" % p, None),
                 ("trap 'echo $C ${C} >&2' ERR INT;", None),
+                ("trap 'echo $D ${D}' ERR; D=kind-dev; C=$D;", None),
                 ("trap - INT; trap -p INT;", None),
                 ("A[0]=%s;" % p, None)):
             for shape in ("C=kind-ci; %s %s", "if true; then C=kind-ci; %s "
@@ -4827,7 +4829,8 @@ class SpecialCaseTests(unittest.TestCase):
                     self.assertEqual(run_hook(
                         shape % (how, k), home=home)[0], want)
         # A production value held first still denies.
-        for how in ("declare -n R=C;", "trap 'C=kind-ci' DEBUG;"):
+        for how in ("declare -n R=C;", "trap 'C=kind-ci' DEBUG;",
+                    "declare C[1]=kind-ci;"):
             with self.subTest(held=how):
                 self.assertEqual(run_hook(
                     "C=%s; %s %s" % (p, how, k), home=home)[0], "deny")
