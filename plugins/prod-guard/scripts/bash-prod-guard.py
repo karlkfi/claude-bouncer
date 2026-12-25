@@ -232,6 +232,25 @@ def gh_strict_enabled(seg_env):
     return False
 
 
+# `echo` and one plain word, which is what it prints.
+_ECHO_WORD_RE = re.compile(r'\s*echo\s+(["\']?)[\w@:./%+=,-]+\1\s*')
+_OPENS_SUBSTITUTION_RE = re.compile(r'\$\((?!\()|`|\$\{[\s|]')
+
+
+def _outside_substitutions(value):
+    """`value` with each command substitution emptied, other than an `echo` of
+    one word. A sandbox word in one, like the `dev` in `$(cat f 2>/dev/null)`,
+    says nothing about what it prints (Q512). Splitting an unquoted `$C` can
+    leave the first words of one, so an unclosed one is dropped to the end."""
+    spans, out, at = [], [], 0
+    bodies = command_substitutions(value, quotes=False, spans=spans)
+    for body, (start, end) in zip(bodies, spans):
+        out += [value[at:start],
+                '(%s)' % (body if _ECHO_WORD_RE.fullmatch(body) else '')]
+        at = end
+    return _OPENS_SUBSTITUTION_RE.split(''.join(out) + value[at:], 1)[0]
+
+
 def classify(value):
     """'prod' | 'nonprod' | 'unknown' for a target string (context name,
     project id, profile, subscription, registry ref, repo slug...).
@@ -245,7 +264,7 @@ def classify(value):
                                      escape hatch for false positives like a
                                      repo slug that merely contains 'prod')
       3. builtin prod    -> prod   (word-bounded prod/prd/live heuristic)
-      4. builtin nonprod -> nonprod
+      4. builtin nonprod -> nonprod (outside a command substitution)
 
     Fail-closed ordering is preserved *within* each tier (prod checked before
     nonprod), so an ambiguous name still fails toward the stricter class among
@@ -263,8 +282,9 @@ def classify(value):
     for rx in builtin_prod:
         if rx.search(value):
             return 'prod'
+    outside = _outside_substitutions(value)
     for rx in builtin_nonprod:
-        if rx.search(value):
+        if rx.search(outside):
             return 'nonprod'
     return 'unknown'
 
@@ -426,6 +446,9 @@ def _tokenize_body(body, depth, deep):
     return tokens
 
 
+# Both of `judge`'s readings parse the same text, which is most of what a deep
+# nest costs. Nothing changes a stream once it is returned.
+@functools.lru_cache(maxsize=1024)
 def tokenize(raw):
     """Tokenize ``raw`` (see `_tokenize`), then read each body left at the
     depth cap from a fresh stack and splice it in where it would have gone,
@@ -1591,11 +1614,10 @@ def _defaults_assigned(words, env):
     dropped."""
     length = 0
     for word in words:
-        single = [(a, b) for a, b, c in getattr(word, 'quoted_runs', ())
-                  if c == "'"]
+        single = _within([run for run in getattr(word, 'quoted_runs', ())
+                          if run[2] == "'"])
         for ref in _var_refs(word):
-            if ref.op[-1:] != '=' or ref.nested or any(
-                    a <= ref.start < b for a, b in single):
+            if ref.op[-1:] != '=' or ref.nested or single(ref.start):
                 continue
             seen = _choices(env.get(ref.name))
             if None in seen or ref.op == ':=' and any(map(_may_be_empty, seen)):
@@ -1731,6 +1753,17 @@ def split_fields(pieces, ifs=None):
     return fields
 
 
+def _within(runs):
+    """A test of whether a position is inside one of `runs`, the `(start, end,
+    ...)` spans of a word in order, none overlapping."""
+    starts = [run[0] for run in runs]
+
+    def inside(pos):
+        at = bisect.bisect(starts, pos) - 1
+        return at >= 0 and pos < runs[at][1]
+    return inside
+
+
 def _expansion_pieces(tok, env, word):
     """`tok` expanded as `(text, expanded)` pieces, where only an expansion
     outside every quoted run of the token counts as expanded, or None where
@@ -1743,7 +1776,7 @@ def _expansion_pieces(tok, env, word):
     refs = [(start, (end, text))
             for start, end, text in _cuts(_var_refs(tok), env)]
     marks = [(a, None) for a, b, _ in runs if a == b]
-    pieces, at = [], 0
+    quoted, pieces, at = _within(runs), [], 0
     for pos, ref in sorted(refs + marks,
                            key=lambda r: (r[0], r[1] is not None)):
         if tok[at:pos]:
@@ -1752,8 +1785,7 @@ def _expansion_pieces(tok, env, word):
             pieces.append(('', False))
             at = pos
             continue
-        quoted = any(a <= pos < b for a, b, _ in runs)
-        pieces.append((ref[1] or '', not quoted))
+        pieces.append((ref[1] or '', not quoted(pos)))
         at = ref[0]
     if tok[at:]:
         pieces.append((tok[at:], False))

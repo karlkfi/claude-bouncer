@@ -222,6 +222,38 @@ class ClassifyTests(unittest.TestCase):
         for name in ("bluefin", "gke_acme_bluefin_us-central1"):
             self.assertEqual(guard.classify(name), "unknown", name)
 
+    def test_a_sandbox_word_in_a_substitution_says_nothing(self):
+        # What a command reads is not what it prints (Q512).
+        for name in ("$(cat f 2>/dev/null)", "$(cat dev.txt)", "`cat dev`",
+                     "${ cat dev; }", "$(cat $(ls test))", "$(cat a)$(cat dev)",
+                     '$(cat "a)" dev)', "${C:-$(cat dev)}",
+                     "$(curl localhost)", "gke-$(cat dev)",
+                     "$(echo dev; cat f)", "$(echo dev$C)", "$(echo -n dev)",
+                     "$(echo dev >f)", "$(echo dev f)",
+                     "de$(cat n)v", "it's-$(cat dev)",
+                     # What splitting an unquoted `$C` leaves of one.
+                     "$(./get-dev-ctx", "`dev-ctx", "${ dev", "$(dev $(cat n)",
+                     "$(cat n)-$(dev", "$(echo dev"):
+            self.assertEqual(guard.classify(name), "unknown", name)
+        for name in ("kind-$(cat n)", "$(cat n)-dev", "$(a)-dev-$(b)",
+                     "localhost:5000/a:$(git rev-parse HEAD)", "${C:-dev}",
+                     "$(echo kind-ci)", "`echo 'my-dev'`",
+                     "$(cat f)$(echo dev)$(cat g)", "kind-$(cat",
+                     "kind-$((1", "$(echo dev)-$(cat",
+                     "it's-$(cat n)-dev", "$((1 + 2))-dev"):
+            self.assertEqual(guard.classify(name), "nonprod", name)
+        for name in ("$(cat prod.ctx 2>/dev/null)", "`cat prod`",
+                     "kind-$(cat prod)", "$(cat dev)-prod"):
+            self.assertEqual(guard.classify(name), "prod", name)
+
+    def test_a_config_pattern_sees_into_a_substitution(self):
+        with unittest.mock.patch.dict(
+                os.environ,
+                {"PROD_GUARD_NONPROD_PATTERNS": r"\$\(\./dev-context\.sh\)"}):
+            guard._PATTERNS = None
+            self.assertEqual(guard.classify("$(./dev-context.sh)"), "nonprod")
+            self.assertEqual(guard.classify("$(./dev-other.sh)"), "unknown")
+
     def test_prod_beats_nonprod_on_ambiguity(self):
         self.assertEqual(guard.classify("prod-staging-mirror"), "prod")
 
@@ -959,6 +991,17 @@ class CommandSubstitutionDecisionTests(unittest.TestCase):
             ["X=1", "echo", "x$(%s)y" % self.K, "z"], ["b"]])
 
 
+class WithinTests(unittest.TestCase):
+    def test_it_matches_a_scan_of_every_run(self):
+        for runs in ((), ((0, 0, '"'),), ((0, 0, '"'), (0, 3, "'"), (3, 3, '"'),
+                                          (5, 9, '"'), (9, 11, "'"))):
+            inside = guard._within(runs)
+            for pos in range(13):
+                with self.subTest(runs=runs, pos=pos):
+                    self.assertEqual(
+                        inside(pos), any(a <= pos < b for a, b, _ in runs))
+
+
 class ExpandVarsTests(unittest.TestCase):
     """Unit tests for the conservative $VAR / ${VAR} expander (Q11)."""
 
@@ -1471,6 +1514,31 @@ class VariableExpansionDecisionTests(unittest.TestCase):
         self.assertIsNone(decision, reason)
 
 
+class SubstitutedTargetTests(unittest.TestCase):
+    """A target read from a command is unknown, whatever words the command
+    holds (Q512)."""
+
+    def test_a_silenced_read_asks(self):
+        read = '"$(cat .ctx 2>/dev/null)"'
+        for command, want in (
+                ("kubectl --context %s delete ns x", "ask"),
+                ("kubectl --context %s get pods", None),
+                ("C=%s; kubectl --context $C delete ns x", "ask"),
+                ("C=$(./dev-ctx %s); kubectl --context $C delete ns x", "ask"),
+                ("C=`dev us`; aws --profile $C s3 rb s3://%s", "ask"),
+                ('C=%s; kubectl --context "${C:-kind-ci}" delete ns x', "ask"),
+                ("aws --profile %s s3 rb s3://x --force", "ask"),
+                ("aws --profile %s s3 ls", None),
+                ("helm --kube-context %s uninstall x", "ask"),
+                ("gcloud --project %s projects delete x", "ask"),
+                ("docker push reg.io/app:%s", "ask"),
+                ("docker push localhost:5000/app:%s", None),
+                ("kubectl --context kind-ci delete ns %s", None),
+                ("kubectl --context %s-prod delete ns x", "deny")):
+            with self.subTest(command=command):
+                self.assertEqual(run_hook(command % read)[0], want)
+
+
 class DefaultValueTests(unittest.TestCase):
     """`${C:-x}` and the operators like it give the value the name has (Q507),
     and a production default denies whatever that value is. Each verdict here
@@ -1632,6 +1700,25 @@ class DefaultValueTests(unittest.TestCase):
         self.check([("kubectl delete pod x -n ${C:-x} --context $C", None)],
                    env_extra={"C": "kind-ci"})
 
+    def test_both_readings_share_one_parse(self):
+        # Parsing is most of a deep nest's cost, and a second parse put one
+        # past the CPU cap on a slow machine.
+        command = ('C=a; f() { export "D=$C"; }; f; bash -c "echo $(echo $D)"; '
+                   "for i in 1 2; do C+=x; done; echo '$C'\"$C\" $(ls $C) & "
+                   "kubectl --context kind-ci delete ns ${C:-b} 2>/dev/null")
+        guard.tokenize.cache_clear()
+        with unittest.mock.patch.object(
+                guard, "_tokenize", wraps=guard._tokenize) as parse:
+            guard.judge(command, {"cwd": "/", "command": command})
+        self.assertEqual(
+            [c.args for c in parse.call_args_list].count((command, 0)), 1)
+        # So neither reading may change what the other is handed.
+        shared = guard.tokenize(command)
+        fresh = guard.tokenize.__wrapped__(command)
+        self.assertEqual(
+            [(t, type(t), getattr(t, "__dict__", None)) for t in shared],
+            [(t, type(t), getattr(t, "__dict__", None)) for t in fresh])
+
     def test_a_command_too_long_to_read_asks(self):
         command = "C=kind-ci; kubectl delete ns x --context ${C:-kind-dev}"
         ctx = {"cwd": "/", "command": command}
@@ -1702,6 +1789,9 @@ class DefaultValueTests(unittest.TestCase):
         ])
         # A quoted run ends a name, and each name looks for the next such end.
         self.check([('K "' + '${C:-$D"x"}' * 9000 + '"', "ask")])
+        self.check([("C=x; K " + '"a"$C' * 25000, "ask"),
+                    ("C=x; K " + '"a"${C:-b}' * 25000, "ask"),
+                    (": " + "'a'${C:=b}" * 25000 + '; K "$C"', "ask")])
         # Each default is read again inside the one around it, up to a length.
         word = "${C:=" * 2000 + "x" + "}" * 2000
         with unittest.mock.patch.object(guard, "_operators", True):
