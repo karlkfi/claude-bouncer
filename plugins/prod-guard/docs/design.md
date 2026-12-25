@@ -187,7 +187,8 @@ Expanding the variable fixes both directions at once — it silences the nonprod
 The expansion is safe because it can only ever make classification *more specific*, never silently allow.
 It is bounded to the two directions that are unambiguous:
 
-- **Only simple `$NAME` / `${NAME}` references are expanded.** Command substitution `$(…)`, arithmetic `$((…))`, and every `${…}` operator form (`${V:-default}`, `${#V}`, `${!V}`, …) are left literal, so a target the guard can't evaluate with certainty falls back to the existing prompt/deny rather than a guessed value.
+- **Only references that give a name's whole value are expanded:** `$NAME`, `${NAME}`, and `${NAME:-default}` with the operators like it. A default is no guess: bash uses it where the name is unset or empty and nowhere else, so the guard judges the value, and the default too wherever bash might reach it. It also judges the whole command with each operator left as text, and either reading may object. Reading the value alone was tried and lost denies: `sudo`, `exec -c`, a bare `local`, a copied name and an escaped `\${C:-x}` each hold a value the guard has wrong, and a list of such cases was never complete.
+  The price is a false deny on `C=kind-ci; kubectl --context ${C:-<prod>} …`. Command substitution `$(…)`, arithmetic `$((…))`, and the other `${…}` operators (`${V%x}`, `${#V}`, `${!V}`, …) are left literal, so a target the guard can't evaluate with certainty falls back to the existing prompt/deny rather than a guessed value.
   Under-expanding is always the safe direction: an unresolved target stays UNKNOWN (or, unpinned, denies).
 - **An undefined variable is left literal, never blanked.** `$NOPE` stays `$NOPE` and classifies UNKNOWN → prompt, rather than expanding to empty and possibly changing the decision.
   This mirrors the fail-closed rule everywhere else: the guard never resolves ambiguity in favor of allowing a mutation.

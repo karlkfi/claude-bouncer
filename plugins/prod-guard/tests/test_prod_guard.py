@@ -981,10 +981,34 @@ class ExpandVarsTests(unittest.TestCase):
         # These $ forms are NOT simple refs: left untouched so the value stays
         # literal and errs toward a prompt/deny rather than a wrong expansion.
         env = {"V": "kind-ci"}
-        for form in ("${V:-def}", "${V:+alt}", "${V:=def}", "${V?err}",
+        for form in ("${V:+alt}", "${V+alt}", "${V%x}", "${V/a/b}", "${V:0:2}",
                      "${#V}", "${!V}", "$(get-ctx)", "$((1+2))",
                      "$1", "$@", "$$", "$?"):
             self.assertEqual(guard.expand_vars(form, env), form, form)
+
+    def test_an_operator_that_reads_the_name_whole(self):
+        # (form, C=kind-ci, C empty, C unset by `env -u`), as bash reads them.
+        # Where bash stops with an error the form is left as written.
+        self.assertEqual(guard.expand_vars("${C:-x}", {"C": "a"}), "${C:-x}")
+        operators = unittest.mock.patch.object(guard, "_operators", True)
+        operators.start()
+        self.addCleanup(operators.stop)
+        for form, held, empty, unset in (
+                ("${C:-x}", "kind-ci", "x", "x"), ("${C-x}", "kind-ci", "", "x"),
+                ("${C:=x}", "kind-ci", "x", "x"), ("${C=x}", "kind-ci", "", "x"),
+                ("${C:?x}", "kind-ci", "${C:?x}", "${C:?x}"),
+                ("${C?x}", "kind-ci", "", "${C?x}"),
+                ("a${C:-$D}b", "akind-cib", "adevb", "adevb"),
+                ("${C:-${D:-x}}", "kind-ci", "dev", "dev"),
+                ("${C:-${E:-x}}", "kind-ci", "${E:-x}", "${E:-x}"),
+                ("${C:-$(f \"{}\" })}", "kind-ci", "$(f \"{}\" })", "$(f \"{}\" })"),
+                ("${C:-x", "kind-ci", "x", "x")):
+            for value, want in (("kind-ci", held), ("", empty),
+                                (guard.Unset(), unset)):
+                with self.subTest(form=form, value=value, kind=type(value)):
+                    self.assertEqual(guard.expand_vars(
+                        form, {"C": value, "D": "dev"}), want)
+            self.assertEqual(guard.expand_vars("${C:-x}", {"D": "dev"}), "${C:-x}")
 
     def test_prefix_resolves_left_to_right(self):
         env, _ = guard.extract_env_prefix(
@@ -1445,6 +1469,245 @@ class VariableExpansionDecisionTests(unittest.TestCase):
         decision, reason = run_hook(
             "C=kind-ci; eval \"'\"; kubectl --context $C delete ns x")
         self.assertIsNone(decision, reason)
+
+
+class DefaultValueTests(unittest.TestCase):
+    """`${C:-x}` and the operators like it give the value the name has (Q507),
+    and a production default denies whatever that value is. Each verdict here
+    was compared with what bash 5.3.15 passed kubectl."""
+
+    P = "gke_acme_prod-us"
+
+    def check(self, rows, **kwargs):
+        for command, want in rows:
+            command = re.sub(r"\bK ", "kubectl delete ns x --context ",
+                             command.replace("PROD", self.P))
+            with self.subTest(command=command[:200]):
+                self.assertIn("kubectl", command)
+                self.assertEqual(run_hook(command, **kwargs)[0], want)
+
+    def test_a_known_value_is_read_and_not_the_default(self):
+        self.check([(row % op, want) for op in (":-", "-", ":=", "=", ":?", "?")
+                    for row, want in (
+                        ("C=PROD; K ${C%skind-ci}", "deny"),
+                        ('C=PROD; K "${C%skind-ci}"', "deny"),
+                        ("C=kind-ci; K ${C%skind-dev}", None),
+                        ("C=kind-ci; K ${C%sPROD}", "deny"),
+                        ("K ${C%skind-ci}", None),
+                        ("K ${C%sPROD}", "deny"))])
+
+    def test_a_name_that_may_be_unset_or_empty_takes_both(self):
+        self.check([
+            ("C=; K ${C:-kind-ci}", None),
+            ("C=; K ${C:-PROD}", "deny"),
+            ("unset C; K ${C-PROD}", "deny"),
+            ("test -f y && C=PROD; K ${C:-kind-ci}", "deny"),
+            ("test -f y && C=kind-ci; K ${C:-PROD}", "deny"),
+            ("C=kind-ci; test -f y && C=; K ${C:-PROD}", "deny"),
+            ("C=kind-ci; test -f y && C=; K ${C:-kind-dev}", None),
+            ("C=$(cat f); K ${C:-kind-ci}", "ask"),
+            ("C=$D; K ${C:-PROD}", "deny"),
+            ("C=$X; D=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+            ("C=$X; D=PROD; E=${C:-${D:-kind-ci}}; K $E", "deny"),
+            ("C=${D:-kind-ci}; K ${C:-}", "ask"),
+            ("unset C; K ${C:-${C=kind-ci}}", None),
+            # `env -u` unsets the name, where `C=` leaves it empty.
+            ("export C=x; env -u C bash -c 'K kind-ci${C--prod-us}'", "deny"),
+            ("export C=x; env -u C bash -c "
+             "'D=od; test -f y && D=x; K kind-ci-${C-pr}$D'", "deny"),
+        ])
+
+    def test_defaults_that_hold_more(self):
+        self.check([
+            ('C=PROD; K "${C:-$D}"', "deny"),
+            ('D=PROD; K "${C:-$D}"', "deny"),
+            ('C=kind-ci; D=PROD; K "${C:-$D}"', "deny"),
+            ("C=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+            ("D=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+            ("C=PROD; K ${C:-$(echo kind-ci)}", "deny"),
+            ("C=PROD; K ${C:-`echo kind-ci`}", "deny"),
+            ('C=PROD; K ${C:-"kind ci"}', "deny"),
+            ("C=PROD; K ${C:-kind-ci }", "deny"),
+        ])
+
+    def test_the_value_goes_wherever_the_name_does(self):
+        self.check([
+            ("C=PROD; C=${C:-kind-ci}; K $C", "deny"),
+            ("C=PROD; if true; then C=${C:-kind-ci}; K $C; fi", "deny"),
+            ("C=PROD; { C=${C:-kind-ci}; K $C; } | cat", "deny"),
+            ("C=PROD; export D=${C:-kind-ci}; K $D", "deny"),
+            ("f() { K ${C:-kind-ci}; }; C=PROD; f", "deny"),
+            ('C=PROD; bash -c "K ${C:-kind-ci}"', "deny"),
+            ("C=PROD; bash -c 'K ${C:-kind-ci}'", None),
+            ("export C=PROD; bash -c 'K ${C:-kind-ci}'", "deny"),
+            ("C=kind-ci; D='${C:-x}'; C=PROD; eval K $D", "deny"),
+            ("C=PROD; C=kind-ci K ${C:-x}", "deny"),
+            ("C=kind-ci K ${C:-PROD}", "deny"),
+            ("X='kubectl --context PROD'; ${X:-echo} delete ns x", "deny"),
+            ("X=; ${X:-} kubectl --context PROD delete ns x", "deny"),
+        ])
+
+    def test_the_text_keeps_the_verdict_it_earned(self):
+        # In all but the last few bash can pass production, by a route the
+        # guard does not follow.
+        self.check([
+            # A child may not get the name: sudo resets the environment.
+            ("export C=kind-ci; sudo bash -c 'K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo env bash -c 'K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash <<< 'K ${C:-PROD}'", "deny"),
+            ('export C=kind-ci; sudo sh -c "K \\${C:-PROD}"', "deny"),
+            ("export C=kind-ci; exec -c bash -c 'K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash -c 'test -f y && C=kind-dev; "
+             "K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash -c 'D=${C:-PROD}; K $D'", "deny"),
+            # The end of the braces is a guess.
+            ("C=kind-ci; K ${C:-my cluster}-prod", "ask"),
+            ("C=kind-ci; K ${C:-'$('}-prod", "deny"),
+            ("C=kind-ci; K ${C:-'${'}-prod}", "deny"),
+            ("C=kind-ci; K \"${C:-$(echo '(')}-prod)}\"", "deny"),
+            # It stands inside something the guard leaves as text.
+            ("A=kind-ci; read -r C <<< x; K ${C:-${A:-PROD}}", "deny"),
+            ("A=kind-ci; K $(read -r A <<< x; echo ${A:-PROD})", "deny"),
+            ("A=kind-ci; K ${C%${A:-PROD}}", "deny"),
+            # The value holds an expansion, or a command may have replaced it.
+            ('C=$D; K "${C-PROD}"', "deny"),
+            ("C=$(echo x y); K ${C:-z}-prod-us", "deny"),
+            ('C=kind-ci; eval "$(cat f)"; K ${C:-PROD}', "deny"),
+            ("C=kind-ci; $X; K ${C:-PROD}", "deny"),
+            # The value was copied from one that may be wrong.
+            ("export C=kind-ci; exec -c bash -c 'D=$C; K ${D:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash -c 'C=$C; K ${C:-PROD}'", "deny"),
+            ('C=kind-ci; eval "$X"; export D=$C; K ${D:-PROD}', "deny"),
+            # The operator is read where the text runs, not where it is built.
+            ('C=kind-ci; T="K \\${C:-PROD}"; bash -c "$T"', "deny"),
+            ('C=kind-ci; T="K \\${C:-PROD}"; unset C; eval "$T"', "deny"),
+            ("C=kind-ci; K \"${C:-\\${}-prod\"", "deny"),
+            ("readonly C=; export C=kind-ci; K ${C:-PROD}", "deny"),
+            ('C=kind-ci; for v in C; do export "$v="; done; K ${C:-PROD}',
+             "deny"),
+            # A bare `local` unsets the name until the function returns.
+            ("C=kind-ci; f() { local C; K ${C:-PROD}; }; f", "deny"),
+            ("f() { local A C; K ${C:-$D}; }; C=kind-ci; D=PROD; f", "deny"),
+            ("f() { declare -x C; K ${C-$D}; }; C=kind-ci; D=PROD; f", "deny"),
+            ("C=kind-ci; f() { local C; }; f; K $C", None),
+            # A function may run with other values than where it is written.
+            ("C=kind-ci; f() { C=; K ${C:-PROD}; }; trap f EXIT", "deny"),
+            # bash cannot use these defaults.
+            ("A=kind-ci; C=; K ${C:-${A:-PROD}}", "deny"),
+            ("C=; K kind-ci${C--prod-us}", "deny"),
+        ])
+
+    def test_an_assigning_operator_adds_the_default(self):
+        # `kind-ci$C` keeps the empty reading a sandbox, so a deny here is the
+        # assigned value.
+        self.check([(row + "; K kind-ci$C", want) for row, want in (
+            ("C=; true", None),
+            ("C=; : ${C:=-prod-us}", "deny"),
+            ("C=; : ${C=-prod-us}", None),
+            ("unset C; : ${C=-prod-us}", "deny"),
+            ("C=-dev; : ${C:=-prod-us}", None),
+            ("C=; { : ${C:=-prod-us}; }", "deny"),
+            ("C=; echo ${D:-${C:=-prod-us}}", "deny"),
+            ("f() { : ${C:=-prod-us}; }; C=; f", "deny"),
+            ("C=; bash -c \": ${C:=-prod-us}\"", "deny"),
+            # In a shell of its own, or as text.
+            ("C=; x=$(echo ${C:=-prod-us})", None),
+            ("C=; echo `: ${C:=-prod-us}`", None),
+            ("C=; echo ${C:=-prod-us} | cat", None),
+            ("C=; ( : ${C:=-prod-us} )", None),
+            ("C=; bash -c ': ${C:=-prod-us}'", None),
+            ("C=; echo '${C:=-prod-us}'", None))])
+        self.check([(": ${C:=PROD}; K $C", "deny"),
+                    (": ${C:=kind-ci}; K $C", "ask")])
+
+    def test_a_name_from_the_hooks_own_environment(self):
+        # The shell may not have it, so the default still counts.
+        self.check([("K ${C:-kind-ci}", "deny"),
+                    ("D=${C:-kind-ci}; K $D", "deny")],
+                   env_extra={"C": self.P})
+        self.check([("K ${C:-PROD}", "deny"), ("K ${C:-kind-dev}", None),
+                    ("D=${C:-PROD}; K $D", "deny")],
+                   env_extra={"C": "kind-ci"})
+        # The bare name beside it reads the value, as it always has.
+        self.check([("kubectl delete pod x -n ${C:-x} --context $C", None)],
+                   env_extra={"C": "kind-ci"})
+
+    def test_a_command_too_long_to_read_asks(self):
+        command = "C=kind-ci; kubectl delete ns x --context ${C:-kind-dev}"
+        ctx = {"cwd": "/", "command": command}
+        self.assertEqual(guard.judge(command, ctx)[0], [])
+        with unittest.mock.patch.object(guard, "_READ_SECONDS", -1):
+            findings = guard.judge(command, ctx)[0]
+        self.assertEqual([f[0] for f in findings], [guard.ASK])
+        self.assertIn("in time", findings[0][1])
+        self.assertEqual((guard._operators, guard._deadline), (False, None))
+
+    def test_a_crash_in_the_second_reading_keeps_the_first(self):
+        evaluate = guard.evaluate_command_string
+
+        def crash(*args, **kwargs):
+            if guard._operators:
+                raise TypeError("forced")
+            return evaluate(*args, **kwargs)
+        rows = (("K ${C:-kind-ci}", [guard.ASK]),
+                ("K ${C:-gke_acme}", [guard.ASK] * 2),
+                ("K ${C:-PROD}", [guard.DENY]))
+        for command, want in rows:
+            command = command.replace(
+                "K ", "kubectl delete ns x --context ").replace("PROD", self.P)
+            ctx = {"cwd": "/", "command": command}
+            with self.subTest(command=command), unittest.mock.patch.object(
+                    guard, "evaluate_command_string", crash):
+                findings = guard.judge(command, ctx)[0]
+                self.assertEqual([f[0] for f in findings], want)
+                self.assertEqual(guard._operators, False)
+        loop = "for i in 1 2 3; do export A=${A=${A=${A?$A}}}; done; "
+        self.check([(loop + "K PROD", "deny"),
+                    (loop + "C=PROD; K ${C:-kind-ci}", "deny")])
+
+    def test_the_second_reading_does_not_crowd_out_the_first(self):
+        # A and B hold as many pairs as the guard tries, and E adds a reading.
+        self.check([(
+            "A=a; y && A=gke-pr; y && A=b; B=c; y && B=od; y && B=d; "
+            'C=v; E=${C:-w}; K "$A$B" -n $E', "deny")])
+
+    def test_the_clock_is_read_before_a_scan_and_at_each_word(self):
+        command = "C=a; kubectl --context kind-ci delete ns" + " ${C:-b}" * 50
+        ctx = {"cwd": "/", "command": command}
+        patch = unittest.mock.patch.object
+        modes, var_refs = [], guard._var_refs
+
+        def record(value):
+            modes.append(guard._operators)
+            return var_refs(value)
+        with patch(guard, "_READ_SECONDS", -1), \
+                patch(guard, "_var_refs", record):
+            guard.judge(command, ctx)
+        self.assertEqual(set(modes), {False})
+        ticks = iter(range(10 ** 6))
+        with patch(guard, "_READ_SECONDS", 20), \
+                patch(guard.time, "monotonic", lambda: next(ticks)):
+            findings = guard.judge(command, ctx)[0]
+        self.assertTrue(any("in time" in f[1] for f in findings))
+
+    def test_many_defaults_do_not_stall(self):
+        nest = "K " + "".join("${N%d:=" % i for i in range(500)) + "PROD" + "}" * 500
+        self.check([
+            (nest, "deny"),
+            ("C=$(x); " + "K ${C:-kind-ci}; " * 300, "ask"),
+            ("C=$(x); K " + "${C:-a}" * 3000, "ask"),
+            ("; ".join(": ${C:=v%d}" % i for i in range(500)) + "; K $C", "ask"),
+            ("C='%s'; %s K ${C:-kind-ci}" % ("$D" * 2000, "echo ${C:-a};" * 1500),
+             "ask"),
+        ])
+        # A quoted run ends a name, and each name looks for the next such end.
+        self.check([('K "' + '${C:-$D"x"}' * 9000 + '"', "ask")])
+        # Each default is read again inside the one around it, up to a length.
+        word = "${C:=" * 2000 + "x" + "}" * 2000
+        with unittest.mock.patch.object(guard, "_operators", True):
+            values = [v for _, v in guard._defaults_assigned([word], {})]
+        self.assertEqual(len(values), 2000)
+        self.assertLess(sum(map(len, values)), 10 * guard._VALUE_MAX)
 
 
 class KubectlDecisionTests(unittest.TestCase):

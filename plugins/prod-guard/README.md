@@ -240,7 +240,13 @@ A command held in a variable is judged as the one it holds: an unquoted `$X` spl
 An inline `A=x cmd` prefix reaches what `cmd` runs, but bash expands `cmd`'s own words first, so `CTX=<ctx> kubectl --context $CTX` hands kubectl the shell's `CTX` rather than `<ctx>`. The guard judges both readings: a production `<ctx>` still denies, and an unknown shell `CTX` prompts. A body written wholly in single quotes also sees what `env` or `sudo` hands the child: `env C=<ctx> bash -c '… "$C" …'` reads `<ctx>`, and after `env -i` or `env -u C` it reads `C` as empty.
 A body the parent expands does not, since the parent reads its own `C` before `env` runs.
 A `$C` the parent leaves as text, as `\$C` or inside another name's value, still reaches the child, so a production operand denies there and any other prompts.
-A `$C` written in single quotes is text, as bash keeps it: `B='$C'` holds the two characters `$C`, and so does what `$(echo '$C')` prints. A child shell that expands it again reads its own `C`, which the guard cannot always see, so it judges both the text and the value: a production `C` still denies, and any other prompts. It is deliberately conservative: an **undefined** variable is left literal (so the target stays unknown and still prompts, never silently allowed), and non-trivial `$` forms — command substitution `$(…)`, arithmetic, and every `${…}` operator (`${V:-default}`, `${#V}`, …) — are not expanded, so they too fall back to a prompt rather than a guessed value.
+A `$C` written in single quotes is text, as bash keeps it: `B='$C'` holds the two characters `$C`, and so does what `$(echo '$C')` prints. A child shell that expands it again reads its own `C`, which the guard cannot always see, so it judges both the text and the value: a production `C` still denies, and any other prompts. It is deliberately conservative: an **undefined** variable is left literal (so the target stays unknown and still prompts, never silently allowed), and non-trivial `$` forms — command substitution `$(…)`, arithmetic, and the `${…}` operators that change the value (`${V%x}`, `${#V}`, …) — are not expanded, so they too fall back to a prompt rather than a guessed value.
+
+A `${C:-default}` reads as `C` where the command gives `C` a value, so `C=<prod>; kubectl --context ${C:-kind-ci} …` denies.
+So do `-`, `:=`, `=`, `:?` and `?` in place of `:-`.
+Where `C` may also be unset or empty, the default is judged beside the value, and `:=` and `=` give `C` the default as one of its values from there on.
+A production default denies whatever `C` holds, because the guard can be wrong about `C`: `sudo` may start a child shell without it, and a file the command sources may unset it.
+A `C` nothing on the command line sets leaves the text as it is, and the default in it decides: `${CTX:-kind-ci}` alone passes and `${CTX:-<prod>}` denies.
 
 ## Configuration
 
@@ -417,8 +423,7 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
   A body that a shell reads as its script (`bash <<'EOF'`) does run, and is judged as a `-c` body is; so are a here-string and a literal `echo` or `printf` piped into a shell.
   Any other pipe into a shell (`curl … | sh`) is not read.
   The skip needs the closing delimiter to actually appear; an unterminated heredoc, and any unquoted `<<EOF` (which does expand), keep their bodies under inspection.
-- Variable expansion covers simple `$VAR`/`${VAR}` references only.
-  A target assembled with a `${VAR:-default}` operator, command substitution (`--context $(kubectl config current-context)`), or an indirection is left unexpanded and classified as its literal text — which errs toward a prompt, except in the corner case where that literal happens to contain a prod/nonprod word.
+- Variable expansion covers `$VAR`, `${VAR}` and the `${VAR:-default}` family. A target assembled with another operator (`${VAR%x}`), command substitution (`--context $(kubectl config current-context)`), or an indirection is left unexpanded and classified as its literal text — which errs toward a prompt, except in the corner case where that literal happens to contain a prod/nonprod word.
   A variable exported into the session before Claude Code started is visible to the hook and expands as the shell would.
 - In full-auto `bypassPermissions` mode there is no one to answer an ask, so asks are emitted as denies — equally blocking, but the agent gets the reason and can re-route instead of stalling.
 

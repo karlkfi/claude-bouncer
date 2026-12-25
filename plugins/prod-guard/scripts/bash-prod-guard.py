@@ -66,6 +66,9 @@ cluster call.
 
 Reads the hook JSON on stdin, emits a PreToolUse decision on stdout.
 """
+import bisect
+import collections
+import functools
 import hashlib
 import itertools
 import json
@@ -1156,14 +1159,20 @@ def extract_env_prefix(argv, base_env=None, limit=None):
     return env, argv[i:]
 
 
-# Only a bare `$NAME` or `${NAME}` reference is expanded. Every other `$` form
-# is deliberately NOT matched, so it is left literal and the target stays
-# UNKNOWN (→ prompt) rather than being silently mis-expanded: command
-# substitution `$(...)`, arithmetic `$((...))`, all `${...}` operator forms
-# (`${V:-x}`, `${#V}`, `${!V}`, …) because the `{NAME}` branch requires the `}`
-# immediately after the name, and positional/special params (`$1`, `$@`, `$$`,
-# `$?`) because the bare branch requires a letter/underscore right after `$`.
+# A `$NAME` or `${NAME}` reference is expanded, and so, in one of the two
+# readings `judge` takes, is one whose operator gives the value whole
+# (`_SCAN_RE`). Every other `$` form is deliberately NOT matched, so it is left
+# literal and the target stays UNKNOWN (→ prompt) rather than being silently
+# mis-expanded: command substitution `$(...)`, arithmetic `$((...))`, the other
+# `${...}` forms (`${V%x}`, `${#V}`, `${!V}`, …), and positional/special params
+# (`$1`, `$@`, `$$`, `$?`).
 VAR_REF_RE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
+_OPERATOR_RE = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=?]')
+# The same, and `${NAME:-x}` with each operator that gives the value unchanged
+# where there is one, beside what it takes to find the `}` that ends it.
+_SCAN_RE = re.compile(
+    r'\\[}()`]|\$\{(?:([A-Za-z_][A-Za-z0-9_]*)(\}|:?[-=?]))?'
+    r'|\$([A-Za-z_][A-Za-z0-9_]*)|\$\(|[()}`]')
 # Every name a word may read, over-reading: any `$NAME` or `${NAME`.
 _REFERENCED_RE = re.compile(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)')
 # A `$` the shell leaves as text, which the lexer hands on as a bare `$`: one
@@ -1176,8 +1185,8 @@ def _expanded_by_parent(names, words, texts):
     than `\\$NAME`. The shell expands those before a prefix assignment applies,
     so they take its value and not the prefix's (Q321)."""
     def ref(n, s, before=''):
-        return re.search(before + r'\$(?:\{%s\}|%s(?![A-Za-z0-9_]))' % (n, n),
-                         s)
+        return re.search(before + r'\$(?:\{%s(?:\}%s)|%s(?![A-Za-z0-9_]))' % (
+            n, '|:?[-=?]' if _operators else '', n), s)
     # In the text an odd run of backslashes escapes the `$`. The lexer has
     # already spent those, so a backslash left in a word is literal.
     even = r'(?<!\\)(?:\\\\)*'
@@ -1226,7 +1235,7 @@ def expand_word(tok, env, start=0):
         text = QuotedStr(text)
         text.quoted_runs = tuple((a - start, b - start, c)
                                  for a, b, c in tok.quoted_runs if a >= start)
-    if "'" not in getattr(tok, 'quotes', ()) or not VAR_REF_RE.search(text):
+    if "'" not in getattr(tok, 'quotes', ()) or not _var_refs(text):
         return expand_vars(text, env)
     return Readings.of(expand_vars(text, env), {text})
 
@@ -1242,26 +1251,67 @@ def _expand_outside_single_quotes(tok, env):
         return tok
     single = [(a, b) for a, b, c in runs if c == "'"]
     return _filled(tok, [ref for ref in _var_refs(tok) if not any(
-        a <= ref[0] < b for a, b in single)], env)
+        a <= ref.start < b for a, b in single)], env)
+
+
+class Unset(str):
+    """The empty value of a name the command is known to have unset. `${C-x}`
+    gives `x` for it, and nothing for a name set to the empty string."""
+
+
+def _cuts(refs, env):
+    """`(start, end, text)` for each stretch that `refs` replace. Where an
+    operator gives its default, that is what stands around the default."""
+    cuts, done = [], 0
+    for ref in refs:
+        if ref.start < done or ref.name not in env:
+            continue
+        text = env[ref.name]
+        if ref.op and (isinstance(text, Unset)
+                       or not text and ref.op[0] == ':'):
+            if ref.op[-1] != '?':   # bash stops there, and runs nothing
+                cuts += [(ref.start, ref.at, None), (ref.stop, ref.end, None)]
+            continue
+        cuts.append((ref.start, ref.end, str(text)))
+        done = ref.end
+    return sorted(cuts, key=lambda c: c[:2])
 
 
 def _filled(value, refs, env):
     """`value` with each of `refs` that `env` holds replaced. A value that
     names itself grows to the square of its length, so where the names add
     more than four of the longest, or of `_VALUE_MAX`, each reads as dropped."""
-    refs = [(start, end, str(env[name])) for start, end, name in refs
-            if name in env]
-    sizes = [len(text) for _, _, text in refs]
+    cuts = _cuts(refs, env)
+    sizes = [len(text or '') for _, _, text in cuts]
     over = sum(sizes) > 4 * max([_VALUE_MAX, *sizes])
     out, at = [], 0
-    for start, end, text in refs:
-        out += [value[at:start], _DROPPED if over else text]
+    for start, end, text in cuts:
+        out += [value[at:start],
+                '' if text is None else _DROPPED if over else text]
         at = end
     return ''.join(out) + value[at:]
 
 
+def _loosened(env, refs):
+    """The names in `refs` that an operator gives its default where they are
+    empty, and that may be, since each holds an expansion: each with that
+    reading added."""
+    names = {r.name for r in refs if r.op[:1] == ':' and r.name in env}
+    return {n: Readings.of(env[n], {env[n], ''}) for n in names
+            if any(map(_may_be_empty, _choices(env[n])))}
+
+
+@functools.lru_cache(maxsize=1024)
+def _may_be_empty(value):
+    """Whether `value` is empty where every name it reads is."""
+    if value is None:
+        return False   # unset, which is a reading of its own
+    refs = _var_refs(value)
+    return (_filled(value, refs, {r.name: '' for r in refs}) or '$')[0] in '$`'
+
+
 def expand_vars(value, env):
-    """Expand simple `$NAME` / `${NAME}` references in `value` against `env`.
+    """Expand the references `_var_refs` finds in `value` against `env`.
 
     Conservative by construction: an undefined name is left LITERAL (`$CTX`
     stays `$CTX`) rather than blanked, so an unresolvable target stays UNKNOWN
@@ -1279,37 +1329,88 @@ def expand_vars(value, env):
     return out
 
 
+# Whether `${NAME:-x}` reads as the value of NAME, and the clock time by which
+# reading it that way has to end. `judge` sets both.
+_operators, _deadline = False, None
+# A reference: its span, its name, and for `${NAME:-x}` the operator and the
+# span of `x`. `nested` says a command substitution holds it.
+Ref = collections.namedtuple('Ref', 'start end name op at stop nested')
+
+
+class OutOfTime(Exception):
+    """Reading the values took longer than `judge` allows."""
+
+
+def _in_time():
+    if _deadline is not None and time.monotonic() > _deadline:
+        raise OutOfTime
+
+
 def _var_refs(value):
-    """`(start, end, name)` for each simple reference in `value`. Where the
+    """A `Ref` for each reference in `value` that gives a name's whole value,
+    in order, with those a default holds after the one it belongs to. Where the
     lexer stripped a quote or escape from just after a bare name, a quoted
     run begins or ends inside the match, and the name ends there, as the
     shell's did: `$X"x"` reads `$X` (Q424)."""
-    cuts = {p for a, b, _ in getattr(value, 'quoted_runs', ()) for p in (a, b)}
-    refs = []
-    for m in VAR_REF_RE.finditer(value):
-        start, end, name = m.start(), m.end(), m.group(1) or m.group(2)
-        cut = min((p for p in cuts if start + 1 < p < end), default=None)
-        if m.group(2) and cut is not None:
-            end, name = cut, value[start + 1:cut]
-        refs.append((start, end, name))
-    return refs
+    _in_time()
+    if '$' not in value:
+        return []
+    edges = sorted({p for a, b, _ in getattr(value, 'quoted_runs', ())
+                    for p in (a, b)})
+    # What is open, innermost last: the text that closes it, and for a `${` its
+    # index in `refs`, or None where it is not one of them.
+    refs, opened, bodies = [], [], 0
+    for m in _SCAN_RE.finditer(value):
+        text, (start, end) = m.group(), m.span()
+        braced, op, bare = m.groups()
+        closer, at = opened[-1] if opened else (None, None)
+        if text == closer:
+            opened.pop()
+            if closer != '}':
+                bodies -= 1
+            elif at is not None:
+                refs[at] = refs[at]._replace(stop=start, end=end)
+        elif bare:
+            cut = min([*edges[(at := bisect.bisect(edges, start + 1)):at + 1],
+                       end])
+            refs.append(Ref(start, cut, value[start + 1:cut], '', cut, cut,
+                            bodies > 0))
+        elif op == '}':
+            refs.append(Ref(start, end, braced, '', end, end, bodies > 0))
+        elif text[:2] == '${':
+            opened.append(('}', len(refs) if braced else None))
+            if braced:
+                refs.append(Ref(start, None, braced, op, end, None, bodies > 0))
+        elif text in ('$(', '`') or text == '(' and closer == ')':
+            opened.append(('`' if text == '`' else ')', None))
+            bodies += 1
+    # The lexer ends an unquoted word at a space inside the braces, so one left
+    # open there runs to the end of the word.
+    if not _operators:
+        return [r for r in refs if not r.op]
+    whole = None if re.search(r'\s', value) else len(value)
+    return [r if r.end is not None else r._replace(stop=whole, end=whole)
+            for r in refs if r.end is not None or whole is not None]
 
 
 def _expand(value, env, held):
     refs = [r for r in _var_refs(value)
-            if not any(a < r[0] < b for a, b in held)]
+            if not any(a < r.start < b for a, b in held)]
+    loosened = _loosened(env, refs)
+    if loosened:
+        env = {**env, **loosened}
 
     def sub(env):
         return _filled(value, refs, env)
     out = sub(env)
     # A name with several readings gives a value with several (Q301).
-    forked = sorted({name for _, _, name in refs
-                     if isinstance(env.get(name), Readings)})
+    forked = sorted({r.name for r in refs
+                     if isinstance(env.get(r.name), Readings)})
     if not forked:
         return out
     alts = _alternatives(env, forked)
     if alts is None:
-        alts, _ = _singles(env, forked, [name for _, _, name in refs])
+        alts, _ = _singles(env, forked, [r.name for r in refs])
         out = sub(alts[0])
     return Readings.of(out, {sub(a) for a in alts})
 
@@ -1401,6 +1502,8 @@ class Readings(str):
 def _choices(value):
     if value is None:
         return {None}
+    if isinstance(value, Unset):
+        return {'', None}
     return {str(value)} | set(getattr(value, 'others', ()))
 
 
@@ -1446,6 +1549,11 @@ _READINGS_BUDGET = 2000
 # inside calls multiply, and the hook's timeout lets a command run unjudged.
 _WORK_MAX = 20000
 
+# How many seconds after the hook starts `judge` stops reading `${NAME:-x}`
+# values. One scan can overrun it by about as long as the first pass took, and
+# past the timeout in `hooks.json` the command runs unjudged.
+_READ_SECONDS = 25
+
 # Commands that do the same, as far as the guard judges, whatever a variable
 # holds. A script is mostly these, so they leave the budget alone. So does a
 # call, whose body is judged with every reading of each name, unless the
@@ -1475,6 +1583,28 @@ class _Watched(dict):
         return super().get(name, default)
 
 
+def _defaults_assigned(words, env):
+    """`(name, value)` for each `${NAME:=x}` in `words` that may assign, with
+    `x` as one reading beside those the name has. One in single quotes is text,
+    and one in a command substitution assigns in a shell of its own. Defaults
+    inside defaults are read again at each level, so past a length they read as
+    dropped."""
+    length = 0
+    for word in words:
+        single = [(a, b) for a, b, c in getattr(word, 'quoted_runs', ())
+                  if c == "'"]
+        for ref in _var_refs(word):
+            if ref.op[-1:] != '=' or ref.nested or any(
+                    a <= ref.start < b for a, b in single):
+                continue
+            seen = _choices(env.get(ref.name))
+            if None in seen or ref.op == ':=' and any(map(_may_be_empty, seen)):
+                length += ref.stop - ref.at
+                value = _DROPPED if length > 4 * _VALUE_MAX \
+                    else expand_vars(word[ref.at:ref.stop], env)
+                yield ref.name, Readings.of(value, seen)
+
+
 def _idle(group, functions):
     return all(map(is_assignment, group)) or group[0] in _IDLE or (
         group[0] in functions and group[0] not in {
@@ -1487,6 +1617,10 @@ def _idle(group, functions):
 _LOOPS_MAX = 8
 
 
+def _plain(value):
+    return str(value) if isinstance(value, Readings) else value
+
+
 def _alternatives(env, names):
     """Each copy of `env` that picks another reading for one or more of
     `names`, every value flattened to a plain str, or None when there are too
@@ -1496,7 +1630,7 @@ def _alternatives(env, names):
     # Counted before any are built: they double with each name of two readings.
     if math.prod(map(len, per)) > _READINGS_MAX + 1:
         return None
-    base = {k: str(v) for k, v in env.items()}
+    base = {k: _plain(v) for k, v in env.items()}
     out = []
     for combo in itertools.product(*per):
         if all(c == str(env[n]) for c, n in zip(combo, names)):
@@ -1517,7 +1651,7 @@ def _singles(env, names, read, limit=_SINGLES_MAX):
     value of each name in `read` with the rest unknown, so a production value
     still denies (Q444). They come in the order of `read`, at most `limit`.
     Returns the copies, and whether any were left out."""
-    base = {k: str(v) for k, v in env.items() if k not in names}
+    base = {k: _plain(v) for k, v in env.items() if k not in names}
     single = [(n, v) for n in dict.fromkeys(read) if n in names
               for v in sorted(_choices(env[n]) - {None, _DROPPED})]
     return [base] + [{**base, n: v} for n, v in single[:limit]], \
@@ -1606,8 +1740,8 @@ def _expansion_pieces(tok, env, word):
     if runs is None and getattr(tok, 'quoted_from', None) is not None:
         return None
     runs = runs or ()
-    refs = [(start, (end, name)) for start, end, name in _var_refs(tok)
-            if name in env]
+    refs = [(start, (end, text))
+            for start, end, text in _cuts(_var_refs(tok), env)]
     marks = [(a, None) for a, b, _ in runs if a == b]
     pieces, at = [], 0
     for pos, ref in sorted(refs + marks,
@@ -1619,7 +1753,7 @@ def _expansion_pieces(tok, env, word):
             at = pos
             continue
         quoted = any(a <= pos < b for a, b, _ in runs)
-        pieces.append((str(env[ref[1]]), not quoted))
+        pieces.append((ref[1] or '', not quoted))
         at = ref[0]
     if tok[at:]:
         pieces.append((tok[at:], False))
@@ -1648,7 +1782,7 @@ def expand_argv(argv, env, ifs=None):
                 out += fields
                 continue
         if (tok and getattr(tok, 'quoted_from', None) is None
-                and _VAR_REFS_RE.fullmatch(tok)
+                and (_operators or _VAR_REFS_RE.fullmatch(tok))
                 and _VAR_REFS_RE.fullmatch(word)):
             word = MayVanish(word)
         elif getattr(tok, 'quoted_from', None) is not None:
@@ -1728,9 +1862,9 @@ def env_reshape_child(argv, child, unset=None):
         letters = tok[1:] if opt is None else tok[1:tok.index(opt[1], 1)]
         clears = tok == '-' or 'i' in letters
     if clears:
-        child.update(dict.fromkeys(child, ''))
+        child.update(dict.fromkeys(child, Unset() if _operators else ''))
     if opt in ('-u', '--unset') and value is not None:
-        child[value] = ''
+        child[value] = Unset() if _operators else ''
         if unset is not None:
             unset.add(value)
 
@@ -3961,7 +4095,7 @@ def ask_unread(group):
 
 def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                             out=None, tokens=None, known=None, reading=None,
-                            early=False):
+                            early=False, settled=False):
     """Findings for a full command string: tokenize, split into simple
     commands, evaluate each. Recurses (bounded) into `sh -c '...'` and
     `eval ...` bodies so a quoted nested command can't ride past the guard.
@@ -3974,13 +4108,15 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     leaves behind, under 'shell' and 'exported', and only once every segment
     has been read -- an unparseable or too-deep string leaves it empty.
     `early` says a `return` may end it part-way, so each name it assigns is
-    left with every value it held."""
+    left with every value it held. `settled` says `tokens` is one command and
+    `shell` one of the readings of it, so no more are added."""
     findings = []
     override = False
     session_reason = None
     if depth > 3:
         return findings, override, session_reason
     work = ctx.setdefault('work', [0])
+    _in_time()
     if depth and work[0] > _WORK_MAX:
         return [ask_unbounded()], override, session_reason
     size = 0
@@ -4207,7 +4343,15 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # Only the names this segment can read: the exported ones and those
         # its words reference. The rest wait for a segment that reads them,
         # so they do not count toward the cap (Q377).
-        named = _REFERENCED_RE.findall(' '.join(group))
+        text = ' '.join(group)
+        named = _REFERENCED_RE.findall(text)
+        loosened = {}
+        if '${' in text and not settled:
+            for name, value in _defaults_assigned(group, shell_env):
+                _assign_var({name: _bounded(value, limit)}, None, defining,
+                            live, functions, shell_env, exported)
+            loosened = _loosened(
+                shell_env, [r for w in group for r in _var_refs(w)])
         read = set(exported) | set(named)
         # Every word is split on IFS, so it is read wherever a word expands.
         # A value holding a substitution the guard did not run may be the
@@ -4219,6 +4363,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         read.add('IFS')
         held = {n: shell_env.get(n, exported.get(n))
                 for n in (set(shell_env) | set(exported)) & read}
+        held.update(loosened)
         forked = sorted(n for n, v in held.items()
                         if isinstance(v, Readings) or _DROPPED in v)
         # Names with a value this command is not judged with.
@@ -4226,7 +4371,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         idle = _idle(group, functions)
         if forked and not idle:
             # Judge the command once more under each other reading (Q301).
-            view = {**exported, **shell_env}
+            view = {**exported, **shell_env, **loosened}
             alts = _alternatives(view, forked)
             if alts is None or budget[depth > 0] < len(alts):
                 alts, cut = _singles(
@@ -4241,11 +4386,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     break
                 before = work[0]
                 alt_shell = {k: alt[k] for k in shell_env if k in alt}
-                alt_exported = {k: alt[k] if k in forked else str(v)
+                alt_exported = {k: alt[k] if k in forked else _plain(v)
                                 for k, v in exported.items() if k in alt}
                 findings += evaluate_command_string(
                     None, ctx, depth, alt_exported, alt_shell,
-                    tokens=list(group), known=(functions, bodies))[0]
+                    tokens=list(group), known=(functions, bodies),
+                    settled=True)[0]
                 budget[depth > 0] -= work[0] - before
         seg_env, argv_raw = extract_env_prefix(group, shell_env, limit)
         # This segment's inline `A=x cmd` assignments, already resolved. They
@@ -4264,7 +4410,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             findings += evaluate_command_string(
                 None, ctx, depth, dict(exported), dict(shell_env),
                 tokens=list(group), known=(functions, bodies),
-                reading='shell')[0]
+                reading='shell', settled=settled)[0]
         # What the command behind the wrappers inherits: child_env as `env`
         # and `sudo` reshape it. Not merged into same_shell, which the parent
         # expands the arguments against before `env` runs (Q269).
@@ -4620,6 +4766,38 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     return findings, override, session_reason
 
 
+def judge(command, ctx):
+    """`evaluate_command_string` for the whole command. One that holds a
+    `${NAME:-x}` is judged twice: with each left as text, so a word in the
+    default decides, and with each read as the value NAME has. Either may
+    object. The guard can be wrong about a value -- `sudo` drops it, a file the
+    command sources may set it -- so reading one never lifts what the text
+    earned (Q507)."""
+    global _operators, _deadline
+    started = time.monotonic()
+    result = evaluate_command_string(command, dict(ctx))
+    findings, override, session_reason = result
+    if not _OPERATOR_RE.search(command) or session_reason is None and any(
+            sev == DENY for sev, _r, _t in findings):
+        return result
+    _operators, _deadline = True, started + _READ_SECONDS
+    try:
+        more, also, reason = evaluate_command_string(command, dict(ctx))
+    except Exception as error:  # noqa: BLE001 — what the text earned stands
+        # Left to run on, the hook times out and the command goes through.
+        late = isinstance(error, OutOfTime)
+        if not late and os.environ.get('PROD_GUARD_DEBUG') == '1':
+            raise
+        return findings + [(
+            ASK, 'prod-guard: could not work out the `${NAME:-default}` values '
+            'in this command%s; write the target out literally'
+            % (' in time' if late else ''), ())], override, session_reason
+    finally:
+        _operators, _deadline = False, None
+    return (more + findings, override and also,
+            session_reason if reason is not None else None)
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -4641,7 +4819,7 @@ def main():
         # targets it hit; nothing is ever emitted from this branch.
         if 'PROD_GUARD_SESSION_OVERRIDE' not in command:
             return
-        findings, _, session_reason = evaluate_command_string(command, ctx)
+        findings, _, session_reason = judge(command, ctx)
         if session_reason is None:
             return
         targets = {t for sev, _r, gts in findings if sev == DENY and gts
@@ -4649,7 +4827,7 @@ def main():
         record_session_grants(data.get('session_id'), targets, session_reason)
         return
 
-    findings, override, session_reason = evaluate_command_string(command, ctx)
+    findings, override, session_reason = judge(command, ctx)
     if not findings:
         return  # nothing to object to: defer to normal permissions
 
