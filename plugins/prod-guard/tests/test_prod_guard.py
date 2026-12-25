@@ -981,10 +981,30 @@ class ExpandVarsTests(unittest.TestCase):
         # These $ forms are NOT simple refs: left untouched so the value stays
         # literal and errs toward a prompt/deny rather than a wrong expansion.
         env = {"V": "kind-ci"}
-        for form in ("${V:-def}", "${V:+alt}", "${V:=def}", "${V?err}",
+        for form in ("${V:+alt}", "${V+alt}", "${V%x}", "${V/a/b}", "${V:0:2}",
                      "${#V}", "${!V}", "$(get-ctx)", "$((1+2))",
                      "$1", "$@", "$$", "$?"):
             self.assertEqual(guard.expand_vars(form, env), form, form)
+
+    def test_an_operator_that_reads_the_name_whole(self):
+        # (form, C=kind-ci, C empty, C unset by `env -u`), as bash reads them.
+        # Where bash stops with an error the form is left as written.
+        for form, held, empty, unset in (
+                ("${C:-x}", "kind-ci", "x", "x"), ("${C-x}", "kind-ci", "", "x"),
+                ("${C:=x}", "kind-ci", "x", "x"), ("${C=x}", "kind-ci", "", "x"),
+                ("${C:?x}", "kind-ci", "${C:?x}", "${C:?x}"),
+                ("${C?x}", "kind-ci", "", "${C?x}"),
+                ("a${C:-$D}b", "akind-cib", "adevb", "adevb"),
+                ("${C:-${D:-x}}", "kind-ci", "dev", "dev"),
+                ("${C:-${E:-x}}", "kind-ci", "${E:-x}", "${E:-x}"),
+                ("${C:-$(f \"{}\" })}", "kind-ci", "$(f \"{}\" })", "$(f \"{}\" })"),
+                ("${C:-x", "kind-ci", "x", "x")):
+            for value, want in (("kind-ci", held), ("", empty),
+                                (guard.Unset(), unset)):
+                with self.subTest(form=form, value=value, kind=type(value)):
+                    self.assertEqual(guard.expand_vars(
+                        form, {"C": value, "D": "dev"}), want)
+            self.assertEqual(guard.expand_vars("${C:-x}", {"D": "dev"}), "${C:-x}")
 
     def test_prefix_resolves_left_to_right(self):
         env, _ = guard.extract_env_prefix(
@@ -1445,6 +1465,126 @@ class VariableExpansionDecisionTests(unittest.TestCase):
         decision, reason = run_hook(
             "C=kind-ci; eval \"'\"; kubectl --context $C delete ns x")
         self.assertIsNone(decision, reason)
+
+
+class DefaultValueTests(unittest.TestCase):
+    """`${C:-x}` and the operators like it give the value the name has (Q507).
+    Each verdict here was compared with what bash 5.3.15 passed kubectl."""
+
+    P = "gke_acme_prod-us"
+
+    def check(self, rows, **kwargs):
+        for command, want in rows:
+            command = re.sub(r"\bK ", "kubectl delete ns x --context ",
+                             command.replace("PROD", self.P))
+            with self.subTest(command=command[:200]):
+                self.assertIn("kubectl", command)
+                self.assertEqual(run_hook(command, **kwargs)[0], want)
+
+    def test_a_known_value_is_read_and_not_the_default(self):
+        self.check([(row % op, want) for op in (":-", "-", ":=", "=", ":?", "?")
+                    for row, want in (
+                        ("C=PROD; K ${C%skind-ci}", "deny"),
+                        ('C=PROD; K "${C%skind-ci}"', "deny"),
+                        ("C=kind-ci; K ${C%sPROD}", None),
+                        ("K ${C%skind-ci}", None),
+                        ("K ${C%sPROD}", "deny"))])
+
+    def test_a_name_that_may_be_unset_or_empty_takes_both(self):
+        self.check([
+            ("C=; K ${C:-kind-ci}", None),
+            ("C=; K ${C:-PROD}", "deny"),
+            ("unset C; K ${C-PROD}", "deny"),
+            ("test -f y && C=PROD; K ${C:-kind-ci}", "deny"),
+            ("test -f y && C=kind-ci; K ${C:-PROD}", "deny"),
+            ("C=kind-ci; test -f y && C=; K ${C:-PROD}", "deny"),
+            ("C=kind-ci; test -f y && C=; K ${C:-kind-dev}", None),
+            ("C=$(cat f); K ${C:-kind-ci}", "ask"),
+            ("C=$D; K ${C:-PROD}", "deny"),
+            ("C=${D:-kind-ci}; K ${C:-PROD}", None),
+            ("unset C; K ${C:-${C=kind-ci}}", None),
+            # `env -u` unsets the name, where `C=` leaves it empty.
+            ("export C=x; env -u C bash -c 'K kind-ci${C--prod-us}'", "deny"),
+            ("export C=x; C= bash -c 'K kind-ci${C--prod-us}'", None),
+            ("export C=x; env -u C bash -c "
+             "'D=od; test -f y && D=x; K kind-ci-${C-pr}$D'", "deny"),
+        ])
+
+    def test_defaults_that_hold_more(self):
+        self.check([
+            ('C=PROD; K "${C:-$D}"', "deny"),
+            ('D=PROD; K "${C:-$D}"', "deny"),
+            ('C=kind-ci; D=PROD; K "${C:-$D}"', None),
+            ("C=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+            ("D=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+            ("C=PROD; K ${C:-$(echo kind-ci)}", "deny"),
+            ("C=PROD; K ${C:-`echo kind-ci`}", "deny"),
+            ('C=PROD; K ${C:-"kind ci"}', "deny"),
+            ("C=PROD; K ${C:-kind-ci }", "deny"),
+        ])
+
+    def test_the_value_goes_wherever_the_name_does(self):
+        self.check([
+            ("C=PROD; C=${C:-kind-ci}; K $C", "deny"),
+            ("C=PROD; if true; then C=${C:-kind-ci}; K $C; fi", "deny"),
+            ("C=PROD; { C=${C:-kind-ci}; K $C; } | cat", "deny"),
+            ("C=PROD; export D=${C:-kind-ci}; K $D", "deny"),
+            ("f() { K ${C:-kind-ci}; }; C=PROD; f", "deny"),
+            ('C=PROD; bash -c "K ${C:-kind-ci}"', "deny"),
+            ("C=PROD; bash -c 'K ${C:-kind-ci}'", None),
+            ("export C=PROD; bash -c 'K ${C:-kind-ci}'", "deny"),
+            ("C=kind-ci; D='${C:-x}'; C=PROD; eval K $D", "deny"),
+            ("C=PROD; C=kind-ci K ${C:-x}", "deny"),
+            ("C=kind-ci K ${C:-PROD}", "deny"),
+            ("X='kubectl --context PROD'; ${X:-echo} delete ns x", "deny"),
+            ("X=; ${X:-} kubectl --context PROD delete ns x", "deny"),
+        ])
+
+    def test_an_assigning_operator_adds_the_default(self):
+        # `kind-ci$C` keeps the empty reading a sandbox, so a deny here is the
+        # assigned value.
+        self.check([(row + "; K kind-ci$C", want) for row, want in (
+            ("C=; true", None),
+            ("C=; : ${C:=-prod-us}", "deny"),
+            ("C=; : ${C=-prod-us}", None),
+            ("unset C; : ${C=-prod-us}", "deny"),
+            ("C=-dev; : ${C:=-prod-us}", None),
+            ("C=; { : ${C:=-prod-us}; }", "deny"),
+            ("C=; echo ${D:-${C:=-prod-us}}", "deny"),
+            ("f() { : ${C:=-prod-us}; }; C=; f", "deny"),
+            ("C=; bash -c \": ${C:=-prod-us}\"", "deny"),
+            # In a shell of its own, or as text.
+            ("C=; x=$(echo ${C:=-prod-us})", None),
+            ("C=; echo `: ${C:=-prod-us}`", None),
+            ("C=; echo ${C:=-prod-us} | cat", None),
+            ("C=; ( : ${C:=-prod-us} )", None),
+            ("C=; bash -c ': ${C:=-prod-us}'", None),
+            ("C=; echo '${C:=-prod-us}'", None))])
+        self.check([(": ${C:=PROD}; K $C", "deny"),
+                    (": ${C:=kind-ci}; K $C", "ask")])
+
+    def test_a_name_from_the_hooks_own_environment(self):
+        # The shell may not have it, so the default still counts.
+        self.check([("K ${C:-kind-ci}", "deny"),
+                    ("D=${C:-kind-ci}; K $D", "deny")],
+                   env_extra={"C": self.P})
+        self.check([("K ${C:-PROD}", "deny"), ("K ${C:-kind-dev}", None),
+                    ("D=${C:-PROD}; K $D", "deny")],
+                   env_extra={"C": "kind-ci"})
+
+    def test_many_defaults_do_not_stall(self):
+        nest = "K " + "".join("${N%d:=" % i for i in range(500)) + "PROD" + "}" * 500
+        self.check([
+            (nest, "deny"),
+            ("C=$(x); " + "K ${C:-kind-ci}; " * 300, "ask"),
+            ("C=$(x); K " + "${C:-a}" * 3000, "ask"),
+            ("; ".join(": ${C:=v%d}" % i for i in range(500)) + "; K $C", "ask"),
+        ])
+        # Each default is read again inside the one around it, up to a length.
+        word = "${C:=" * 2000 + "x" + "}" * 2000
+        values = [v for _, v in guard._defaults_assigned([word], {})]
+        self.assertEqual(len(values), 2000)
+        self.assertLess(sum(map(len, values)), 10 * guard._VALUE_MAX)
 
 
 class KubectlDecisionTests(unittest.TestCase):
