@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,11 @@ import unittest
 import unittest.mock
 from importlib import util
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:
+    resource = None   # Windows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "bash-prod-guard.py"
@@ -135,8 +141,25 @@ def pulumi_workspace_path(home, cwd, name, ext=".yaml", pulumi_home=None):
     return os.path.join(ws_dir, "%s-%s-workspace.json" % (name, digest))
 
 
+def run_capped(argv, payload, env, cwd, cpu=30):
+    """Run `argv`, failing once it has used `cpu` seconds of processor time.
+    A busy machine stretches the wall clock many times over and that about
+    twice, so a hook that stalls fails and one that waits its turn does not
+    (Q413). One that hangs without working meets the wall-clock limit, ten
+    times as long."""
+    def cap():
+        hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, hard))
+    r = subprocess.run(argv, input=payload, capture_output=True, text=True,
+                       env=env, cwd=cwd, timeout=10 * cpu,
+                       preexec_fn=cap if resource else None)
+    if resource and r.returncode == -signal.SIGXCPU:
+        raise AssertionError("hook used more than %ds of CPU time" % cpu)
+    return r
+
+
 def run_hook(command, home=None, env_extra=None, cwd=None,
-             permission_mode=None, payload=None, timeout=30):
+             permission_mode=None, payload=None, cpu=30):
     """Invoke the hook as a subprocess; return the decision string or None
     (defer). Uses a minimal, controlled environment so the developer's real
     kubeconfig / cloud configs can never leak into a test verdict."""
@@ -155,10 +178,10 @@ def run_hook(command, home=None, env_extra=None, cwd=None,
             payload["cwd"] = cwd
         if permission_mode:
             payload["permission_mode"] = permission_mode
-    r = subprocess.run(
+    r = run_capped(
         [sys.executable, str(SCRIPT)],
-        input=json.dumps(payload) if isinstance(payload, dict) else payload,
-        capture_output=True, text=True, env=env, cwd=home, timeout=timeout)
+        json.dumps(payload) if isinstance(payload, dict) else payload,
+        env, home, cpu)
     if r.returncode != 0:
         raise AssertionError("hook crashed: %s" % r.stderr)
     if not r.stdout.strip():
@@ -170,6 +193,14 @@ def run_hook(command, home=None, env_extra=None, cwd=None,
     # permission settings and the sibling guards — see docs/design.md.
     assert decision in ("ask", "deny"), "guard emitted forbidden decision %r" % decision
     return decision, out["permissionDecisionReason"]
+
+
+@unittest.skipIf(resource is None, "no CPU limit on this platform")
+class RunCappedTests(unittest.TestCase):
+    def test_a_script_that_never_finishes_fails(self):
+        with self.assertRaisesRegex(AssertionError, "more than 1s of CPU"):
+            run_capped([sys.executable, "-c", "while True: pass"], "",
+                       {}, None, cpu=1)
 
 
 class ClassifyTests(unittest.TestCase):
@@ -4580,8 +4611,7 @@ class SpecialCaseTests(unittest.TestCase):
                     ("kubectl --context gke_acme_prod-us delete ns x", "deny"),
                     ("kubectl --context $N0 delete ns x", "ask")):
                 with self.subTest(count=count, cmd=cmd):
-                    self.assertEqual(run_hook(body % cmd, home=home,
-                                              timeout=60)[0], want)
+                    self.assertEqual(run_hook(body % cmd, home=home)[0], want)
 
     def test_a_command_word_past_a_limit_is_never_passed_over(self):
         # An unknown command word gets no verdict, so a name dropped past a
@@ -4622,8 +4652,7 @@ class SpecialCaseTests(unittest.TestCase):
                 (many + ' echo "$X"; Y=$X', None),
                 (fork(4) + "ls " + refs(4), None)):
             with self.subTest(cmd=cmd[:120], end=cmd[-40:]):
-                self.assertEqual(run_hook(cmd, home=home,
-                                          timeout=60)[0], want)
+                self.assertEqual(run_hook(cmd, home=home)[0], want)
 
     def test_a_long_script_never_passes_over_a_command_word(self):
         # Three exported names of two readings cost seven more judgements a
@@ -4640,12 +4669,10 @@ class SpecialCaseTests(unittest.TestCase):
                              ("kubectl get pods\n", "ask")):
             with self.subTest(filler=filler):
                 self.assertEqual(run_hook(
-                    head + filler * 400 + tail, home=home,
-                    timeout=60)[0], want)
+                    head + filler * 400 + tail, home=home)[0], want)
         # A command written out asks nothing, whatever its arguments hold.
         self.assertIsNone(run_hook(
-            head + "make step\n" * 400 + "ls $A", home=home,
-            timeout=60)[0])
+            head + "make step\n" * 400 + "ls $A", home=home)[0])
         # Past the budget a dropped value may be the command, or hold a flag
         # that names the target, wherever the command reads it.
         head += "make step\n" * 400
@@ -4663,7 +4690,7 @@ class SpecialCaseTests(unittest.TestCase):
                            (f + "ls $F; kubectl get pods", None)):
             with self.subTest(tail=tail):
                 self.assertEqual(run_hook(
-                    head + tail, home=home, timeout=60)[0], want)
+                    head + tail, home=home)[0], want)
         # A function may take the name of one of those commands.
         self.assertEqual(run_hook(
             'echo() { $X; }; X="kubectl --context gke_acme_prod-us delete ns '
@@ -4692,12 +4719,12 @@ class SpecialCaseTests(unittest.TestCase):
             for tail, want in tails if "bash" in shape else tails[:1]:
                 with self.subTest(shape=shape[-12:], tail=tail):
                     self.assertEqual(run_hook(
-                        body + tail, home=home, timeout=60)[0], want)
+                        body + tail, home=home)[0], want)
         # One body, which no later command waits behind.
         one = "bash -c '%s' %s; " % ("ls; " * 4000, refs)
         self.assertEqual(run_hook(
             fork + one + "kubectl --context gke_acme_prod-us delete ns x",
-            home=home, timeout=60)[0], "deny")
+            home=home)[0], "deny")
         # The budget runs out before the reading that holds production.
         p = "kubectl --context gke_acme_prod-us delete ns x"
         for lines, want in ((1, "deny"), (2100, "ask")):
@@ -4705,7 +4732,7 @@ class SpecialCaseTests(unittest.TestCase):
                 self.assertEqual(run_hook(
                     'P="echo hi; %s"; y && P="%s"; A=1; y && A=2; '
                     'eval "$P $A"' % (p, "date; " * lines + ":"),
-                    home=home, timeout=60)[0], want)
+                    home=home)[0], want)
 
     def test_a_call_may_leave_a_name_as_it_was(self):
         # bash 5.3.15 runs `$X` with the production value in each, with no
@@ -4777,7 +4804,7 @@ class SpecialCaseTests(unittest.TestCase):
                 self.assertEqual(run_hook(
                     "a() { %s}; b() { %s}; c() { %s}; %s" % (
                         body * n, "a; " * n, "b; " * n, "c; " * n) + tail,
-                    home=home, timeout=60)[0], want)
+                    home=home)[0], want)
 
     def test_an_append_keeps_each_value_of_the_name(self):
         # bash 5.3.15 prints a production value for `$C` in each of the first
@@ -4918,8 +4945,7 @@ class SpecialCaseTests(unittest.TestCase):
                  + 'echo "$L"; ls "$L"; done', None),
                 ("X=aaaaaaaa; " + "X+=$X; " * 60 + d, "deny")):
             with self.subTest(end=cmd[-60:]):
-                self.assertEqual(run_hook(cmd, home=home,
-                                          timeout=60)[0], want)
+                self.assertEqual(run_hook(cmd, home=home)[0], want)
 
     def test_a_name_with_no_body_to_call_does_not_crash(self):
         # A `case` pattern spells the name that stands for a sourced file's
@@ -4945,7 +4971,7 @@ class SpecialCaseTests(unittest.TestCase):
                 (8, "kubectl --context kind-ci delete ns x", None)):
             with self.subTest(n=n, cmd=cmd):
                 self.assertEqual(run_hook(
-                    nest(n, cmd), home=home, timeout=60)[0], want)
+                    nest(n, cmd), home=home)[0], want)
         # Prose in a heredoc opens loops nothing closes, which run nothing.
         for end in ("", "done\n"):
             with self.subTest(end=end):
@@ -4966,7 +4992,7 @@ class SpecialCaseTests(unittest.TestCase):
                 with self.subTest(b=b, cmd=cmd):
                     self.assertEqual(run_hook(
                         "for i in 1; do %s; done; ls %s; %s"
-                        % (body, read, cmd), home=home, timeout=60)[0], want)
+                        % (body, read, cmd), home=home)[0], want)
 
     def test_an_assignment_that_runs_apart_reaches_nothing_after_it(self):
         # A pipeline stage, a backgrounded list and a subshell each fork, so
@@ -5221,11 +5247,11 @@ class SpecialCaseTests(unittest.TestCase):
                     with self.subTest(head=head):
                         self.assertIsNone(run_hook(
                             head + "echo done", home=home, env_extra=many,
-                            timeout=10)[0])
+                            cpu=10)[0])
                         self.assertEqual(run_hook(
                             head + "kubectl --context gke_acme_prod-us "
                             "delete ns x", home=home, env_extra=many,
-                            timeout=10)[0], "deny")
+                            cpu=10)[0], "deny")
 
     def test_a_source_behind_a_list_operator_keeps_a_production_target(self):
         # However many names the session inherited (Q462). Judged in process,
@@ -6252,8 +6278,7 @@ class WiringTests(unittest.TestCase):
             cmd = json.load(f)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         outputs = []
         for argv in ([sys.executable, str(SCRIPT)], ["/bin/sh", "-c", cmd]):
-            r = subprocess.run(argv, input=payload, capture_output=True,
-                               text=True, env=env, cwd=home, timeout=30)
+            r = run_capped(argv, payload, env, home)
             self.assertEqual(r.returncode, 0, "%s: %r" % (argv[0], r.stderr))
             outputs.append(r.stdout)
         # Two silent defers would compare equal, so pin the decision too.
