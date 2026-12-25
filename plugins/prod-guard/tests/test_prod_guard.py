@@ -2060,6 +2060,8 @@ class FunctionBodyTests(unittest.TestCase):
              "deny"),
             ("g() { function f { K ${1:-kind-ci}; }; f $1; }; g PROD", "deny"),
             ("g() { { K ${1:-kind-ci}; }; }; g PROD", "deny"),
+            ("C=PROD; f() ( { C=kind-ci; }; K $C ); f", None),
+            ("C=kind-ci; f() ( { C=PROD; } ); f; K $C", None),
         ])
 
     def test_a_redefinition_bash_may_not_keep_leaves_both_bodies(self):
