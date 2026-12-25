@@ -127,7 +127,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from bouncer_parse import (                                   # noqa: E402
     ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
     _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks, _subscript_end,
-    command_substitutions, is_assignment, lex, note_discarded_writes,
+    command_substitutions, is_assignment, is_operator, lex, note_discarded_writes,
     process_substitutions, split_assignment, split_operator_runs, strip_comments,
     strip_sh_keywords,
 )
@@ -934,6 +934,9 @@ def split_separator_runs(tokens):
     """
     out = []
     for t in tokens:
+        if getattr(t, 'quoted_from', None) is not None:
+            out.append(t)
+            continue
         parts = split_operator_runs([t])
         if len(parts) > 1 and all(p in SEPARATORS for p in parts):
             out += parts
@@ -944,14 +947,16 @@ def split_separator_runs(tokens):
     return out
 
 
-def _has_body_substitution(line):
-    """True if a heredoc body line contains a construct the shell would execute
-    when the delimiter is UNQUOTED: command substitution (`$(…)`, `` `…` ``) or
-    process substitution (`<(…)`/`>(…)`). Mirrors `has_shell_substitution`'s
-    intent at the raw-string level (before tokenization). Deliberately coarse —
+def _has_body_substitution(body):
+    """True if a heredoc body contains a construct the shell would execute when
+    the delimiter is UNQUOTED: command substitution (`$(…)`, `` `…` ``, a
+    funsub) or process substitution (`<(…)`/`>(…)`). Mirrors
+    `has_shell_substitution`'s intent at the raw-string level (before
+    tokenization). Deliberately coarse —
     `$((` arithmetic is matched by `$(` too, which only makes us bail toward the
     safe (unstripped -> defer) path, never toward allowing."""
-    return '$(' in line or '`' in line or '<(' in line or '>(' in line
+    return any(s in body for s in ('$(', '`', '<(', '>(')) \
+        or bool(FUNSUB_RE.search(body))
 
 
 def _read_heredoc_delim(cmd, i):
@@ -994,11 +999,13 @@ def _consume_heredoc_bodies(cmd, i, pending):
     or `#` surround them, so they come back as the operand of a `:` and the
     text around them is dropped: an apostrophe there would open a quote over
     the commands after the body. A body `_has_body_substitution` doubts always
-    leaves one, so the command still never reaches `allow`."""
+    leaves one, so the command still never reaches `allow`. A `cd` in a funsub
+    moves the shell when a builtin takes the heredoc and not when a program
+    does, so one goes behind a `||`, which leaves the cwd after it unknown."""
     n = len(cmd)
-    live = ''
+    live, moves = '', False
     for delim, strip_tabs, quoted in pending:
-        start, doubted = i, False
+        start = i
         while True:
             if i >= n:
                 return None
@@ -1006,14 +1013,16 @@ def _consume_heredoc_bodies(cmd, i, pending):
             line, nxt = (cmd[i:], n) if end == -1 else (cmd[i:end], end + 1)
             if (line.lstrip('\t') if strip_tabs else line) == delim:
                 break
-            doubted = doubted or not quoted and _has_body_substitution(line)
             i = nxt
-        if doubted:
-            body, spans = cmd[start:i], []
-            command_substitutions(body, quotes=False, spans=spans)
+        # bash joins a line ending in a backslash to the next before it expands.
+        body = '' if quoted else re.sub(r'(\\[^\n])|\\\n', r'\1', cmd[start:i])
+        if _has_body_substitution(body):
+            spans, funsubs = [], []
+            command_substitutions(body, quotes=False, spans=spans, funsubs=funsubs)
+            moves = moves or any(funsubs)
             live += ''.join(body[a:b] for a, b in spans) or '$(:)'
         i = nxt
-    return i, live and f': "{live}"\n'
+    return i, live and f'{": || " if moves else ""}: "{live}"\n'
 
 
 def command_text(cmd):
@@ -1235,7 +1244,8 @@ def has_shell_substitution(tokens):
             if subs is None or any(not is_pure_substitution(s) for s in subs):
                 return True
             continue                           # every substitution is pure — safe
-        if t and all(c in PUNCT_CHARS for c in t) and t not in SEPARATORS and t not in REDIR:
+        if t and all(c in PUNCT_CHARS for c in t) and t not in SEPARATORS and t not in REDIR \
+                and getattr(t, 'quoted_from', None) is None:
             return True
     return False
 
@@ -1295,13 +1305,13 @@ def command_segments(tokens, tail=None):
 
     while i < len(tokens):
         t = tokens[i]
-        if t in SEPARATORS:
+        if is_operator(t, SEPARATORS):
             close()
             marks.append(t)
             cur, writes = [], False
             i += 1
             continue
-        if t in REDIR:
+        if is_operator(t, REDIR):
             # A bash fd prefix (`2>&1`, `1>out`, `0<in`) lexes as a separate
             # leading digit token immediately before the redirect operator; drop
             # it so it isn't read as a command positional (`git push origin HEAD

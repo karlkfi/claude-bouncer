@@ -4308,6 +4308,63 @@ for c in 'git status # $(x)' $'git status # don\'t\ngit log' $'git log \\\n  --o
          $'git push origin <<- main\nx\nmain'; do
   check "[comment] feature: $c -> allow" allow "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
 done
+
+# 36. A quoted or escaped operator is a word (Q485). `>`, `<<` and `<<<` took
+#     the separator after them as a target, which hid the next command, and a
+#     quoted `;` or `(` split or scoped what bash read as one argument.
+for q in '">"' "'>'" '\>' '"<<"' '"<<<"' '"&>"'; do
+  for sep in '; ' ' && ' $'\n'; do
+    c="git log --grep $q${sep}git push --force origin main"
+    check "[quoted op] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+  done
+done
+for c in 'echo ">" x; git commit -m x' 'bash <<< "<<<"; git commit -m x' 'bash -c ">"; git commit -m x' \
+         'echo a > ">"; git commit -m x' $'echo ">\n"; git commit -m x' 'echo ";"; git commit -m x' \
+         'find . -exec ls {} \; ; git commit -m x' 'echo $(echo ">"; git commit -m x)' 'cat <(echo ">"; git commit -m x)'; do
+  check "[quoted op] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+check "[quoted op] main: a cd between two quoted parens moves what follows -> none" none \
+  "$(decision_for "$(bash_payload "echo \"(\"; cd $SUB_FEAT; echo \")\"; git commit -m x")" "$SUB")"
+check "[quoted op] feature: a cd between two quoted parens moves what follows -> ask" ask \
+  "$(decision_for "$(bash_payload "echo \"(\"; cd $SUB_MAIN; echo \")\"; git commit -m x")" "$SUB.feat")"
+for c in 'echo ";" git commit -m x' $'echo "\n" git commit -m x' $'echo ";\n" git commit -m x'; do
+  check "[quoted op] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+for c in 'git log --grep ">"; git status' 'git log --grep "&&" git push origin main' \
+         'git log --grep "<>"' $'git status; echo "\n\n"; git log'; do
+  check "[quoted op] main: $c -> allow" allow "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+for c in 'git log --grep ">" > f' 'git log ">"; touch x' 'git log <> f'; do
+  check "[quoted op] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+
+# 37. A funsub in an unquoted heredoc body runs (Q487), as a `$( )` there does.
+for b in '${ CMD; }' '${| CMD; }' $'${\nCMD\n}' $'${\tCMD; }' '${y:-${ CMD; }}' "it's \${ CMD; }"; do
+  c=$'cat <<E\n'"${b/CMD/git commit -m x}"$'\nE'
+  check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+  c=$'git status <<E\n'"${b/CMD/touch x}"$'\nE'
+  check "[heredoc funsub] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+#     bash joins a line ending in a backslash to the next before it expands.
+for b in $'$\\\n(touch x)' $'$\\\n{ touch x; }' $'${\\\n touch x; }'; do
+  c=$'git status <<E\n'"$b"$'\nE'
+  check "[heredoc funsub] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+  c="${c/touch x/git commit -m x}"
+  check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+c=$'cat <<E\n\\\\\n$(git commit -m x)\nE'
+check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+for c in $'git status <<\'E\'\n${ touch x; }\nE' $'git status <<E\n${HOME} ${x:-a b}\nE'; do
+  check "[heredoc funsub] main: $c -> allow" allow "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+#     Its `cd` moves the shell under a builtin and not under a program, so the
+#     branch after it is unknown.
+for prog in cat :; do
+  c="$prog"$' <<E\n${ cd '"$SUB_MAIN"$'; }\nE\ngit commit -m x'
+  check "[heredoc funsub] feature: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
+  c="$prog"$' <<E\n${ cd '"$SUB_FEAT"$'; }\nE\ngit commit -m x'
+  check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
 rm -rf "$SUB" "$SUB.feat"
 
 # The friction report's own suite, run here so every caller of this harness
