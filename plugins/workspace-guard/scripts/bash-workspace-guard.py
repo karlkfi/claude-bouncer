@@ -5802,6 +5802,17 @@ def cd_functions(groups, scopes, known=(), moves=None, lastpipe=False):
     return funcs
 
 
+def computes_name(text):
+    """Whether ``text``, a string of commands, has one named by an expansion."""
+    ready = False                                 # can a command start here?
+    for word, gap in re.findall(r'(\S*)(\s*)', text):
+        word = ';' * ready + word
+        if COMPUTED_NAME.search(word):
+            return True
+        ready = '\n' in gap or bool(BEFORE_NAME.search(word))
+    return False
+
+
 def called_functions(names, argv, words, funsubs, movers):
     """Which of ``names``, functions this string defines, a group may call.
 
@@ -5818,10 +5829,10 @@ def called_functions(names, argv, words, funsubs, movers):
     texts = [';' + b for b in funsubs] + [
         ';' * runs + w for w in words
         if runs or '`' in w or '$(' in w or '${' in w]
-    if re.search(r'[$`]', name) or any(map(COMPUTED_NAME.search, texts)):
+    if re.search(r'[$`]', name) or any(map(computes_name, texts)):
         calls[None] = False
     said = collections.Counter(
-        w for t in texts for w in re.split(r'[\s;&|(){}<>"\'`$]+', t))
+        w for t in texts for w in re.split(r'[\s;&|(){}<>"\'`$\\]+', t))
     moving = (movers | {'cd', 'pushd', 'popd', 'trap'} - {name}) & said.keys()
     for f in calls.keys() | names & said.keys():
         calls[f] = bool(moving - {f} or f in moving and said[f] > 1)
@@ -6007,10 +6018,11 @@ MAX_LIST_READINGS = 16
 MAX_LIST_TEXT = 200000
 # Commands that run what their words spell out.
 RUNS_WORDS = POISON_ALL_CMDS | {'trap', 'mapfile', 'readarray', 'coproc'}
-# A command in a string whose name is an expansion.
-COMPUTED_NAME = re.compile(
-    r'(?:[;&|(`\n!]|\{\s|\b(?:do|then|else|if|elif|while|until|time)\s)[ \t]*'
-    r'(?:\w+=\S*[ \t]+)*"?[\w./-]*\$[\w@*{]')
+# A command name in a word that is an expansion, then what a word ends with where
+# the next can be a command: an operator, a keyword, or an assignment.
+COMPUTED_NAME = re.compile(r'[;&|(`!]"?[\w./-]*\$[\w@*{]')
+BEFORE_NAME = re.compile(r'[;&|(`!](?:$|\w+=)|\{$|'
+                         r'\b(?:do|then|else|if|elif|while|until|time)$')
 # How many directories `PossibleCwds` follows before it calls the cwd unknown.
 MAX_CWDS = 8
 # How often it goes over a string whose loops or calls start somewhere new.
@@ -6117,7 +6129,7 @@ class PossibleCwds:
     def once(self, cwd, unknown, lost):
         self.body, self.trapped = None, set()
         self.frames, self.closed, self.last = [], None, None
-        self.named, self.testing = {}, False
+        self.named, self.testing, self.went = {}, False, set()
         self.lost, self.drifted = lost, set()
         self.skip_ok = self.skip_err = frozenset()
         self.start({(cached_realpath(cwd), unknown)})
@@ -6130,9 +6142,8 @@ class PossibleCwds:
             if k < len(self.groups):
                 self.ran(k, *self.moves[k])
         # An `exit` may run a trap wherever the shell is.
-        anywhere = set().union(*starts) if self.trapped else ()
         for f in self.trapped:
-            self.called[f].update(anywhere)
+            self.called[f].update(self.went)
         return starts, self.drifted
 
     def start(self, states):
@@ -6140,6 +6151,7 @@ class PossibleCwds:
         if len(states) > MAX_CWDS:
             states = {(min(states)[0], True)}
         self.ok = self.err = frozenset(states)
+        self.went |= self.ok
         self.idle = True
 
     def end_list(self):

@@ -6668,7 +6668,7 @@ class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
                 "case $(m) in *) ;; esac", "cat <<<\"$(m)\"",
                 "cat <<E\n$(m)\nE", "echo \"$(cat <<E\n$(m)\nE\n)\"",
                 "echo $(cat <<E\nx\nE\n); cat <<E\n$(m)\nE",
-                "eval m", "eval 'm; true'")]
+                "eval m", "eval 'm; true'", "eval '\\m'", "echo \"$(\\m)\"")]
             + ["m() { cat x; }; (cd ..; m)",
                "m() { echo \"$(cat x)\"; }; cd ..; m",
                "m() { echo \"$(cat x)\"; }; cd ..; echo \"$(m)\"",
@@ -6701,6 +6701,11 @@ class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
         self._all("ask", (
             "m() { cat x; }; cd ..; F=m; $F",
             "m() { cat x; }; cd ..; F=$(echo m); $F",
+            "m() { cat x; }; F=$(echo m); cd ..; echo \"$(A=1 $F)\"",
+            "m() { cat x; }; F=$(echo m); cd ..; echo \"$(true;A=1  B=2 $F)\"",
+            "m() { cat x; }; F=$(echo m); cd ..; echo \"$(if true; then $F; fi)\"",
+            "m() { cat x; }; F=$(echo m); cd ..; echo \"$({ $F; })\"",
+            "m() { cat x; }; F=$(echo m); cd ..; echo \"$(true\n$F)\"",
             "m() { cat x; }; cd ..; $(echo m)",
             "m() { cat x; }; cd ..; for f in m; do $f; done",
             "m_a() { cat x; }; cd ..; for t in a; do \"m_$t\"; done",
@@ -6750,13 +6755,28 @@ class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
             "m() { cat x; }; F=$(echo m); trap \"$F\" EXIT; cd ..",
             "m() { cat x; }; trap m DEBUG; cd ..; true",
             "q() { cd ..; exit; }; m() { cat x; }; trap m EXIT; q",
-            "n() { trap m EXIT; }; m() { cat x; }; n; cd .."))
+            "n() { trap m EXIT; }; m() { cat x; }; n; cd ..",
+            "m() { cat x; }; trap '\\m' EXIT; cd ..",
+            # The subshell ends where its last command left it.
+            "m() { cat x; }; (trap m EXIT; cd ..)",
+            "m() { cat x; }; true | { trap m EXIT; cd ..; }",
+            "m() { cat x; }; g() ( trap m EXIT; cd .. ); g"))
         self._all("deny", (
             "m() { cat x; }; trap 'cd ..; m' EXIT",
             "m() { cat x; }; eval 'trap m EXIT'; cd .."))
         self._all("allow", (
             "m() { cat x; }; trap m EXIT",
             "m() { cat x; }; trap m EXIT; cd sub"))
+
+    def test_a_long_text_takes_time_in_proportion_to_its_length(self):
+        # A quadratic search took over 10 s here, and this one 0.03 s.
+        for unit in (";a=1", "; a=1", "&k=v"):
+            with self.subTest(unit=unit):
+                text = "$(date)" + unit * (80000 // len(unit))
+                began = time.process_time()
+                calls = guard.called_functions({"m"}, ["cat"], [text], [], set())
+                self.assertLess(time.process_time() - began, 1.5)
+                self.assertEqual(calls, {})
 
     def test_the_rounds_a_string_can_ask_for_are_bounded(self):
         env = mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=self.workspace)
