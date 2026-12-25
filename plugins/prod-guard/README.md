@@ -262,7 +262,8 @@ Patterns are checked in **precedence order** — config beats the built-ins, and
 1. **config prod** → PROD (an explicit denylist entry wins outright)
 2. **config nonprod** → NON-PROD (a vetted allowlist entry can clear a built-in prod heuristic — this is the escape hatch for false positives like a repo slug that merely contains `prod`, e.g. `karlkfi/claude-prod-guard`)
 3. **built-in prod** → PROD (the word-bounded heuristic)
-4. **built-in nonprod** → NON-PROD
+4. **built-in nonprod** → NON-PROD, outside a command substitution.
+   A config `nonprod` pattern is matched against the whole text, so `\$\(\./dev-context\.sh\)` clears a script you trust to print a sandbox name
 
 So a name matching *both* built-in lists (`prod-staging-mirror`) still classifies PROD — but a name you add under config `nonprod` classifies NON-PROD even when a built-in prod pattern also matches it.
 A config `prod` entry always wins, so clearing a heuristic this way can never mask a target you have explicitly vetted as production.
@@ -423,7 +424,7 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
   A body that a shell reads as its script (`bash <<'EOF'`) does run, and is judged as a `-c` body is; so are a here-string and a literal `echo` or `printf` piped into a shell.
   Any other pipe into a shell (`curl … | sh`) is not read.
   The skip needs the closing delimiter to actually appear; an unterminated heredoc, and any unquoted `<<EOF` (which does expand), keep their bodies under inspection.
-- Variable expansion covers `$VAR`, `${VAR}` and the `${VAR:-default}` family. A target assembled with another operator (`${VAR%x}`), command substitution (`--context $(kubectl config current-context)`), or an indirection is left unexpanded and classified as its literal text — which errs toward a prompt, except in the corner case where that literal happens to contain a prod/nonprod word.
+- Variable expansion covers `$VAR`, `${VAR}` and the `${VAR:-default}` family. A target assembled with another operator (`${VAR%x}`), command substitution (`--context $(kubectl config current-context)`), or an indirection is left unexpanded and classified as its literal text, which errs toward a prompt. A production word anywhere in that text denies. A built-in non-production word counts only outside the substitution, or where the substitution is an `echo` of that one word, so `kind-$(cat n)` defers and `$(cat dev.ctx)` or `$(cat .ctx 2>/dev/null)` prompts.
   A variable exported into the session before Claude Code started is visible to the hook and expands as the shell would.
 - In full-auto `bypassPermissions` mode there is no one to answer an ask, so asks are emitted as denies — equally blocking, but the agent gets the reason and can re-route instead of stalling.
 
