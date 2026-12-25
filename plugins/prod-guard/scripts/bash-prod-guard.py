@@ -447,8 +447,9 @@ def _tokenize_body(body, depth, deep):
 
 
 # Both of `judge`'s readings parse the same text, which is most of what a deep
-# nest costs. Nothing changes a stream once it is returned.
-@functools.lru_cache(maxsize=1024)
+# nest costs. Nothing changes a stream once it is returned. Few are kept: a run
+# of `eval`s over a long text parses a new one each time.
+@functools.lru_cache(maxsize=8)
 def tokenize(raw):
     """Tokenize ``raw`` (see `_tokenize`), then read each body left at the
     depth cap from a fresh stack and splice it in where it would have gone,
@@ -949,6 +950,10 @@ def _assign_var(values, export, defining, frames, functions, shell_env,
     _assign(values, defining, frames, functions, shell_env)
     if defining is not None or frames is None:
         return
+    for scope in (shell_env, exported):
+        for name, value in values.items():
+            if _lost(name) in scope and None not in _choices(value):
+                _put(frames, scope, _lost(name), None)
     for name, value in values.items():
         if export is False:
             _put(frames, exported, name, None)
@@ -973,6 +978,31 @@ def _mark(name):
 
 def _loose(name):
     return '-l' + name
+
+
+def _lost(name):
+    """The key that says the guard lost track of `name` (Q510). Beside a value,
+    it says the value is one of the words of a `for` or a call."""
+    return '-u' + name
+
+
+# A function's arguments ride in the shell scope as `1`, `2` and so on.
+# `_lost(ARGUMENTS)` says there may be others.
+ARGUMENTS = '@'
+# How many are followed: `set -- "$@" "$@"` doubles them.
+_ARGUMENTS_MAX = 100
+
+
+def _is_argument(name):
+    return (name[2:] if name[:2] == '-u' else name).isdigit() \
+        or name == _lost(ARGUMENTS)
+
+
+def _may_hold_more(name, env):
+    """Whether `name` may hold a value other than those `env` has for it."""
+    every = ARGUMENTS if name.isdigit() else EVERY_NAME
+    return any(map(env.get, (
+        _lost(name), _lost(every), _loose(name), _loose(every))))
 
 
 def _exported(name, shell_env, exported):
@@ -1054,6 +1084,18 @@ def _unset(names, defining, frames, functions, *scopes):
         _forget(names, frames, *scopes)
 
 
+def _lose(names, defining, frames, functions, *scopes):
+    """`_unset` for names that hold something now, so that `${NAME:-x}` is not
+    read as `x` alone (Q510)."""
+    _unset(names, defining, frames, functions, *scopes)
+    if _operators and defining is None and frames is not None:
+        # A name an `eval` body lost track of comes as its mark.
+        marks = {n if n[:2] == '-u' else _lost(n) for n in names}
+        for scope in scopes:
+            for mark in marks:
+                _put(frames, scope, mark, '1')
+
+
 def _loosen(names, defining, frames, functions, shell_env, exported):
     """Mark names that a trap or a `declare -n` reference can assign out of
     sight: each value they take from here on stays beside an unknown one."""
@@ -1074,6 +1116,93 @@ def _referred(args):
                 if a and ASSIGNMENT_RE.match(a) else None
             names.add(m.group() if m else EVERY_NAME)
     return names
+
+
+# What bash may turn into other words, or into none, outside quotes.
+_REWORDED_RE = re.compile(r'[$`*?[]|\{.*(?:,|\.\.)')
+_ANY_ARGUMENTS_RE = re.compile(r'\$@|\$\{@|\[@\]')
+
+
+def _outside_quotes(tok):
+    runs = getattr(tok, 'quoted_runs', ())
+    if not runs and getattr(tok, 'quoted_from', None) is None:
+        return tok
+    out, at = [], 0
+    for start, end, _ in runs:
+        out.append(tok[at:start])
+        at = end
+    return ''.join(out) + tok[at:]
+
+
+def _arguments(toks, env, ifs=None):
+    """`(word, sure)` for each argument that `toks` give, as lexed, and whether
+    there are no more. `"$@"` gives the caller's own. A word bash may split,
+    drop or read as a pattern leaves the place of what follows it not sure."""
+    out, sure = [], True
+    known = {k: v for k, v in env.items() if k[:2] != '-u'}
+
+    def one(value):
+        return bool(value) and not _REWORDED_RE.search(value) \
+            and not set(value) & set(DEFAULT_IFS if ifs is None else ifs)
+    for tok in toks:
+        bare = _outside_quotes(tok)
+        if tok in ('$@', '${@}'):
+            own = [env[n] for n in itertools.takewhile(
+                env.__contains__, map(str, itertools.count(1)))]
+            if bare:
+                sure = sure and all(one(v) for w in own for v in _choices(w))
+            out += [(w, sure) for w in own]
+            sure = sure and not env.get(_lost(ARGUMENTS))
+        elif _ANY_ARGUMENTS_RE.search(tok):
+            sure = False
+            out.append((tok, sure))
+        elif not _REWORDED_RE.search(bare):
+            out += [(w, sure) for w in expand_argv([tok], env, ifs)
+                    if w or not isinstance(tok, MayVanish)]
+        else:
+            values = _choices(expand_vars(tok, known))
+            words = expand_argv([tok], env, ifs)
+            if len(values) > 1:
+                sure = sure and all(map(one, values))
+                words = [expand_vars(tok, env)] * len(words)
+            out += [(w, sure) for w in words
+                    if w or not isinstance(w, MayVanish)]
+            sure = sure and not any(map(_REWORDED_RE.search, values))
+    return out[:_ARGUMENTS_MAX], sure and len(out) <= _ARGUMENTS_MAX
+
+
+def _with_arguments(given, env, limit):
+    """`env` as a function sees it that is `given` what `_arguments` found,
+    each word `_bounded` by `limit`."""
+    args, sure = given
+    env = {k: v for k, v in env.items() if not _is_argument(k)}
+    for n, (word, placed) in enumerate(args, 1):
+        env[str(n)] = _bounded(
+            word if placed else Readings.of(word, {None}), limit)
+        env[_lost(str(n))] = '1'
+    if not sure:
+        env[_lost(ARGUMENTS)] = '1'
+    return env
+
+
+def _first_element(last, after, env, ifs):
+    """`{NAME: a}` where `last` begins the array `NAME=(a b)` and `after` is
+    the two tokens behind it, since `$NAME` reads the first element. An append
+    adds one where there was none."""
+    if last[-1:] != '=' or not is_assignment(last) or len(after) < 2 \
+            or not _is_operator_token(after[0]) \
+            or after[0].rstrip(';') != '(':
+        return {}
+    name, form, _ = split_assignment(last)
+    if form == ASSIGN_APPEND and name in env:
+        return {}
+    first = after[1]
+    if first[:1] == ')' and _is_operator_token(first):
+        return {}
+    if first[:1] == '[' or form == ASSIGN_APPEND and _may_hold_more(name, env):
+        return {name: Readings.of('$()', {''})}   # not worked out
+    (first, sure), *_ = _arguments([first], env, ifs)[0] or [('', False)]
+    return {name: Readings.of(first, {''} if sure else {'', '$()'})}
 
 
 def _trap_names(args, functions):
@@ -1168,12 +1297,9 @@ def extract_env_prefix(argv, base_env=None, limit=None):
             # The prior is joined already expanded, as bash does, so a suffix
             # opening with a name character cannot extend `$P` into `$Px`
             # (Q180).
-            prior = env.get(name)
-            if prior is None:
-                prior = base_env.get(name, '')
-            word = expand_word(argv[i], {**base_env, **env},
-                               len(argv[i]) - len(value))
-            env[name] = _appended(prior, word)
+            held = {**base_env, **env}
+            word = expand_word(argv[i], held, len(argv[i]) - len(value))
+            env[name] = _appended(name, word, held)
         else:
             env[name] = expand_word(argv[i], {**base_env, **env},
                                     len(argv[i]) - len(value))
@@ -1187,17 +1313,17 @@ def extract_env_prefix(argv, base_env=None, limit=None):
 # (`_SCAN_RE`). Every other `$` form is deliberately NOT matched, so it is left
 # literal and the target stays UNKNOWN (→ prompt) rather than being silently
 # mis-expanded: command substitution `$(...)`, arithmetic `$((...))`, the other
-# `${...}` forms (`${V%x}`, `${#V}`, `${!V}`, …), and positional/special params
-# (`$1`, `$@`, `$$`, `$?`).
+# `${...}` forms (`${V%x}`, `${#V}`, `${!V}`, …), and special params (`$@`,
+# `$$`, `$?`). Only the second reading gives an argument such as `$1` a value.
 VAR_REF_RE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
-_OPERATOR_RE = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=?]')
+_OPERATOR_RE = re.compile(r'\$\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+):?[-=?]')
 # The same, and `${NAME:-x}` with each operator that gives the value unchanged
 # where there is one, beside what it takes to find the `}` that ends it.
 _SCAN_RE = re.compile(
-    r'\\[}()`]|\$\{(?:([A-Za-z_][A-Za-z0-9_]*)(\}|:?[-=?]))?'
-    r'|\$([A-Za-z_][A-Za-z0-9_]*)|\$\(|[()}`]')
+    r'\\[}()`]|\$\{(?:([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(\}|:?[-=?]))?'
+    r'|\$([A-Za-z_][A-Za-z0-9_]*|[0-9])|\$\(|[()}`]')
 # Every name a word may read, over-reading: any `$NAME` or `${NAME`.
-_REFERENCED_RE = re.compile(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)')
+_REFERENCED_RE = re.compile(r'\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)')
 # A `$` the shell leaves as text, which the lexer hands on as a bare `$`: one
 # escaped, or one a closing quote ends (`"$"X`). Driven on bash 5.3.15.
 _LEFT_DOLLAR_RE = re.compile(r'\\\$|\$"')
@@ -1318,10 +1444,26 @@ def _filled(value, refs, env):
 def _loosened(env, refs):
     """The names in `refs` that an operator gives its default where they are
     empty, and that may be, since each holds an expansion: each with that
-    reading added."""
+    reading added. One the guard lost track of has it added too, beside an
+    unknown value, written as the reference it is."""
     names = {r.name for r in refs if r.op[:1] == ':' and r.name in env}
-    return {n: Readings.of(env[n], {env[n], ''}) for n in names
-            if any(map(_may_be_empty, _choices(env[n])))}
+    found = {n: Readings.of(env[n], {env[n], ''}) for n in names
+             if any(map(_may_be_empty, _choices(env[n])))}
+    for r in refs:
+        held = env.get(r.name)
+        if not r.op or isinstance(held, Unset) \
+                or not _may_hold_more(r.name, env):
+            continue
+        value = found.get(r.name, held)
+        default = '' if r.op[0] == ':' else None
+        if None in _choices(held):
+            found[r.name] = Readings.of('${%s}' % r.name, {
+                *(_choices(value) - {None}), default})
+        elif env.get(_lost(r.name)):
+            # A word of a `for` or a call: the text stays beside it, so that
+            # knowing the word only ever adds a reading.
+            found[r.name] = Readings.of(value, {default, None})
+    return found
 
 
 @functools.lru_cache(maxsize=1024)
@@ -1419,9 +1561,13 @@ def _var_refs(value):
 def _expand(value, env, held):
     refs = [r for r in _var_refs(value)
             if not any(a < r.start < b for a, b in held)]
-    loosened = _loosened(env, refs)
-    if loosened:
-        env = {**env, **loosened}
+    changed = _loosened(env, refs)
+    # A bare `$1`, or the `$C` of a `for C`, keeps its text in the same way.
+    changed.update({r.name: Readings.of(changed.get(r.name, env[r.name]), {None})
+                    for r in refs if not r.op and r.name in env
+                    and env.get(_lost(r.name))})
+    if changed:
+        env = {**env, **changed}
 
     def sub(env):
         return _filled(value, refs, env)
@@ -1530,12 +1676,17 @@ def _choices(value):
     return {str(value)} | set(getattr(value, 'others', ()))
 
 
-def _appended(prior, value):
+def _appended(name, value, env):
     """What `NAME+=value` leaves, for each reading of the two. An unset name
-    gives `value` alone, and an unknown value leaves the name unknown."""
-    return Readings.of(prior + value, {
+    gives `value` alone, and an unknown value leaves the name unknown, as does
+    a name the guard lost track of."""
+    prior = env.get(name)
+    out = Readings.of((prior or '') + value, {
         None if v is None else (p or '') + v
         for p in _choices(prior) for v in _choices(value)})
+    lost = env.get(_lost(name)) or env.get(_lost(EVERY_NAME))
+    return Readings.of(out, {None}) if lost and None in _choices(prior) \
+        else out
 
 
 # Combinations of readings past this many are not judged. Each name is then
@@ -4218,6 +4369,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     work[0] += size
     limit = max(_VALUE_MAX, len(ctx.get('command') or ''))
     leaves = _leaves(tokens)
+    places = {id(t): i for i, t in enumerate(tokens)} if _operators else {}
     if 'left_dollar' not in ctx:
         ctx['left_dollar'] = bool(
             _LEFT_DOLLAR_RE.search(ctx.get('command') or ''))
@@ -4372,19 +4524,24 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         work[0] += 1
         if depth and work[0] > _WORK_MAX:
             return findings + [ask_unbounded()], override, session_reason
+        at = places.get(id(group[-1]), len(tokens))
+        first = {n: _bounded(v, limit) for n, v in _first_element(
+            group[-1], tokens[at + 1:at + 3], shell_env,
+            shell_env.get('IFS')).items()}
         # Only the names this segment can read: the exported ones and those
         # its words reference. The rest wait for a segment that reads them,
         # so they do not count toward the cap (Q377).
         text = ' '.join(group)
         named = _REFERENCED_RE.findall(text)
-        loosened = {}
+        loosened, unknown = {}, ()
         if '${' in text and not settled:
             for name, value in _defaults_assigned(group, shell_env):
                 _assign_var({name: _bounded(value, limit)}, None, defining,
                             live, functions, shell_env, exported)
             loosened = _loosened(
                 shell_env, [r for w in group for r in _var_refs(w)])
-        read = set(exported) | set(named)
+            unknown = [n for n in loosened if _may_hold_more(n, shell_env)]
+        read = {n for n in exported if n[:1] != '-'} | set(named)
         # Every word is split on IFS, so it is read wherever a word expands.
         # A value holding a substitution the guard did not run may be the
         # default.
@@ -4418,6 +4575,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     break
                 before = work[0]
                 alt_shell = {k: alt[k] for k in shell_env if k in alt}
+                alt_shell.update({k: alt.get(k, Unset()) for k in unknown})
                 alt_exported = {k: alt[k] if k in forked else _plain(v)
                                 for k, v in exported.items() if k in alt}
                 findings += evaluate_command_string(
@@ -4511,14 +4669,18 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     seg_inline[name] = Readings.of(
                         expand_word(t, words_env, len(t) - len(value)),
                         {None, *_choices(words_env.get(name))})
-            _assign_var(seg_inline, None, defining, live, functions,
-                        shell_env, exported)
+            _assign_var({**seg_inline, **first}, None, defining, live,
+                        functions, shell_env, exported)
             continue
         tool = os.path.basename(argv[0])
+        # Splitting a word picks one reading of it, so a call's words are read
+        # as lexed, save where the call itself came out of one.
+        lexed = unsplit_raw if head == argv[0] else argv_raw
         if tool in REASSIGN_BUILTINS or tool in SOURCE_BUILTINS:
             # `read C`, `unset C`, `source x.sh`: the value is no longer the
             # one the guard holds (Q299).
-            _unset(reassigned_names(tool, argv[1:])
+            forget = _unset if tool == 'unset' else _lose
+            forget(reassigned_names(tool, argv[1:])
                    if tool in REASSIGN_BUILTINS else {EVERY_NAME},
                    defining, live, functions, shell_env, exported)
             if tool in SOURCE_BUILTINS and live is not None:
@@ -4529,8 +4691,14 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 and getattr(group[0], 'quoted_from', None) is None:
             # The loop variable takes each word in turn, in the body and
             # after it.
-            _unset({str(t) for t in group[1:2]}, defining, live, functions,
-                   shell_env, exported)
+            names = {str(t) for t in group[1:2]}
+            _lose(names, defining, live, functions, shell_env, exported)
+            words = [w for w, _ in _arguments(
+                lexed[3:] if _operators else (), shell_env, ifs)[0]]
+            if 0 < len(words) <= _READINGS_MAX:
+                value = Readings.of(words[0], words)
+                _assign(dict.fromkeys(names, value), defining, live, functions,
+                        shell_env)
             continue
         if tool in ASSIGN_BUILTINS:
             # `export NAME=val …`: operands persist, and are exported where
@@ -4574,7 +4742,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     # gives just `v` (Q174).
                     value = Readings.of(value, others)
                     if form == ASSIGN_APPEND:
-                        value = _appended(shell_env.get(name, ''), value)
+                        value = _appended(name, value, shell_env)
                     elif form == ASSIGN_SUBSCRIPT:
                         value = Readings.of(value, {
                             None, *_choices(shell_env.get(name))})
@@ -4592,6 +4760,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     t[:1] == '-' and 'n' in t for t in argv[1:]):
                 _loosen(_referred(argv[1:]), defining, live, functions,
                         shell_env, exported)
+            _assign_var(first, None, defining, live, functions, shell_env,
+                        exported)
             continue
         if tool in SHELL_NAMES:
             # bash -c 'kubectl ...': evaluate the -c body as its own command,
@@ -4613,7 +4783,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 findings.append((ASK, 'prod-guard: `%s -c` runs a body nested '
                                  'deeper than the guard reads, so what it runs '
                                  'is unknown. Confirm it is safe.' % tool, None))
-            for body in c_bodies:
+            for written in c_bodies:
+                body = written
                 # The default stands in for a body that reached here as a
                 # plain str rather than a token (an `env -S` string splits
                 # into those): unknown quoting reads as single, so it
@@ -4666,8 +4837,18 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 if sourced:
                     sub_shell = dict(body_env)
                     sub_shell.pop('IFS', None)
-                    _forget({EVERY_NAME}, (), sub_shell)
+                    _lose({EVERY_NAME}, None, (), functions, sub_shell)
                 sub_known = ({EVERY_NAME: set()}, {}) if sourced else None
+                # What follows the body is its `$0`, `$1` and so on.
+                operands = next((
+                    words[i + 2:] for words in (unsplit_raw, argv_raw)
+                    for i, w in enumerate(words) if w is written), ())
+                if operands and _operators:
+                    if sub_shell is None:
+                        sub_shell = dict(body_env)
+                        sub_shell.pop('IFS', None)
+                    sub_shell = _with_arguments(
+                        _arguments(operands, words_env, ifs), sub_shell, limit)
                 sub_f, sub_o, sub_s = evaluate_command_string(
                     body, ctx, depth + 1, body_env, sub_shell,
                     known=sub_known)
@@ -4725,13 +4906,19 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         _assign(changed, defining, live, functions, scope)
                     else:
                         gone.update(changed)
-                    _unset(gone, defining, live, functions, scope)
+                    _lose(gone, defining, live, functions, scope)
             continue
         if tool in functions and tool in bodies:
             # The body runs here, with the values in scope at the call and
             # the call's own prefix, so it is judged again against them
             # (Q299).
             left = {}
+            if _operators:
+                # The `2` of a `2>` is not an argument.
+                words = lexed[1:-1] if argv[-1].isdigit() \
+                    and getattr(group[-1], 'glued', False) else lexed[1:]
+                same_shell = _with_arguments(
+                    _arguments(words, words_env, ifs), same_shell, limit)
             sub_f, sub_o, sub_s = evaluate_command_string(
                 None, ctx, depth + 1, child_env, same_shell, left,
                 tokens=bodies[tool], known=(functions, bodies),
@@ -4747,6 +4934,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         (exported, child_env, left.get('exported', {}))):
                     names = functions[tool] | {
                         k for k, v in end.items() if start.get(k) is not v}
+                    names = {k for k in names if not _is_argument(k)}
                     _forget(names, live, scope)
                     for k in names:
                         before, sure = left.get('local', {}).get(
@@ -4772,6 +4960,19 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 _assign({ALLEXPORT: '1' if on is True
                          else Readings.of('1', {None})},
                         defining, live, functions, shell_env)
+        if _operators and tool in ('set', 'shift'):
+            args, ended = lexed[1:], False
+            if tool == 'shift':
+                args = ['$()']   # which are left is not worked out
+            while args and args[0][:1] in ('-', '+') and not ended:
+                ended = args[0] == '--'
+                args = args[2 if args[0][-1] == 'o' else 1:]
+            if not args and not ended:
+                continue
+            now = _with_arguments(_arguments(args, words_env, ifs), {}, limit)
+            _unset({k for k in shell_env if _is_argument(k)} - set(now),
+                   defining, live, functions, shell_env)
+            _assign(now, defining, live, functions, shell_env)
         evaluator = EVALUATORS.get(tool)
         if evaluator is None:
             continue  # uncovered tool: defer
