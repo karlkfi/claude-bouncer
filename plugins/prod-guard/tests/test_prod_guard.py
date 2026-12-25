@@ -1571,6 +1571,15 @@ class DefaultValueTests(unittest.TestCase):
             ('C=kind-ci; eval "$(cat f)"; K ${C:-PROD}', "deny"),
             ("C=kind-ci; $X; K ${C:-PROD}", "deny"),
             ('C=kind-ci; eval "$X"; C=kind-ci; K ${C:-PROD}', None),
+            ('C=kind-ci; for v in C; do export "$v="; done; K ${C:-PROD}',
+             "deny"),
+            # A bare `local` unsets the name until the function returns.
+            ("C=kind-ci; f() { local C; K ${C:-PROD}; }; f", "deny"),
+            ("f() { local A C; K ${C:-$D}; }; C=kind-ci; D=PROD; f", "deny"),
+            ("f() { declare -x C; K ${C-$D}; }; C=kind-ci; D=PROD; f", "deny"),
+            ("C=kind-ci; f() { local C; }; f; K $C", None),
+            # A function may run with other values than where it is written.
+            ("C=kind-ci; f() { C=; K ${C:-PROD}; }; trap f EXIT", "deny"),
             ("C=kind-ci; eval 'D=x'; K ${C:-PROD}", None),
         ])
 

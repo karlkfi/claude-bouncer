@@ -4382,7 +4382,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                             live, functions, shell_env, exported)
             refs = [r for w in group for r in _var_refs(w)]
             loosened = _loosened(shell_env, refs)
-            doubtful = _doubtful(shell_env, refs)
+            # A function body is judged where it is written with the values
+            # held there, and may run with others.
+            doubtful = _doubtful(shell_env, refs) or (
+                defining is not None and any(r.op for r in refs))
         read = set(exported) | set(named)
         # Every word is split on IFS, so it is read wherever a word expands.
         # A value holding a substitution the guard did not run may be the
@@ -4591,6 +4594,14 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         flag = None
                     _assign_var({name: value}, flag, defining, live,
                                 functions, shell_env, exported)
+            if live is not None and defining is None:
+                for tok in argv[1:]:
+                    if _NAME_RE.fullmatch(tok) and tool in (
+                            'local', 'declare', 'typeset'):
+                        # In a function this leaves the name unset.
+                        _put(live, shell_env, _unsure(tok), '1')
+                    elif _may_expand(tok.partition('=')[0]):
+                        _doubt(live, shell_env)
             if tool not in ('export', 'readonly') and any(
                     t[:1] == '-' and 'n' in t for t in argv[1:]):
                 _loosen(_referred(argv[1:]), defining, live, functions,
