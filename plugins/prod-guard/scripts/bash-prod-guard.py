@@ -1241,12 +1241,23 @@ def _expand_outside_single_quotes(tok, env):
     if runs is None:
         return tok
     single = [(a, b) for a, b, c in runs if c == "'"]
+    return _filled(tok, [ref for ref in _var_refs(tok) if not any(
+        a <= ref[0] < b for a, b in single)], env)
+
+
+def _filled(value, refs, env):
+    """`value` with each of `refs` that `env` holds replaced. A value that
+    names itself grows to the square of its length, so where the names add
+    more than four of the longest, or of `_VALUE_MAX`, each reads as dropped."""
+    refs = [(start, end, str(env[name])) for start, end, name in refs
+            if name in env]
+    sizes = [len(text) for _, _, text in refs]
+    over = sum(sizes) > 4 * max([_VALUE_MAX, *sizes])
     out, at = [], 0
-    for start, end, name in _var_refs(tok):
-        if name in env and not any(a <= start < b for a, b in single):
-            out += [tok[at:start], str(env[name])]
-            at = end
-    return ''.join(out) + tok[at:]
+    for start, end, text in refs:
+        out += [value[at:start], _DROPPED if over else text]
+        at = end
+    return ''.join(out) + value[at:]
 
 
 def expand_vars(value, env):
@@ -1289,12 +1300,7 @@ def _expand(value, env, held):
             if not any(a < r[0] < b for a, b in held)]
 
     def sub(env):
-        out, at = [], 0
-        for start, end, name in refs:
-            if name in env:
-                out += [value[at:start], env[name]]
-                at = end
-        return ''.join(out) + value[at:]
+        return _filled(value, refs, env)
     out = sub(env)
     # A name with several readings gives a value with several (Q301).
     forked = sorted({name for _, _, name in refs
@@ -1413,10 +1419,11 @@ _SINGLES_MAX = 64
 # A script that builds up a string in a name gives it another reading at each
 # append, and a longer one. So a name holds at most `_SINGLES_MAX`, and none
 # longer than the command itself or `_VALUE_MAX`. What is over either is
-# dropped, and this stands in for it: text no word can hold, so the name reads
-# as unknown, and the command that reads it asks (Q444).
+# dropped, and this stands in for it: text no command writes, so the name reads
+# as unknown, and the command that reads it asks (Q444). It is no NUL, which a
+# path cannot hold.
 _VALUE_MAX = 4096
-_DROPPED = '$\0'
+_DROPPED = '$\1'
 
 
 def _bounded(value, limit):
@@ -3979,7 +3986,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     size = 0
     if tokens is None:
         tokens = tokenize(raw)
-        size = len(raw)
+        size = len(raw) // 256 + raw.count('$') // 16
     if tokens is None:
         return findings, override, session_reason  # unparseable: fail-open
     if getattr(tokens, 'too_deep', False):
@@ -4039,8 +4046,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     # again after the function, and whether the declaration certainly ran.
     local = {}
     budget = ctx.setdefault('budget', [_READINGS_BUDGET] * 2)
-    # A body costs by its length too, as reading it does.
-    work[0] += size // 256
+    # A body costs by its length and the references in it too.
+    work[0] += size
     limit = max(_VALUE_MAX, len(ctx.get('command') or ''))
     leaves = _leaves(tokens)
     if 'left_dollar' not in ctx:
@@ -4129,6 +4136,17 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             for f in [f for f in frames if f['kind'] == 'maybe'
                       and f['blocks'] == len(blocks)]:
                 merge(f)
+        # What a condition leaves can be what stands after the body it guards,
+        # since the body may not run. A command ahead of `&&` is one too.
+        guards = [f for f in frames if f['kind'] in ('maybe', 'loop')
+                  and f['blocks'] == len(blocks)] \
+            if 'do' in words or 'then' in words else []
+        if lead == '&&':
+            guards += [f for f in here[-1:] if f in frames]
+        for f in guards:
+            for scope, held in zip(f['scopes'], f['held']):
+                for name, seen in held.items():
+                    seen |= _choices(scope.get(name))
         keep = 0
         while keep < min(len(inside), len(subshells)) \
                 and inside[keep] == subshells[keep]:
@@ -4272,7 +4290,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # is judged too.
         unsplit_raw = strip_wrappers(list(argv_raw), {})
         head = unsplit_raw[0] if unsplit_raw else ''
-        if not idle and not unread.isdisjoint(named) and (
+        if not idle and (not unread.isdisjoint(named) or any(
+                _DROPPED in w for w in argv)) and (
                 not head or '$' in head or os.path.basename(head) in
                 {'eval', *SHELL_NAMES, *EVALUATORS}):
             # A dropped value may be the command, or hold a flag that names

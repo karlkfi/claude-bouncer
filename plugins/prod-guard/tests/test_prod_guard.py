@@ -4796,6 +4796,60 @@ class SpecialCaseTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(run_hook(cmd, home=home)[0], want)
 
+    def test_what_a_condition_leaves_can_stand_after_its_body(self):
+        # bash 5.3.15 gives `$C` the production value in each row but the last
+        # three, which never do (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        p, k = "gke_acme_prod-us", "kind-ci"
+        for cmd, want in (
+                ("until C=%s; true; do C=%s; done" % (p, k), "deny"),
+                ("while C=%s && false; do C=%s; done" % (p, k), "deny"),
+                ("while export C=%s; false; do export C=%s; done" % (p, k),
+                 "deny"),
+                ("f() { C=%s; false; }; while f; do C=%s; done" % (p, k),
+                 "deny"),
+                ("while while C=%s; false; do C=%s; done; false; do C=%s; done"
+                 % (p, k, k), "deny"),
+                ("D=%s; until C=$D; [ $D = %s ]; do D=%s; C=%s; done"
+                 % (k, p, p, k), "deny"),
+                ("until C=$(echo %s); true; do C=%s; done" % (p, k), "ask"),
+                ("while read -r C && [ $C != %s ]; do C=%s; done <<< %s"
+                 % (p, k, p), "ask"),
+                ("if C=%s; false; then C=%s; fi" % (p, k), "deny"),
+                ("if false; then C=%s; elif C=%s; false; then C=%s; fi"
+                 % (k, p, k), "deny"),
+                ("true && C=%s && false && C=%s" % (p, k), "deny"),
+                ("if true; then true && C=%s && false && C=%s; fi" % (p, k),
+                 "deny"),
+                ("while C=%s; false; do C=kind-dev; done" % k, None),
+                ("if C=%s; false; then C=kind-dev; fi" % k, None),
+                ("while false; do C=%s; C=%s; done" % (p, k), None)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(
+                    "C=kind-dev; %s; kubectl --context $C delete ns x" % cmd,
+                    home=home)[0], want)
+
+    def test_a_dropped_value_in_a_path_does_not_crash(self):
+        # Each file reader that takes a path from the command.
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        d = "; kubectl --context gke_acme_prod-us delete ns x"
+        grow = "X=aaaaaaaa; " + 'X="$X$X"; ' * 10
+        with tempfile.TemporaryDirectory() as cwd:
+            Path(cwd, "Pulumi.yaml").write_text("name: app\n")
+            for cmd in ("KUBECONFIG=$X/c kubectl delete ns y",
+                        "KUBECONFIG=/a:$X/c kubectl delete ns y",
+                        "export KUBECONFIG=$X/c",
+                        "kubectl --kubeconfig $X/c delete ns y",
+                        "AWS_CONFIG_FILE=$X/c aws s3 rm s3://b",
+                        "PULUMI_HOME=$X/c pulumi up",
+                        "ANSIBLE_CONFIG=$X/c ansible-playbook p.yml"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(run_hook(
+                        grow + cmd + d, home=home, cwd=cwd)[0], "deny")
+        # The mark itself is text that a path or an argument can hold.
+        with self.assertRaises(FileNotFoundError):
+            open("/nonexistent/" + guard._DROPPED, encoding="utf-8")
+
     def test_an_assignment_made_another_way_is_followed(self):
         # bash 5.3.15 gives `$C` the production value in each row that asks or
         # denies. A trap or a reference assigns out of sight, so it asks
@@ -4848,6 +4902,17 @@ class SpecialCaseTests(unittest.TestCase):
                 ('X=ls; y && X="%s"; ' % d + grow + "$X", "ask"),
                 ('X="%s; "; ' % d + 'X="$X$X"; ' * 24 + 'eval "$X"', "ask"),
                 ("X=aaaaaaaa; " + 'X="$X$X"; ' * 60 + d, "deny"),
+                # A value of `X` that is text naming `X` grows as it is read.
+                ("X=a; " + 'y && X="$X$X"; ' * 20 + 'eval "$X a"; ' * 12
+                 + d, "deny"),
+                ("X=a; " + 'y && X="$X$X"; ' * 20 + "export X; "
+                 + 'bash -c "$X a"; ' * 6 + d, "deny"),
+                # One expansion past the limit hides the command it opens.
+                ('X="%s"; ' % (" " * 4000) + "$X$X$X$X$X " + d, "ask"),
+                ('X="%s"; ' % (" " * 4000) + 'eval "$X$X$X$X$X; %s"' % d,
+                 "deny"),
+                # A long script and an argument are no such growth.
+                ('S="%s"; A=1; bash -c "$S $A"' % ("date; " * 1500), None),
                 # A report line runs nothing, and neither does writing it.
                 ("L=a; for i in 1 2; do " + grow.replace("X", "L")
                  + 'echo "$L"; ls "$L"; done', None),
