@@ -2207,6 +2207,52 @@ class HelperArgumentTests(unittest.TestCase):
             ("X=kubectl; case $X in kubectl) K kind-b;; esac", None),
             ("case a in a) K PROD;; esac", "deny")])
 
+    def test_what_a_double_bracket_tests_is_no_command(self):
+        get = '; "$@"; }; run kubectl --context kind-b get ns'
+        self.check([("run() { %s%s" % (test, get), None) for test in (
+            "[[ $1 == -n ]] && shift",
+            "while [[ $# -gt 0 && $1 == -* ]]; do shift; done",
+            "[[ ! $1 == a ]] || shift", "[[ ( $1 == a ) ]] && shift",
+            "[[ -n $2 || $1 ]] || return")] + [
+            ("[[ a =~ (a) ]] && K PROD", "deny"),
+            ("[[ a =~ ^(a|b)$ ]] && K PROD", "deny"),
+            ("[[ -n x && a == a ]]\nK PROD", "deny"),
+            ("[[ -z x || $(K PROD) == a ]]", "deny"),
+            ("[[ $(K PROD) == a ]]", "deny"),
+            ('function [[ { K PROD; }; "[["', "deny"),
+            ('X="kubectl delete ns x --context PROD"; '
+             '[[ a =~ (a) ]] && $X == a', "deny")])
+
+    def test_a_close_the_guard_does_not_see(self):
+        """A function keeps its body where a word bash takes as plain text
+        hides the `}` that ends it."""
+        body = "K ${1:-kind-ci}"
+        self.check([(form % body, "deny") for form in (
+            "f() { local s=(\nbuild\nuntil\ntest\n); %s; }; f PROD",
+            "f() { a=(if x); %s; }; f PROD",
+            "f() { a=({ x); %s; }; f PROD",
+            "f() { case $1 in\n if) :;;\n *) %s;;\n esac\n}\nf PROD",
+            "f() { [[ -n x && { == { ]] && %s; }; f PROD",
+            "function f { function g { %s; } }; f; g PROD",
+            "function f { function g { function h { %s; } } }; f; g; h PROD",
+            "function f { function g { true; }; %s; }; f PROD")] + [
+            ("function f { function g { %s; } }; f; g kind-b" % body, None)])
+
+    def test_names_the_guard_uses_for_itself(self):
+        self.check([
+            ("f() { shift; K ${01:-kind-ci}; }; f a PROD", "deny"),
+            ("f() { shift; K ${01:-kind-ci}; }; f PROD kind-b", None),
+            ("f() { shift; eval 'K ${01:-kind-ci}'; }; f a PROD", "deny"),
+            ('run() { eval "$*"; }; run $X kubectl --context kind-b get ns',
+             None),
+            ('run() { eval "$@"; }; run $X kubectl --context kind-b get ns',
+             None),
+            ('run() { eval "$*"; }; run $X K PROD', "deny"),
+            ('shift() { :; }; run() { shift; "$@"; }; run K PROD', "deny"),
+            ('set -- PROD; C=("$@"); K ${C:-kind-ci}', "deny"),
+            ('set -- kind-b; C=("$@"); K ${C:-kind-ci}', None),
+            ('set --; C=("$@" PROD); K ${C:-kind-ci}', "ask")])
+
     def test_arguments_set_outside_a_function(self):
         self.check([
             ('set -- K PROD; "$@"', "deny"),

@@ -855,21 +855,26 @@ def segment_layout(tokens):
         for o in starts:
             span.setdefault(o, []).append(i)
     layout, forks = [], []
+    # Past the last `}` a function has no end, so bash runs none of it. Ahead
+    # of it one may be closed where the walk above did not see it.
+    last_brace = max((i for i, t in enumerate(tokens) if t == '}'), default=-1)
 
     def fork(first, last, opened):
         if apart(first, last, opened):
             end = last if first in closes.get(last, ()) else len(segs)
             forks.append((end, len(nest[first]), first))
 
-    def closed_at(first, last):
+    def closed_at(first, last, inner=0):
         """The index of the token in segment `last` that closes a block
-        segment `first` opens, or the end where nothing does."""
+        segment `first` opens, or the end where nothing does. `inner` more
+        that `first` opens inside it close there too, ahead of it."""
         shut = closes.get(last, [])
         if first not in shut:
             return len(tokens)
         closers = [x for x in stripped[last][0]
                    if x in BLOCK_CLOSERS or x == '}']
-        return index[id(closers[shut.index(first)])]
+        at = [k for k, o in enumerate(shut) if o == first]
+        return index[id(closers[at[inner]])]
 
     def loop(first, last, word):
         end = closed_at(first, last)
@@ -918,10 +923,10 @@ def segment_layout(tokens):
                         and header(i - 1) == len(segs[i - 1][1]):
                     name, start = segs[i - 1][0][-1], i - 1
                 if name:
-                    end = closed_at(i, last)
-                    kind = ('fn', str(name), [] if end == len(tokens)
-                            else tokens[index[id(w)] + 1:end],
-                            apart(start, last))
+                    end, at = closed_at(i, last, ends.count(last)), \
+                        index[id(w)]
+                    kind = ('fn', str(name), [] if at > last_brace
+                            else tokens[at + 1:end], apart(start, last))
                 else:
                     kind = 'runs' if w == '{' else 'maybe'
                     if w in LOOP_OPENERS:
@@ -4474,6 +4479,12 @@ def ask_unread(group):
             'is safe.' % ' '.join(group)[:80].replace(_DROPPED, '$…'), None)
 
 
+# What stands second in a test that `&&`, `||` or `(` comes ahead of.
+_TEST_WORDS = frozenset((
+    ']]', '=', '==', '!=', '=~', '-eq', '-ne', '-lt', '-le', '-gt', '-ge',
+    '-nt', '-ot', '-ef'))
+
+
 def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                             out=None, tokens=None, known=None, reading=None,
                             early=False, settled=False):
@@ -4504,6 +4515,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     if raw is not None:
         size = len(raw) // 256 + raw.count('$') // 16
     if tokens is None:
+        if not depth:
+            # As typed, `${01}` is `$1`. In a body it is a name `_spread` gave.
+            raw = re.sub(r'\$\{0+(?=[1-9])', '${', raw)
         tokens = tokenize(raw)
     if tokens is None:
         return findings, override, session_reason  # unparseable: fail-open
@@ -4646,8 +4660,15 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     for v in sorted(seen - {None})[:1]:
                         _put(frames, scope, name, Readings.of(v, seen | {None}))
 
+    testing = False   # between `[[` and `]]`
     for whole, words, group, changes, seg_apart, subshells, (lead, up) in \
             segment_layout(tokens):
+        # What `case` or `[[` tests is no command.
+        opens = words[-2 if words[-1:] == ['!'] else -1:][:1] == ['[[']
+        if group and (opens or words[-1:] == ['case']
+                      or testing and group[1:2] and group[1] in _TEST_WORDS):
+            group = ['[[', *group]
+        testing = (opens or testing) and ']]' not in whole
         for f in [f for f in reversed(frames)
                   if f['sub'] != subshells[:len(f['sub'])]]:
             settle(f)   # its subshell has ended, and its scopes with it
@@ -4739,8 +4760,6 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         if depth and work[0] > _WORK_MAX:
             return findings + [ask_unbounded()], override, session_reason
         at = places.get(id(group[-1]), len(tokens))
-        if words[-1:] == ['case']:
-            group = ['case', *group]   # what it tests is no command
         written = group
         if _operators:
             every = _offsets(shell_env)
@@ -4754,9 +4773,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         known=(functions, bodies))[0]
             if not group:
                 continue
+        after = tokens[at + 1:at + 3]
+        if _operators and len(every) == 1:
+            after[1:] = _spread(after[1:], shell_env, every[0])[:1] \
+                or after[1:]
         first = {n: _bounded(v, limit) for n, v in _first_element(
-            group[-1], tokens[at + 1:at + 3], shell_env,
-            shell_env.get('IFS')).items()}
+            group[-1], after, shell_env, shell_env.get('IFS')).items()}
         # Only the names this segment can read: the exported ones and those
         # its words reference. The rest wait for a segment that reads them,
         # so they do not count toward the cap (Q377).
@@ -5220,7 +5242,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 _assign({ALLEXPORT: '1' if on is True
                          else Readings.of('1', {None})},
                         defining, live, functions, shell_env)
-        if _operators and tool in ('set', 'shift'):
+        if _operators and tool in ('set', 'shift') and tool not in functions:
             args, ended = lexed[1:], False
             gone = {k for k in shell_env if _is_argument(k)}
             if tool == 'shift':
