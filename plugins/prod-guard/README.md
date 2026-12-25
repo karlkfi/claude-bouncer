@@ -218,9 +218,15 @@ It never runs the tool, never makes a network call, never touches a cluster.
 Compound commands are split and each segment evaluated: `&&`, `||`, `|`, `;`, `&`, newlines, subshells, `$(...)`, backticks, plus `bash|sh|zsh -c '...'` bodies (in a cluster such as `-lc`, or behind `--`, too), `eval`, the command a `find -exec`, `-execdir`, `-ok` or `-okdir` runs, and wrappers (`sudo`, `env`, `timeout`, `xargs`, `nohup`, `time`, `nice`, `ionice`, `setsid`, `chrt`, `taskset`).
 So are the bodies of `{ …; }`, `if`/`then`/`else`, `while`/`until`/`for`/`select` loops, `case` arms, a command behind `!`, and a function body, which is judged where it is written and again at each call, against the values in scope there.
 A `sh -c` body, a call or an `eval` nested deeper than the guard reads asks, and so does a command substitution nested more than 25 levels deep, though a production target inside one still denies down to 545 levels.
-An assignment in a body bash may not run (a conditional, a loop, a function until it is called) leaves the name's value unknown, so a target that reads it prompts.
-An assignment after `&&` or `||` keeps both values, the old one and the new one, and every later command is judged under each, so a production value on either side denies.
-A later `&&` in the same list runs only if the assignment did, so it sees only the new value.
+An assignment bash may not run, in the body of a conditional or a loop or after `&&` or `||`, keeps both values, the old one and the new one, and every later command is judged under each, so a production value on either side denies.
+The rest of that body, and a later `&&` in the same list, run only if the assignment did, so they see only the new value.
+A loop's body, between a `do` and a `done` that each start a command, is judged again with the values it assigns, since a later pass runs an early command after a late assignment.
+A value that is still changing after that is unknown and prompts, and so does a loop that assigns a name more than eight loops deep.
+After a call, a name the function assigns holds the new value or an unknown one, and every value it held on the way where the body has a `return`.
+Judging every value has limits: 2,000 extra commands a command line, and 64 values a name, none longer than the command itself or 4,096 characters, whichever is more.
+Past them, a covered tool that reads such a variable asks, and so does a command whose first word is one.
+A command line that runs more than 20,000 commands, counting each call and each `bash -c` or `eval` body, asks too.
+A name that a `trap` body or a `declare -n` reference may assign prompts from then on, except for a `trap` on `EXIT` alone.
 A name set with no value the guard can read also prompts.
 That covers names set by `read`, `printf -v`, `mapfile`, `getopts`, `unset` or a `for` loop.
 `source`, `.`, and a `BASH_ENV` file ahead of a `bash -c` run a file the guard cannot read, which may set any name or leave it alone, so a name the command assigned keeps its value beside an unknown one: a production value still denies, and any other value prompts.
