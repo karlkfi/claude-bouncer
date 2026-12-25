@@ -66,6 +66,7 @@ cluster call.
 
 Reads the hook JSON on stdin, emits a PreToolUse decision on stdout.
 """
+import bisect
 import collections
 import functools
 import hashlib
@@ -897,8 +898,6 @@ def _put(frames, scope, name, value):
         scope.pop(name, None)
     else:
         scope[name] = value
-    if _unsure(name) in scope:
-        _put(frames, scope, _unsure(name), None)
 
 
 def _assign(values, defining, frames, functions, *scopes):
@@ -943,8 +942,6 @@ def _assign_var(values, export, defining, frames, functions, shell_env,
 # -a`, and the attribute on a name exported before it had a value. A child is
 # seeded from the exported scope, so it inherits neither.
 ALLEXPORT = '-a'
-# Says to leave each `${NAME:-x}` as text.
-_TEXT = '-t'
 
 
 def _mark(name):
@@ -953,18 +950,6 @@ def _mark(name):
 
 def _loose(name):
     return '-l' + name
-
-
-def _unsure(name):
-    """Set while the guard may be wrong about the value it holds: one the shell
-    started with, which `sudo` drops and the hook's own environment may not
-    share, and any after a command that may have set it unseen."""
-    return '-i' + name
-
-
-def _doubt(frames, scope):
-    for name in [n for n in scope if n[0] != '-']:
-        _put(frames, scope, _unsure(name), '1')
 
 
 def _exported(name, shell_env, exported):
@@ -1174,13 +1159,15 @@ def extract_env_prefix(argv, base_env=None, limit=None):
     return env, argv[i:]
 
 
-# A `$NAME` or `${NAME}` reference is expanded, and so is one whose operator
-# reads the value whole (`_SCAN_RE`). Every other `$` form is deliberately NOT
-# matched, so it is left literal and the target stays UNKNOWN (→ prompt) rather
-# than being silently mis-expanded: command substitution `$(...)`, arithmetic
-# `$((...))`, the other `${...}` forms (`${V%x}`, `${#V}`, `${!V}`, …), and
-# positional/special params (`$1`, `$@`, `$$`, `$?`).
+# A `$NAME` or `${NAME}` reference is expanded, and so, in one of the two
+# readings `judge` takes, is one whose operator gives the value whole
+# (`_SCAN_RE`). Every other `$` form is deliberately NOT matched, so it is left
+# literal and the target stays UNKNOWN (→ prompt) rather than being silently
+# mis-expanded: command substitution `$(...)`, arithmetic `$((...))`, the other
+# `${...}` forms (`${V%x}`, `${#V}`, `${!V}`, …), and positional/special params
+# (`$1`, `$@`, `$$`, `$?`).
 VAR_REF_RE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
+_OPERATOR_RE = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=?]')
 # The same, and `${NAME:-x}` with each operator that gives the value unchanged
 # where there is one, beside what it takes to find the `}` that ends it.
 _SCAN_RE = re.compile(
@@ -1198,8 +1185,8 @@ def _expanded_by_parent(names, words, texts):
     than `\\$NAME`. The shell expands those before a prefix assignment applies,
     so they take its value and not the prefix's (Q321)."""
     def ref(n, s, before=''):
-        return re.search(before + r'\$(?:\{%s(?:\}|:?[-=?])|%s(?![A-Za-z0-9_]))'
-                         % (n, n), s)
+        return re.search(before + r'\$(?:\{%s(?:\}%s)|%s(?![A-Za-z0-9_]))' % (
+            n, '|:?[-=?]' if _operators else '', n), s)
     # In the text an odd run of backslashes escapes the `$`. The lexer has
     # already spent those, so a backslash left in a word is literal.
     even = r'(?<!\\)(?:\\\\)*'
@@ -1277,17 +1264,17 @@ def _cuts(refs, env):
     operator gives its default, that is what stands around the default."""
     cuts, done = [], 0
     for ref in refs:
-        if ref.start < done or ref.name not in env or ref.op and _TEXT in env:
+        if ref.start < done or ref.name not in env:
             continue
         text = env[ref.name]
         if ref.op and (isinstance(text, Unset)
                        or not text and ref.op[0] == ':'):
             if ref.op[-1] != '?':   # bash stops there, and runs nothing
-                cuts += [(ref.start, ref.at, ''), (ref.stop, ref.end, '')]
+                cuts += [(ref.start, ref.at, None), (ref.stop, ref.end, None)]
             continue
         cuts.append((ref.start, ref.end, str(text)))
         done = ref.end
-    return sorted(cuts)
+    return sorted(cuts, key=lambda c: c[:2])
 
 
 def _filled(value, refs, env):
@@ -1295,44 +1282,23 @@ def _filled(value, refs, env):
     names itself grows to the square of its length, so where the names add
     more than four of the longest, or of `_VALUE_MAX`, each reads as dropped."""
     cuts = _cuts(refs, env)
-    sizes = [len(text) for _, _, text in cuts]
+    sizes = [len(text or '') for _, _, text in cuts]
     over = sum(sizes) > 4 * max([_VALUE_MAX, *sizes])
     out, at = [], 0
     for start, end, text in cuts:
-        out += [value[at:start], _DROPPED if over and text else text]
+        out += [value[at:start],
+                '' if text is None else _DROPPED if over else text]
         at = end
     return ''.join(out) + value[at:]
 
 
 def _loosened(env, refs):
     """The names in `refs` that an operator gives its default where they are
-    empty, and that may be: each holds an expansion. Each with that reading
-    added."""
-    if _TEXT in env:
-        return {}
+    empty, and that may be, since each holds an expansion: each with that
+    reading added."""
     names = {r.name for r in refs if r.op[:1] == ':' and r.name in env}
     return {n: Readings.of(env[n], {env[n], ''}) for n in names
             if any(map(_may_be_empty, _choices(env[n])))}
-
-
-def _doubtful(env, refs):
-    """Whether an operator in `refs` may not read what `env` holds: the value
-    may be wrong or holds an expansion, the operator's end is a guess, or it
-    stands inside an expansion the guard leaves as text. The command is then
-    judged with every operator left as text too, so a default that names
-    production still denies."""
-    def unknown(name):
-        return name not in env or None in _choices(env[name])
-    return _TEXT not in env and any(
-        r.op and r.name in env and (
-            _unsure(r.name) in env or not r.clear or r.nested
-            or r.outer is not None and unknown(r.outer)
-            or any(v and _may_expand(v) for v in _choices(env[r.name])))
-        for r in refs)
-
-
-def _may_expand(text):
-    return '$' in text or '`' in text
 
 
 @functools.lru_cache(maxsize=1024)
@@ -1363,12 +1329,21 @@ def expand_vars(value, env):
     return out
 
 
+# Whether `${NAME:-x}` reads as the value of NAME, and the clock time by which
+# reading it that way has to end. `judge` sets both.
+_operators, _deadline = False, None
 # A reference: its span, its name, and for `${NAME:-x}` the operator and the
-# span of `x`. `nested` says a command substitution holds it, and `outer` is the
-# name of the `${` that does, '' where that is not a reference. `clear` says
-# nothing in `x` could have hidden the `}` that ends it.
-Ref = collections.namedtuple('Ref', 'start end name op at stop nested outer '
-                             'clear')
+# span of `x`. `nested` says a command substitution holds it.
+Ref = collections.namedtuple('Ref', 'start end name op at stop nested')
+
+
+class OutOfTime(Exception):
+    """Reading the values took longer than `judge` allows."""
+
+
+def _in_time():
+    if _deadline is not None and time.monotonic() > _deadline:
+        raise OutOfTime
 
 
 def _var_refs(value):
@@ -1377,60 +1352,50 @@ def _var_refs(value):
     lexer stripped a quote or escape from just after a bare name, a quoted
     run begins or ends inside the match, and the name ends there, as the
     shell's did: `$X"x"` reads `$X` (Q424)."""
+    _in_time()
     if '$' not in value:
         return []
-    runs = getattr(value, 'quoted_runs', ())
-    edges = {p for a, b, _ in runs for p in (a, b)}
+    edges = sorted({p for a, b, _ in getattr(value, 'quoted_runs', ())
+                    for p in (a, b)})
     # What is open, innermost last: the text that closes it, and for a `${` its
-    # index in `refs`, or None where it is not one of them. `odd` counts the
-    # characters that may be quoted text, which the lexer does not say.
-    refs, opened, bodies, odd = [], [], 0, 0
-
-    def ref(end, name, op, at, stop):
-        inside = opened[-1] if opened else ('', None)
-        outer = None if inside[0] != '}' else '' if inside[1] is None \
-            else refs[inside[1]].name
-        refs.append(Ref(start, end, name, op, at, stop, bodies > 0, outer, odd))
+    # index in `refs`, or None where it is not one of them.
+    refs, opened, bodies = [], [], 0
     for m in _SCAN_RE.finditer(value):
         text, (start, end) = m.group(), m.span()
         braced, op, bare = m.groups()
         closer, at = opened[-1] if opened else (None, None)
-        odd += text in ('$(', '(', '`')
         if text == closer:
             opened.pop()
             if closer != '}':
                 bodies -= 1
             elif at is not None:
-                r = refs[at]
-                refs[at] = r._replace(
-                    stop=start, end=end, clear=odd == r.clear and not (
-                        '$' in value[r.at:start]
-                        and any(r.at <= a < start for a, _, _ in runs)))
+                refs[at] = refs[at]._replace(stop=start, end=end)
         elif bare:
-            cut = min((p for p in edges if start + 1 < p < end), default=end)
-            ref(cut, value[start + 1:cut], '', cut, cut)
+            cut = min([*edges[(at := bisect.bisect(edges, start + 1)):at + 1],
+                       end])
+            refs.append(Ref(start, cut, value[start + 1:cut], '', cut, cut,
+                            bodies > 0))
         elif op == '}':
-            ref(end, braced, '', end, end)
+            refs.append(Ref(start, end, braced, '', end, end, bodies > 0))
         elif text[:2] == '${':
+            opened.append(('}', len(refs) if braced else None))
             if braced:
-                ref(None, braced, op, end, None)
-            opened.append(('}', len(refs) - 1 if braced else None))
+                refs.append(Ref(start, None, braced, op, end, None, bodies > 0))
         elif text in ('$(', '`') or text == '(' and closer == ')':
             opened.append(('`' if text == '`' else ')', None))
             bodies += 1
     # The lexer ends an unquoted word at a space inside the braces, so one left
     # open there runs to the end of the word.
+    if not _operators:
+        return [r for r in refs if not r.op]
     whole = None if re.search(r'\s', value) else len(value)
-    return [r if r.end is not None
-            else r._replace(stop=whole, end=whole, clear=False)
+    return [r if r.end is not None else r._replace(stop=whole, end=whole)
             for r in refs if r.end is not None or whole is not None]
 
 
 def _expand(value, env, held):
     refs = [r for r in _var_refs(value)
             if not any(a < r.start < b for a, b in held)]
-    text = _choices(_expand(value, {**env, _TEXT: '1'}, held)) \
-        if _doubtful(env, refs) else ()
     loosened = _loosened(env, refs)
     if loosened:
         env = {**env, **loosened}
@@ -1442,12 +1407,12 @@ def _expand(value, env, held):
     forked = sorted({r.name for r in refs
                      if isinstance(env.get(r.name), Readings)})
     if not forked:
-        return Readings.of(out, text) if text else out
+        return out
     alts = _alternatives(env, forked)
     if alts is None:
         alts, _ = _singles(env, forked, [r.name for r in refs])
         out = sub(alts[0])
-    return Readings.of(out, {sub(a) for a in alts}.union(text))
+    return Readings.of(out, {sub(a) for a in alts})
 
 
 # Builtins that carry persisting `NAME=val` operands (`export FOO=bar`).
@@ -1583,6 +1548,11 @@ _READINGS_BUDGET = 2000
 # Commands judged in all, past which a nested body is not read and asks. Calls
 # inside calls multiply, and the hook's timeout lets a command run unjudged.
 _WORK_MAX = 20000
+
+# How many seconds after the hook starts `judge` stops reading `${NAME:-x}`
+# values. One scan can overrun it by about as long as the first pass took, and
+# past the timeout in `hooks.json` the command runs unjudged.
+_READ_SECONDS = 25
 
 # Commands that do the same, as far as the guard judges, whatever a variable
 # holds. A script is mostly these, so they leave the budget alone. So does a
@@ -1783,7 +1753,7 @@ def _expansion_pieces(tok, env, word):
             at = pos
             continue
         quoted = any(a <= pos < b for a, b, _ in runs)
-        pieces.append((ref[1], not quoted))
+        pieces.append((ref[1] or '', not quoted))
         at = ref[0]
     if tok[at:]:
         pieces.append((tok[at:], False))
@@ -1812,6 +1782,7 @@ def expand_argv(argv, env, ifs=None):
                 out += fields
                 continue
         if (tok and getattr(tok, 'quoted_from', None) is None
+                and (_operators or _VAR_REFS_RE.fullmatch(tok))
                 and _VAR_REFS_RE.fullmatch(word)):
             word = MayVanish(word)
         elif getattr(tok, 'quoted_from', None) is not None:
@@ -1891,9 +1862,9 @@ def env_reshape_child(argv, child, unset=None):
         letters = tok[1:] if opt is None else tok[1:tok.index(opt[1], 1)]
         clears = tok == '-' or 'i' in letters
     if clears:
-        child.update(dict.fromkeys(child, Unset()))
+        child.update(dict.fromkeys(child, Unset() if _operators else ''))
     if opt in ('-u', '--unset') and value is not None:
-        child[value] = Unset()
+        child[value] = Unset() if _operators else ''
         if unset is not None:
             unset.add(value)
 
@@ -4145,6 +4116,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     if depth > 3:
         return findings, override, session_reason
     work = ctx.setdefault('work', [0])
+    _in_time()
     if depth and work[0] > _WORK_MAX:
         return [ask_unbounded()], override, session_reason
     size = 0
@@ -4185,8 +4157,6 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     if shell is None:
         # A new shell sets IFS itself and never imports it.
         shell_env.pop('IFS', None)
-        shell_env.update({_unsure(n): '1' for n, v in shell_env.items()
-                          if not isinstance(v, Unset)})
     exported = dict(exported)
     # Open compound commands, innermost last. A plain `{ …; }` always runs, so
     # what it assigns stays assigned. A conditional or a loop may not run, so a
@@ -4375,17 +4345,13 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # so they do not count toward the cap (Q377).
         text = ' '.join(group)
         named = _REFERENCED_RE.findall(text)
-        loosened, doubtful = {}, False
+        loosened = {}
         if '${' in text and not settled:
             for name, value in _defaults_assigned(group, shell_env):
                 _assign_var({name: _bounded(value, limit)}, None, defining,
                             live, functions, shell_env, exported)
-            refs = [r for w in group for r in _var_refs(w)]
-            loosened = _loosened(shell_env, refs)
-            # A function body is judged where it is written with the values
-            # held there, and may run with others.
-            doubtful = _doubtful(shell_env, refs) or (
-                defining is not None and any(r.op for r in refs))
+            loosened = _loosened(
+                shell_env, [r for w in group for r in _var_refs(w)])
         read = set(exported) | set(named)
         # Every word is split on IFS, so it is read wherever a word expands.
         # A value holding a substitution the guard did not run may be the
@@ -4403,10 +4369,6 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # Names with a value this command is not judged with.
         unread = {n for n in forked if _drops(held[n])}
         idle = _idle(group, functions)
-        if doubtful and not idle:
-            findings += evaluate_command_string(
-                None, ctx, depth, dict(exported), {**shell_env, _TEXT: '1'},
-                tokens=list(group), known=(functions, bodies), settled=True)[0]
         if forked and not idle:
             # Judge the command once more under each other reading (Q301).
             view = {**exported, **shell_env, **loosened}
@@ -4594,14 +4556,6 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         flag = None
                     _assign_var({name: value}, flag, defining, live,
                                 functions, shell_env, exported)
-            if live is not None and defining is None:
-                for tok in argv[1:]:
-                    if _NAME_RE.fullmatch(tok) and tool in (
-                            'local', 'declare', 'typeset'):
-                        # In a function this leaves the name unset.
-                        _put(live, shell_env, _unsure(tok), '1')
-                    elif _may_expand(tok.partition('=')[0]):
-                        _doubt(live, shell_env)
             if tool not in ('export', 'readonly') and any(
                     t[:1] == '-' and 'n' in t for t in argv[1:]):
                 _loosen(_referred(argv[1:]), defining, live, functions,
@@ -4658,11 +4612,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     # would give it (Q348).
                     word = body
                     if any(_LEFT_DOLLAR_RE.search(s) for s in texts):
-                        either = {k: Readings.of(v, {body_env.get(k)})
-                                  for k, v in words_env.items()}
-                        body = expand_vars(word, either)
-                        body = Readings.of(body, {body, expand_vars(
-                            word, {**either, _TEXT: '1'})})
+                        body = expand_vars(body, {
+                            k: Readings.of(v, {body_env.get(k)})
+                            for k, v in words_env.items()})
                     else:
                         body = expand_vars(body, words_env)
                     others = getattr(body, 'others', ())
@@ -4742,8 +4694,6 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     else:
                         gone.update(changed)
                     _unset(gone, defining, live, functions, scope)
-            if defining is None and live is not None and _may_expand(parent):
-                _doubt(live, shell_env)
             continue
         if tool in functions and tool in bodies:
             # The body runs here, with the values in scope at the call and
@@ -4790,8 +4740,6 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 _assign({ALLEXPORT: '1' if on is True
                          else Readings.of('1', {None})},
                         defining, live, functions, shell_env)
-        elif defining is None and live is not None and _may_expand(tool):
-            _doubt(live, shell_env)
         evaluator = EVALUATORS.get(tool)
         if evaluator is None:
             continue  # uncovered tool: defer
@@ -4818,6 +4766,38 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     return findings, override, session_reason
 
 
+def judge(command, ctx):
+    """`evaluate_command_string` for the whole command. One that holds a
+    `${NAME:-x}` is judged twice: with each left as text, so a word in the
+    default decides, and with each read as the value NAME has. Either may
+    object. The guard can be wrong about a value -- `sudo` drops it, a file the
+    command sources may set it -- so reading one never lifts what the text
+    earned (Q507)."""
+    global _operators, _deadline
+    started = time.monotonic()
+    result = evaluate_command_string(command, dict(ctx))
+    findings, override, session_reason = result
+    if not _OPERATOR_RE.search(command) or session_reason is None and any(
+            sev == DENY for sev, _r, _t in findings):
+        return result
+    _operators, _deadline = True, started + _READ_SECONDS
+    try:
+        more, also, reason = evaluate_command_string(command, dict(ctx))
+    except Exception as error:  # noqa: BLE001 — what the text earned stands
+        # Left to run on, the hook times out and the command goes through.
+        late = isinstance(error, OutOfTime)
+        if not late and os.environ.get('PROD_GUARD_DEBUG') == '1':
+            raise
+        return findings + [(
+            ASK, 'prod-guard: could not work out the `${NAME:-default}` values '
+            'in this command%s; write the target out literally'
+            % (' in time' if late else ''), ())], override, session_reason
+    finally:
+        _operators, _deadline = False, None
+    return (more + findings, override and also,
+            session_reason if reason is not None else None)
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -4839,7 +4819,7 @@ def main():
         # targets it hit; nothing is ever emitted from this branch.
         if 'PROD_GUARD_SESSION_OVERRIDE' not in command:
             return
-        findings, _, session_reason = evaluate_command_string(command, ctx)
+        findings, _, session_reason = judge(command, ctx)
         if session_reason is None:
             return
         targets = {t for sev, _r, gts in findings if sev == DENY and gts
@@ -4847,7 +4827,7 @@ def main():
         record_session_grants(data.get('session_id'), targets, session_reason)
         return
 
-    findings, override, session_reason = evaluate_command_string(command, ctx)
+    findings, override, session_reason = judge(command, ctx)
     if not findings:
         return  # nothing to object to: defer to normal permissions
 
