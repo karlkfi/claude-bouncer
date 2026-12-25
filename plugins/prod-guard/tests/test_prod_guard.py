@@ -1501,11 +1501,13 @@ class DefaultValueTests(unittest.TestCase):
             ("C=kind-ci; test -f y && C=; K ${C:-kind-dev}", None),
             ("C=$(cat f); K ${C:-kind-ci}", "ask"),
             ("C=$D; K ${C:-PROD}", "deny"),
-            ("C=${D:-kind-ci}; K ${C:-PROD}", None),
+            ("C=$X; D=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+            ("C=$X; D=PROD; E=${C:-${D:-kind-ci}}; K $E", "deny"),
+            ("C=${D:-kind-ci}; K ${C:-}", "ask"),
+            ("C=; K kind-ci${C--prod-us}", None),
             ("unset C; K ${C:-${C=kind-ci}}", None),
             # `env -u` unsets the name, where `C=` leaves it empty.
             ("export C=x; env -u C bash -c 'K kind-ci${C--prod-us}'", "deny"),
-            ("export C=x; C= bash -c 'K kind-ci${C--prod-us}'", None),
             ("export C=x; env -u C bash -c "
              "'D=od; test -f y && D=x; K kind-ci-${C-pr}$D'", "deny"),
         ])
@@ -1540,6 +1542,38 @@ class DefaultValueTests(unittest.TestCase):
             ("X=; ${X:-} kubectl --context PROD delete ns x", "deny"),
         ])
 
+    def test_a_default_still_counts_where_the_value_is_not_certain(self):
+        # Each denied, or asked, while the guard judged the text alone.
+        self.check([
+            # A child may not get the name: sudo resets the environment.
+            ("export C=kind-ci; sudo bash -c 'K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo env bash -c 'K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash <<< 'K ${C:-PROD}'", "deny"),
+            ('export C=kind-ci; sudo sh -c "K \\${C:-PROD}"', "deny"),
+            ("export C=kind-ci; exec -c bash -c 'K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash -c 'test -f y && C=kind-dev; "
+             "K ${C:-PROD}'", "deny"),
+            ("export C=kind-ci; sudo bash -c 'D=${C:-PROD}; K $D'", "deny"),
+            ("export C=x; sudo bash -c 'C=kind-ci; K ${C:-PROD}'", None),
+            # The end of the braces is a guess.
+            ("C=kind-ci; K ${C:-my cluster}-prod", "ask"),
+            ("C=kind-ci; K ${C:-'$('}-prod", "deny"),
+            ("C=kind-ci; K ${C:-'${'}-prod}", "deny"),
+            ("C=kind-ci; K \"${C:-$(echo '(')}-prod)}\"", "deny"),
+            # It stands inside something the guard leaves as text.
+            ("A=kind-ci; read -r C <<< x; K ${C:-${A:-PROD}}", "deny"),
+            ("A=kind-ci; K $(read -r A <<< x; echo ${A:-PROD})", "deny"),
+            ("A=kind-ci; K ${C%${A:-PROD}}", "deny"),
+            ("A=kind-ci; C=; K ${C:-${A:-PROD}}", None),
+            # The value holds an expansion, or a command may have replaced it.
+            ('C=$D; K "${C-PROD}"', "deny"),
+            ("C=$(echo x y); K ${C:-z}-prod-us", "deny"),
+            ('C=kind-ci; eval "$(cat f)"; K ${C:-PROD}', "deny"),
+            ("C=kind-ci; $X; K ${C:-PROD}", "deny"),
+            ('C=kind-ci; eval "$X"; C=kind-ci; K ${C:-PROD}', None),
+            ("C=kind-ci; eval 'D=x'; K ${C:-PROD}", None),
+        ])
+
     def test_an_assigning_operator_adds_the_default(self):
         # `kind-ci$C` keeps the empty reading a sandbox, so a deny here is the
         # assigned value.
@@ -1571,6 +1605,9 @@ class DefaultValueTests(unittest.TestCase):
         self.check([("K ${C:-PROD}", "deny"), ("K ${C:-kind-dev}", None),
                     ("D=${C:-PROD}; K $D", "deny")],
                    env_extra={"C": "kind-ci"})
+        # The bare name beside it reads the value, as it always has.
+        self.check([("kubectl delete pod x -n ${C:-x} --context $C", None)],
+                   env_extra={"C": "kind-ci"})
 
     def test_many_defaults_do_not_stall(self):
         nest = "K " + "".join("${N%d:=" % i for i in range(500)) + "PROD" + "}" * 500
@@ -1579,6 +1616,8 @@ class DefaultValueTests(unittest.TestCase):
             ("C=$(x); " + "K ${C:-kind-ci}; " * 300, "ask"),
             ("C=$(x); K " + "${C:-a}" * 3000, "ask"),
             ("; ".join(": ${C:=v%d}" % i for i in range(500)) + "; K $C", "ask"),
+            ("C='%s'; %s K ${C:-kind-ci}" % ("$D" * 2000, "echo ${C:-a};" * 1500),
+             "ask"),
         ])
         # Each default is read again inside the one around it, up to a length.
         word = "${C:=" * 2000 + "x" + "}" * 2000

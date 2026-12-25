@@ -67,6 +67,7 @@ cluster call.
 Reads the hook JSON on stdin, emits a PreToolUse decision on stdout.
 """
 import collections
+import functools
 import hashlib
 import itertools
 import json
@@ -896,6 +897,8 @@ def _put(frames, scope, name, value):
         scope.pop(name, None)
     else:
         scope[name] = value
+    if _unsure(name) in scope:
+        _put(frames, scope, _unsure(name), None)
 
 
 def _assign(values, defining, frames, functions, *scopes):
@@ -940,6 +943,8 @@ def _assign_var(values, export, defining, frames, functions, shell_env,
 # -a`, and the attribute on a name exported before it had a value. A child is
 # seeded from the exported scope, so it inherits neither.
 ALLEXPORT = '-a'
+# Says to leave each `${NAME:-x}` as text.
+_TEXT = '-t'
 
 
 def _mark(name):
@@ -948,6 +953,18 @@ def _mark(name):
 
 def _loose(name):
     return '-l' + name
+
+
+def _unsure(name):
+    """Set while the guard may be wrong about the value it holds: one the shell
+    started with, which `sudo` drops and the hook's own environment may not
+    share, and any after a command that may have set it unseen."""
+    return '-i' + name
+
+
+def _doubt(frames, scope):
+    for name in [n for n in scope if n[0] != '-']:
+        _put(frames, scope, _unsure(name), '1')
 
 
 def _exported(name, shell_env, exported):
@@ -1260,7 +1277,7 @@ def _cuts(refs, env):
     operator gives its default, that is what stands around the default."""
     cuts, done = [], 0
     for ref in refs:
-        if ref.start < done or ref.name not in env:
+        if ref.start < done or ref.name not in env or ref.op and _TEXT in env:
             continue
         text = env[ref.name]
         if ref.op and (isinstance(text, Unset)
@@ -1288,23 +1305,37 @@ def _filled(value, refs, env):
 
 
 def _loosened(env, refs):
-    """The names in `refs` that an operator reads and that may take its default
-    although `env` holds a value, each with that reading added: a value that is
-    itself an expansion may be empty, and one from the hook's own environment
-    may not be in the shell's."""
-    more = {}
-    colon = {ref.name for ref in refs if ref.op[:1] == ':'}
-    for name in {ref.name for ref in refs if ref.op and ref.name in env}:
-        value, seen = env[name], set()
-        if os.environ.get(name) == value:
-            seen.add(None)
-        if name in colon and any(map(_may_be_empty, _choices(value))):
-            seen.add('')
-        if not seen <= _choices(value):
-            more[name] = Readings.of(value, {value, *seen})
-    return more
+    """The names in `refs` that an operator gives its default where they are
+    empty, and that may be: each holds an expansion. Each with that reading
+    added."""
+    if _TEXT in env:
+        return {}
+    names = {r.name for r in refs if r.op[:1] == ':' and r.name in env}
+    return {n: Readings.of(env[n], {env[n], ''}) for n in names
+            if any(map(_may_be_empty, _choices(env[n])))}
 
 
+def _doubtful(env, refs):
+    """Whether an operator in `refs` may not read what `env` holds: the value
+    may be wrong or holds an expansion, the operator's end is a guess, or it
+    stands inside an expansion the guard leaves as text. The command is then
+    judged with every operator left as text too, so a default that names
+    production still denies."""
+    def unknown(name):
+        return name not in env or None in _choices(env[name])
+    return _TEXT not in env and any(
+        r.op and r.name in env and (
+            _unsure(r.name) in env or not r.clear or r.nested
+            or r.outer is not None and unknown(r.outer)
+            or any(v and _may_expand(v) for v in _choices(env[r.name])))
+        for r in refs)
+
+
+def _may_expand(text):
+    return '$' in text or '`' in text
+
+
+@functools.lru_cache(maxsize=1024)
 def _may_be_empty(value):
     """Whether `value` is empty where every name it reads is."""
     if value is None:
@@ -1333,8 +1364,11 @@ def expand_vars(value, env):
 
 
 # A reference: its span, its name, and for `${NAME:-x}` the operator and the
-# span of `x`. `nested` says a command substitution holds it.
-Ref = collections.namedtuple('Ref', 'start end name op at stop nested')
+# span of `x`. `nested` says a command substitution holds it, and `outer` is the
+# name of the `${` that does, '' where that is not a reference. `clear` says
+# nothing in `x` could have hidden the `}` that ends it.
+Ref = collections.namedtuple('Ref', 'start end name op at stop nested outer '
+                             'clear')
 
 
 def _var_refs(value):
@@ -1345,44 +1379,58 @@ def _var_refs(value):
     shell's did: `$X"x"` reads `$X` (Q424)."""
     if '$' not in value:
         return []
-    edges = {p for a, b, _ in getattr(value, 'quoted_runs', ())
-             for p in (a, b)}
+    runs = getattr(value, 'quoted_runs', ())
+    edges = {p for a, b, _ in runs for p in (a, b)}
     # What is open, innermost last: the text that closes it, and for a `${` its
-    # index in `refs`, or None where it is not one of them.
-    refs, opened, bodies = [], [], 0
+    # index in `refs`, or None where it is not one of them. `odd` counts the
+    # characters that may be quoted text, which the lexer does not say.
+    refs, opened, bodies, odd = [], [], 0, 0
+
+    def ref(end, name, op, at, stop):
+        inside = opened[-1] if opened else ('', None)
+        outer = None if inside[0] != '}' else '' if inside[1] is None \
+            else refs[inside[1]].name
+        refs.append(Ref(start, end, name, op, at, stop, bodies > 0, outer, odd))
     for m in _SCAN_RE.finditer(value):
         text, (start, end) = m.group(), m.span()
         braced, op, bare = m.groups()
         closer, at = opened[-1] if opened else (None, None)
+        odd += text in ('$(', '(', '`')
         if text == closer:
             opened.pop()
             if closer != '}':
                 bodies -= 1
             elif at is not None:
-                refs[at] = refs[at]._replace(stop=start, end=end)
+                r = refs[at]
+                refs[at] = r._replace(
+                    stop=start, end=end, clear=odd == r.clear and not (
+                        '$' in value[r.at:start]
+                        and any(r.at <= a < start for a, _, _ in runs)))
         elif bare:
             cut = min((p for p in edges if start + 1 < p < end), default=end)
-            refs.append(Ref(start, cut, value[start + 1:cut], '', cut, cut,
-                            bodies > 0))
+            ref(cut, value[start + 1:cut], '', cut, cut)
         elif op == '}':
-            refs.append(Ref(start, end, braced, '', end, end, bodies > 0))
+            ref(end, braced, '', end, end)
         elif text[:2] == '${':
-            opened.append(('}', len(refs) if braced else None))
             if braced:
-                refs.append(Ref(start, None, braced, op, end, None, bodies > 0))
+                ref(None, braced, op, end, None)
+            opened.append(('}', len(refs) - 1 if braced else None))
         elif text in ('$(', '`') or text == '(' and closer == ')':
             opened.append(('`' if text == '`' else ')', None))
             bodies += 1
     # The lexer ends an unquoted word at a space inside the braces, so one left
     # open there runs to the end of the word.
     whole = None if re.search(r'\s', value) else len(value)
-    return [r if r.end is not None else r._replace(stop=whole, end=whole)
+    return [r if r.end is not None
+            else r._replace(stop=whole, end=whole, clear=False)
             for r in refs if r.end is not None or whole is not None]
 
 
 def _expand(value, env, held):
     refs = [r for r in _var_refs(value)
             if not any(a < r.start < b for a, b in held)]
+    text = _choices(_expand(value, {**env, _TEXT: '1'}, held)) \
+        if _doubtful(env, refs) else ()
     loosened = _loosened(env, refs)
     if loosened:
         env = {**env, **loosened}
@@ -1394,12 +1442,12 @@ def _expand(value, env, held):
     forked = sorted({r.name for r in refs
                      if isinstance(env.get(r.name), Readings)})
     if not forked:
-        return out
+        return Readings.of(out, text) if text else out
     alts = _alternatives(env, forked)
     if alts is None:
         alts, _ = _singles(env, forked, [r.name for r in refs])
         out = sub(alts[0])
-    return Readings.of(out, {sub(a) for a in alts})
+    return Readings.of(out, {sub(a) for a in alts}.union(text))
 
 
 # Builtins that carry persisting `NAME=val` operands (`export FOO=bar`).
@@ -4137,6 +4185,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     if shell is None:
         # A new shell sets IFS itself and never imports it.
         shell_env.pop('IFS', None)
+        shell_env.update({_unsure(n): '1' for n, v in shell_env.items()
+                          if not isinstance(v, Unset)})
     exported = dict(exported)
     # Open compound commands, innermost last. A plain `{ …; }` always runs, so
     # what it assigns stays assigned. A conditional or a loop may not run, so a
@@ -4325,14 +4375,14 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # so they do not count toward the cap (Q377).
         text = ' '.join(group)
         named = _REFERENCED_RE.findall(text)
-        loosened = {}
+        loosened, doubtful = {}, False
         if '${' in text and not settled:
             for name, value in _defaults_assigned(group, shell_env):
                 _assign_var({name: _bounded(value, limit)}, None, defining,
                             live, functions, shell_env, exported)
-            loosened = _loosened(
-                {**exported, **shell_env},
-                [r for w in group for r in _var_refs(w)])
+            refs = [r for w in group for r in _var_refs(w)]
+            loosened = _loosened(shell_env, refs)
+            doubtful = _doubtful(shell_env, refs)
         read = set(exported) | set(named)
         # Every word is split on IFS, so it is read wherever a word expands.
         # A value holding a substitution the guard did not run may be the
@@ -4350,6 +4400,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # Names with a value this command is not judged with.
         unread = {n for n in forked if _drops(held[n])}
         idle = _idle(group, functions)
+        if doubtful and not idle:
+            findings += evaluate_command_string(
+                None, ctx, depth, dict(exported), {**shell_env, _TEXT: '1'},
+                tokens=list(group), known=(functions, bodies), settled=True)[0]
         if forked and not idle:
             # Judge the command once more under each other reading (Q301).
             view = {**exported, **shell_env, **loosened}
@@ -4593,9 +4647,11 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     # would give it (Q348).
                     word = body
                     if any(_LEFT_DOLLAR_RE.search(s) for s in texts):
-                        body = expand_vars(body, {
-                            k: Readings.of(v, {body_env.get(k)})
-                            for k, v in words_env.items()})
+                        either = {k: Readings.of(v, {body_env.get(k)})
+                                  for k, v in words_env.items()}
+                        body = expand_vars(word, either)
+                        body = Readings.of(body, {body, expand_vars(
+                            word, {**either, _TEXT: '1'})})
                     else:
                         body = expand_vars(body, words_env)
                     others = getattr(body, 'others', ())
@@ -4675,6 +4731,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     else:
                         gone.update(changed)
                     _unset(gone, defining, live, functions, scope)
+            if defining is None and live is not None and _may_expand(parent):
+                _doubt(live, shell_env)
             continue
         if tool in functions and tool in bodies:
             # The body runs here, with the values in scope at the call and
@@ -4721,6 +4779,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 _assign({ALLEXPORT: '1' if on is True
                          else Readings.of('1', {None})},
                         defining, live, functions, shell_env)
+        elif defining is None and live is not None and _may_expand(tool):
+            _doubt(live, shell_env)
         evaluator = EVALUATORS.get(tool)
         if evaluator is None:
             continue  # uncovered tool: defer

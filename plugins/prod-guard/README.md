@@ -245,6 +245,7 @@ A `$C` written in single quotes is text, as bash keeps it: `B='$C'` holds the tw
 A `${C:-default}` reads as `C` where the command gives `C` a value, so `C=<prod>; kubectl --context ${C:-kind-ci} …` denies.
 So do `-`, `:=`, `=`, `:?` and `?` in place of `:-`.
 Where `C` may also be unset or empty, the default is judged beside the value, and `:=` and `=` give `C` the default as one of its values from there on.
+Where the guard is not certain of `C`, the text of the default is judged too, so a production default still denies: in a child shell, which `sudo` may start without `C`, and after an `eval` of text it cannot read.
 A `C` nothing on the command line sets leaves the text as it is, and the default in it decides: `${CTX:-kind-ci}` alone passes and `${CTX:-<prod>}` denies.
 
 ## Configuration
