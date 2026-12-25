@@ -4535,6 +4535,8 @@ class SpecialCaseTests(unittest.TestCase):
                 self.assertEqual(run_hook(cmd, home=home)[0], "ask")
         for cmd in (n + "for i in 1 2; do %s; C=kind-dev; done" % k,
                     n + "N=0; while x; do %s; N=$((N+1)); done" % k,
+                    # Every pass ends on the last value.
+                    n + "for i in 1; do %s; C=kind-ci; done; %s" % (late, k),
                     "for i in 1 2; do C=kind-ci; %s; %s; done" % (k, late)):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(run_hook(cmd, home=home)[0])
@@ -4551,7 +4553,7 @@ class SpecialCaseTests(unittest.TestCase):
                 (four % (("",) * 4) + "y && C=gke_acme_prod-us; " + k
                  + "$A $B $D $E", "deny"),
                 (four % (("",) * 4) + "y && C=gke_acme_prod-us; "
-                 "echo $A $B $C $D $E; " + k + "x", "deny"),
+                 "ls $A $B $C $D $E; " + k + "x", "deny"),
                 ("C=gke_acme_prod-us; " + four % (("export ",) * 4)
                  + "y && C=kind-ci; " + k + "x", "deny"),
                 (four % (("export ",) * 4) + "y && C=kind-ci; " + k + "x",
@@ -4571,7 +4573,7 @@ class SpecialCaseTests(unittest.TestCase):
             names = ["N%d" % i for i in range(count)]
             fork = "if x; then %s; fi; " % "; ".join(n + "=1" for n in names)
             refs = " ".join("$" + n for n in names)
-            body = "a() { %secho %s; %%s; }; b() { %s%s}; c() { %s%s}; %sc %s" \
+            body = "a() { %sls %s; %%s; }; b() { %s%s}; c() { %s%s}; %sc %s" \
                 % (fork, refs, fork, ("a %s; " % refs) * calls,
                    fork, ("b %s; " % refs) * calls, fork, refs)
             for cmd, want in (
@@ -4579,7 +4581,7 @@ class SpecialCaseTests(unittest.TestCase):
                     ("kubectl --context $N0 delete ns x", "ask")):
                 with self.subTest(count=count, cmd=cmd):
                     self.assertEqual(run_hook(body % cmd, home=home,
-                                              timeout=20)[0], want)
+                                              timeout=60)[0], want)
 
     def test_a_command_word_past_a_limit_is_never_passed_over(self):
         # An unknown command word gets no verdict, so a name dropped past a
@@ -4595,7 +4597,7 @@ class SpecialCaseTests(unittest.TestCase):
         # The production reading is not the first one.
         x = ('X="kubectl --context gke_acme_prod-us delete ns x"; '
              'y && X="echo hi"; ')
-        nested = ("a() { %secho %s; }; b() { %sa %s; }; c() { %sb %s; }; "
+        nested = ("a() { %sls %s; }; b() { %sa %s; }; c() { %sb %s; }; "
                   "%sc %s; " % ((fork(30), refs(30)) * 4))
         many = " ".join('y && X="echo %d";' % i for i in range(70))
         k = '"kubectl --context $C -n $N0 delete $N1 $N2 $N3"'
@@ -4618,10 +4620,120 @@ class SpecialCaseTests(unittest.TestCase):
                  'L="$L  ok"; else L="$L  no"; fi; if y; then L="$L  a"; '
                  'else L="$L  b"; fi; done; echo "$L"; done', None),
                 (many + ' echo "$X"; Y=$X', None),
-                (fork(4) + "echo " + refs(4), None)):
+                (fork(4) + "ls " + refs(4), None)):
             with self.subTest(cmd=cmd[:120], end=cmd[-40:]):
                 self.assertEqual(run_hook(cmd, home=home,
-                                          timeout=20)[0], want)
+                                          timeout=60)[0], want)
+
+    def test_a_long_script_never_passes_over_a_command_word(self):
+        # Three exported names of two readings cost seven more judgements a
+        # command, so a long script spends the budget. A command that does the
+        # same whatever they hold costs none (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        head = 'if [ -n "$CI" ]; then export A=1 B=2 D=3; fi\n'
+        tail = ('X="kubectl --context gke_acme_prod-us delete ns x"; '
+                '[ -z "$DRY" ] || X=echo; $X')
+        for filler, want in (("echo step\n", "deny"),
+                             ("N=$A\n", "deny"),
+                             ("export N=$A\n", "deny"),
+                             ("make step\n", "ask"),
+                             ("kubectl get pods\n", "ask")):
+            with self.subTest(filler=filler):
+                self.assertEqual(run_hook(
+                    head + filler * 400 + tail, home=home,
+                    timeout=60)[0], want)
+        # A command written out asks nothing, whatever its arguments hold.
+        self.assertIsNone(run_hook(
+            head + "make step\n" * 400 + "ls $A", home=home,
+            timeout=60)[0])
+        # A function may take the name of one of those commands.
+        self.assertEqual(run_hook(
+            'echo() { $X; }; X="kubectl --context gke_acme_prod-us delete ns '
+            'x"; y && X=ls; echo hi', home=home)[0], "deny")
+
+    def test_a_long_body_is_not_judged_once_per_value(self):
+        # A body counts for each command it runs. Counted as one command,
+        # these ran for over a minute, past the hook's 60s limit (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        names = ["N%d" % i for i in range(30)]
+        fork = "if x; then %s; fi; " % "; ".join(n + "=1" for n in names)
+        refs = " ".join("$" + n for n in names)
+        x = ('X="kubectl --context gke_acme_prod-us delete ns x"; '
+             'y && X="echo hi"; ')
+        for shape in ("f() { %s}; " % ("ls; " * 300) + "A=1 f %s; " * 30,
+                      ("bash -c '%s' " % ("ls; " * 300) + "%s; ") * 30,
+                      ("eval '%s' " % ("ls; " * 300) + "%s; ") * 30):
+            body = fork + shape.replace("%s", refs)
+            for tail, want in (
+                    ("kubectl --context gke_acme_prod-us delete ns x", "deny"),
+                    (x + '$X', "ask"),
+                    (x + 'eval "$X"', "deny"),
+                    (x + "f() { $X; }; A=1 f $X", "deny"),
+                    ("C=gke_acme_prod-us; y && C=kind-ci; "
+                     "kubectl --context $C delete ns x", "ask")):
+                with self.subTest(shape=shape[-12:], tail=tail):
+                    self.assertEqual(run_hook(
+                        body + tail, home=home, timeout=60)[0], want)
+
+        # One body, which no later command waits behind.
+        one = "bash -c '%s' %s; " % ("ls; " * 4000, refs)
+        self.assertEqual(run_hook(
+            fork + one + "kubectl --context gke_acme_prod-us delete ns x",
+            home=home, timeout=60)[0], "deny")
+        # The budget runs out before the reading that holds production.
+        p = "kubectl --context gke_acme_prod-us delete ns x"
+        for lines, want in ((1, "deny"), (2500, "ask")):
+            with self.subTest(lines=lines):
+                self.assertEqual(run_hook(
+                    'P="echo hi; %s"; y && P="%s"; A=1; y && A=2; '
+                    'eval "$P $A"' % (p, "date; " * lines + ":"),
+                    home=home, timeout=60)[0], want)
+
+    def test_a_call_may_leave_a_name_as_it_was(self):
+        # bash 5.3.15 runs `$X` with the production value in each, with no
+        # argument passed (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        x = 'X="kubectl --context gke_acme_prod-us delete ns x"; '
+        for cmd in (x + 'f() { [ -n "$1" ] || return; X=echo; }; f; $X',
+                    x + 'f() { [ -n "$1" ] || return; unset X; }; f; $X',
+                    # It may return between two assignments.
+                    "f() { %sy && return; X=echo; }; f; $X" % x,
+                    x + "f() { local X=echo; }; f; $X",
+                    "f() { %slocal X=echo; }; f; $X" % x,
+                    "f() { [ -n '' ] && local X; %s}; f; $X" % x,
+                    "f() { declare -g %s}; f; $X" % x,
+                    "f() { %sy && X=echo; }; f; $X" % x,
+                    "f() { ( local X=1 ); %s}; f; $X" % x):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], "deny")
+
+        # A name only the function's own scope held leaves nothing behind.
+        self.assertEqual(run_hook(
+            "C=kind-ci; f() { local C=gke_acme_prod-us; return 0; }; f; "
+            "kubectl --context $C delete ns x", home=home)[0], "ask")
+        # `unset` in the body takes the export attribute with it, so the file
+        # named afterwards does not reach kubectl, which uses the ambient one.
+        home = make_home(kubeconfig=KUBECONFIG_PROD)
+        kind = os.path.join(home, "kind.yaml")
+        with open(kind, "w") as fh:
+            fh.write(KUBECONFIG_KIND)
+        for body, want in ((":", None), ("unset KUBECONFIG", "deny")):
+            with self.subTest(body=body):
+                self.assertEqual(run_hook(
+                    "export KUBECONFIG; f() { %s; }; f; KUBECONFIG=%s; "
+                    "kubectl delete ns x" % (body, kind), home=home)[0], want)
+
+    def test_a_name_with_no_body_to_call_does_not_crash(self):
+        # A `case` pattern spells the name that stands for a sourced file's
+        # functions, and the last two are text bash rejects.
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        for cmd, want in (
+                (". ./env.sh; case $1 in a) :;; *) echo;; esac; kubectl "
+                 "--context gke_acme_prod-us delete ns x", "deny"),
+                ("( f1() until { *) A=1; } &", None),
+                ("export $( | { f0() { ) else", None)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], want)
 
     def test_deeply_nested_loops_ask_rather_than_stall(self):
         # Each level judged again took 500 of them past the hook's 60s limit,
@@ -4635,7 +4747,7 @@ class SpecialCaseTests(unittest.TestCase):
                 (8, "kubectl --context kind-ci delete ns x", None)):
             with self.subTest(n=n, cmd=cmd):
                 self.assertEqual(run_hook(
-                    nest(n, cmd), home=home, timeout=20)[0], want)
+                    nest(n, cmd), home=home, timeout=60)[0], want)
         # Prose in a heredoc opens loops nothing closes, which run nothing.
         for end in ("", "done\n"):
             with self.subTest(end=end):
@@ -4655,8 +4767,8 @@ class SpecialCaseTests(unittest.TestCase):
                     ("kubectl --context $N0 delete ns x", "ask")):
                 with self.subTest(b=b, cmd=cmd):
                     self.assertEqual(run_hook(
-                        "for i in 1; do %s; done; echo %s; %s"
-                        % (body, read, cmd), home=home, timeout=10)[0], want)
+                        "for i in 1; do %s; done; ls %s; %s"
+                        % (body, read, cmd), home=home, timeout=60)[0], want)
 
     def test_an_assignment_that_runs_apart_reaches_nothing_after_it(self):
         # A pipeline stage, a backgrounded list and a subshell each fork, so

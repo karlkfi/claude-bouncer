@@ -220,9 +220,10 @@ So are the bodies of `{ …; }`, `if`/`then`/`else`, `while`/`until`/`for`/`sele
 A `sh -c` body, a call or an `eval` nested deeper than the guard reads asks, and so does a command substitution nested more than 25 levels deep, though a production target inside one still denies down to 545 levels.
 An assignment bash may not run, in the body of a conditional or a loop or after `&&` or `||`, keeps both values, the old one and the new one, and every later command is judged under each, so a production value on either side denies.
 The rest of that body, and a later `&&` in the same list, run only if the assignment did, so they see only the new value.
-A loop's body is judged again with the values it assigns, since a later pass runs an early command after a late assignment.
+A loop's body, between a `do` and a `done` that each start a command, is judged again with the values it assigns, since a later pass runs an early command after a late assignment.
 A value that is still changing after that is unknown and prompts, and so does a loop that assigns a name more than eight loops deep.
-A name a function assigns keeps the new value beside an unknown one after a call, since the function may return first.
+After a call, a name the function assigns holds the new value or an unknown one, and every value it held on the way where the body has a `return`.
+Judging every value has a limit, 2000 extra commands a command line, and past it a command whose first word is a variable asks.
 A name set with no value the guard can read also prompts.
 That covers names set by `read`, `printf -v`, `mapfile`, `getopts`, `unset` or a `for` loop.
 `source`, `.`, and a `BASH_ENV` file ahead of a `bash -c` run a file the guard cannot read, which may set any name or leave it alone, so a name the command assigned keeps its value beside an unknown one: a production value still denies, and any other value prompts.
