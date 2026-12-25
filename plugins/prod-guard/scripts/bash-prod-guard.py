@@ -447,8 +447,9 @@ def _tokenize_body(body, depth, deep):
 
 
 # Both of `judge`'s readings parse the same text, which is most of what a deep
-# nest costs. Nothing changes a stream once it is returned.
-@functools.lru_cache(maxsize=1024)
+# nest costs. Nothing changes a stream once it is returned. Few are kept: a run
+# of `eval`s over a long text parses a new one each time.
+@functools.lru_cache(maxsize=8)
 def tokenize(raw):
     """Tokenize ``raw`` (see `_tokenize`), then read each body left at the
     depth cap from a fresh stack and splice it in where it would have gone,

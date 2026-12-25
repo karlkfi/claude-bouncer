@@ -1700,6 +1700,14 @@ class DefaultValueTests(unittest.TestCase):
         self.check([("kubectl delete pod x -n ${C:-x} --context $C", None)],
                    env_extra={"C": "kind-ci"})
 
+    def test_few_parses_are_kept(self):
+        # 400 of these over 40 KB held a gigabyte.
+        guard.tokenize.cache_clear()
+        command = "; ".join('eval "echo %d"' % n for n in range(40))
+        guard.judge(command, {"cwd": "/", "command": command})
+        self.assertGreater(guard.tokenize.cache_info().misses, 40)
+        self.assertLessEqual(guard.tokenize.cache_info().currsize, 8)
+
     def test_both_readings_share_one_parse(self):
         # Parsing is most of a deep nest's cost, and a second parse put one
         # past the CPU cap on a slow machine.
