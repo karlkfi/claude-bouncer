@@ -234,19 +234,21 @@ def gh_strict_enabled(seg_env):
 
 # `echo` and one plain word, which is what it prints.
 _ECHO_WORD_RE = re.compile(r'\s*echo\s+(["\']?)[\w@:./%+=,-]+\1\s*')
+_OPENS_SUBSTITUTION_RE = re.compile(r'\$\((?!\()|`|\$\{[\s|]')
 
 
 def _outside_substitutions(value):
     """`value` with each command substitution emptied, other than an `echo` of
     one word. A sandbox word in one, like the `dev` in `$(cat f 2>/dev/null)`,
-    says nothing about what it prints (Q512)."""
+    says nothing about what it prints (Q512). Splitting an unquoted `$C` can
+    leave the first words of one, so an unclosed one is dropped to the end."""
     spans, out, at = [], [], 0
     bodies = command_substitutions(value, quotes=False, spans=spans)
     for body, (start, end) in zip(bodies, spans):
-        if not _ECHO_WORD_RE.fullmatch(body):
-            out += [value[at:start], '$()']
-            at = end
-    return ''.join(out) + value[at:]
+        out += [value[at:start],
+                '(%s)' % (body if _ECHO_WORD_RE.fullmatch(body) else '')]
+        at = end
+    return _OPENS_SUBSTITUTION_RE.split(''.join(out) + value[at:], 1)[0]
 
 
 def classify(value):

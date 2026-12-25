@@ -230,12 +230,17 @@ class ClassifyTests(unittest.TestCase):
                      "$(curl localhost)", "gke-$(cat dev)",
                      "$(echo dev; cat f)", "$(echo dev$C)", "$(echo -n dev)",
                      "$(echo dev >f)", "$(echo dev f)",
-                     "de$(cat n)v", "it's-$(cat dev)"):
+                     "de$(cat n)v", "it's-$(cat dev)",
+                     # What splitting an unquoted `$C` leaves of one.
+                     "$(./get-dev-ctx", "`dev-ctx", "${ dev", "$(dev $(cat n)",
+                     "$(cat n)-$(dev", "$(echo dev"):
             self.assertEqual(guard.classify(name), "unknown", name)
         for name in ("kind-$(cat n)", "$(cat n)-dev", "$(a)-dev-$(b)",
                      "localhost:5000/a:$(git rev-parse HEAD)", "${C:-dev}",
                      "$(echo kind-ci)", "`echo 'my-dev'`",
-                     "$(cat f)$(echo dev)$(cat g)"):
+                     "$(cat f)$(echo dev)$(cat g)", "kind-$(cat",
+                     "kind-$((1", "$(echo dev)-$(cat",
+                     "it's-$(cat n)-dev", "$((1 + 2))-dev"):
             self.assertEqual(guard.classify(name), "nonprod", name)
         for name in ("$(cat prod.ctx 2>/dev/null)", "`cat prod`",
                      "kind-$(cat prod)", "$(cat dev)-prod"):
@@ -1519,6 +1524,8 @@ class SubstitutedTargetTests(unittest.TestCase):
                 ("kubectl --context %s delete ns x", "ask"),
                 ("kubectl --context %s get pods", None),
                 ("C=%s; kubectl --context $C delete ns x", "ask"),
+                ("C=$(./dev-ctx %s); kubectl --context $C delete ns x", "ask"),
+                ("C=`dev us`; aws --profile $C s3 rb s3://%s", "ask"),
                 ('C=%s; kubectl --context "${C:-kind-ci}" delete ns x', "ask"),
                 ("aws --profile %s s3 rb s3://x --force", "ask"),
                 ("aws --profile %s s3 ls", None),
