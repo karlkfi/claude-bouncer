@@ -708,7 +708,8 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     depth = 0                                     # unclosed `(` in this context
     brace, outer = 0, False                       # in a `${…}` before `brace`,
                                                   # opened with `outer` in_double
-    stack = []                                    # (term, *the state above)
+    ends = {}                                     # `_brace_end`'s memo
+    stack = []                                    # (term, in_double to outer)
     while i < n:
         c = cmd[i]
         if brace and i >= brace:                  # no quote in it outlasts it
@@ -750,7 +751,7 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
             out.append(c); last = SUBST_OPEN; i += 1
             continue
         if not brace and cmd.startswith('${', i) and not _funsub_at(cmd, i):
-            brace, outer = max(_brace_end(cmd, i), 0), in_double
+            brace, outer = max(_brace_end(cmd, i, ends), 0), in_double
         if in_double:
             out.append(c); last = c
             if c == '"':
@@ -882,7 +883,7 @@ def _scan_case_pattern(text, start):
     return None
 
 
-def _trampoline(steps):
+def _trampoline(steps, memo=None):
     """Run a ``*_steps`` generator to its return value.
 
     Each one yields a nested scan it needs the result of, and is sent that
@@ -894,9 +895,11 @@ def _trampoline(steps):
     A step may yield ``(key, steps)`` instead, and a key already run is
     answered from memory: every scan is a function of the text and its start,
     and rescanning each ``${`` that failed made every unclosed ``${x:-$(``
-    level double the cost (Q370).
+    level double the cost (Q370). Pass one dict as ``memo`` to keep those
+    answers across calls over the same text.
     """
-    stack, result, memo = [(steps, None)], None, {}
+    stack, result = [(steps, None)], None
+    memo = {} if memo is None else memo
     while True:
         try:
             nested = stack[-1][0].send(result)
@@ -1193,7 +1196,7 @@ def _scan_backticks(text, start):
         i += 1
     return (None, start)
 
-def _brace_end(text, i):
+def _brace_end(text, i, memo=None):
     """The index just past the ``}`` closing the ``${`` at ``text[i]``, or -1
     when it never closes.
 
@@ -1206,8 +1209,12 @@ def _brace_end(text, i):
     than a parameter (Q357), so it is scanned as a ``$(…)`` body is and ends at
     the ``}`` standing in command position: ``${ echo }; }`` prints ``}``, and
     ``${ { echo a; }; }`` holds its own group.
+
+    A walk that asks for every nested ``${`` passes one dict as ``memo``.
     """
-    return _trampoline(_brace_end_steps(text, i))
+    if memo and ('b', i) in memo:
+        return memo[('b', i)]
+    return _trampoline(_brace_end_steps(text, i), memo)
 
 def _funsub_at(text, i):
     """Whether a funsub opens at ``text[i]``: ``${`` followed by a blank, a
