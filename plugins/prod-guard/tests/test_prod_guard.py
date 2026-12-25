@@ -1776,6 +1776,10 @@ class DefaultValueTests(unittest.TestCase):
                   ('set -- "$1$1"; ', "1"), ('C=("$C$C"); ', "C"),
                   ('for C in "$C$C"; do true; done; ', "C"))], cpu=10)
 
+    def test_a_long_run_of_braces_does_not_stall(self):
+        self.check([("f() { true; }; f %s; echo ${X:-}; K $(cat f)"
+                     % ("{" * 60000), "ask")], cpu=5)
+
     def test_knowing_a_word_only_adds_to_what_the_text_earned(self):
         # Each left as text reads as its default does.
         self.check([

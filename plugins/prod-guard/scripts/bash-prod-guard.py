@@ -1119,7 +1119,7 @@ def _referred(args):
 
 
 # What bash may turn into other words, or into none, outside quotes.
-_REWORDED_RE = re.compile(r'[$`*?[]|\{.*(?:,|\.\.)')
+_REWORDED_RE = re.compile(r'[$`*?[]|\{[^{\n]*(?:,|\.\.)')
 _ANY_ARGUMENTS_RE = re.compile(r'\$@|\$\{@|\[@\]')
 
 
