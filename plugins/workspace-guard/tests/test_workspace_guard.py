@@ -6673,6 +6673,10 @@ class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
                "m() { echo \"$(cat x)\"; }; cd ..; m",
                "m() { echo \"$(cat x)\"; }; cd ..; echo \"$(m)\"",
                "m() { echo \"$(cat x)\"; }; cd ..; cat <<E\n$(m)\nE",
+               "m() { echo \"$(cat x)\"; }; cd ..; cat <(m)",
+               "m() { echo \"$(cat x)\"; }; cd ..; cat < <(m)",
+               "m() { echo \"$(cat x)\"; }; cd ..; echo a > >(m)",
+               "m() { echo \"$(cat x)\"; }; cd ..; cat <(cat <(m))",
                "m() { bash -c 'cat x'; }; cd ..; m",
                "m() { cat <<E\n$(cat x)\nE\n}; cd ..; m",
                "m() { cat x; }; echo ${ true; }; cd ..; m"])
@@ -6685,6 +6689,7 @@ class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
         self._all("allow", (
             "m() { cat x; cd ..; }; echo \"$(m)\"",
             "m() { cat x; }; echo $(m); cd ..",
+            "m() { echo \"$(cat x)\"; }; cd sub; cat <(m); cd ..",
             "m() { cat x; }; cd ..; echo m",
             "m() { cat x; }; cd ..; grep -c m @/in.txt; cat @/in.txt",
             "m() { cat x; }; echo \"$(cat <<E\n$(m)\nE\n)\"; cd .."))

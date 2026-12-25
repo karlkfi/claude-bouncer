@@ -5473,12 +5473,15 @@ def substitution_bodies(cmd, base_cwd, base_cwd_unknown, stable_vars=None,
             argv = [''] * bool(wrap.external) + list(wrap.argv)
             calls = {}
             if defined:
+                procs = [bodies[i] for t in g + g_redir if texts is not None
+                         for i in map(int, MARK_RE.findall(t))
+                         if texts[i][0] in '<>']
                 words = [t if texts is None else MARK_RE.sub(
                     lambda m: texts[int(m.group(1))], t)
                          for t in g + g_hs]
                 words += [b for b, quoted in heredocs[hd_i - nhd:hd_i]
                           if not quoted]
-                calls = called_functions(defined, argv, words, (), funcs)
+                calls = called_functions(defined, argv, words, procs, funcs)
             steps.append((fun, cd, argv, calls))
             unknown = unknown or k in ended
             moved = moved or (cwd, unknown) != fallback
