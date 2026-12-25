@@ -700,6 +700,8 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     was written on needs the full sequence to index into (Q169). A `<<` in a
     `${…}` has no body but the tokenizer sees it, so it adds `('', True)`.
     """
+    if '<<' not in cmd:
+        return cmd
     out = []
     i, n = 0, len(cmd)
     in_single = in_double = False
