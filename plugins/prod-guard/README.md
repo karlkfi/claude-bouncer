@@ -246,6 +246,7 @@ A `${C:-default}` reads as `C` where the command gives `C` a value, so `C=<prod>
 So do `-`, `:=`, `=`, `:?` and `?` in place of `:-`.
 Where `C` may also be unset or empty, the default is judged beside the value, and `:=` and `=` give `C` the default as one of its values from there on.
 A production default denies whatever `C` holds, because the guard can be wrong about `C`: `sudo` may start a child shell without it, and a file the command sources may unset it.
+Where the command sets `C` to something the guard cannot see, with `read`, `source` or a `for` over `$(…)`, `${C:-kind-ci}` prompts as a bare `$C` does, and a production default still denies. A word it can see is judged: `for C in <prod>` denies, and so does `f <prod>` where `f` reads `${1:-kind-ci}`.
 A `C` nothing on the command line sets leaves the text as it is, and the default in it decides: `${CTX:-kind-ci}` alone passes and `${CTX:-<prod>}` denies.
 
 ## Configuration

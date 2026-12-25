@@ -1598,6 +1598,138 @@ class DefaultValueTests(unittest.TestCase):
             ("C=PROD; K ${C:-kind-ci }", "deny"),
         ])
 
+    def test_a_name_the_guard_lost_track_of_may_be_anything(self):
+        lost = ["read -r C <<< PROD;", "source env.sh;", ". ./env.sh;",
+                "printf -v C %s PROD;", "mapfile -t C < f;",
+                "eval 'C=PROD'; true | cat;", "eval 'read -r C < f';",
+                "eval 'source env.sh'; true | cat;", "trap 'C=PROD' DEBUG;",
+                "source env.sh; deploy;", "f() { read -r C; }; f;",
+                "test -f x && read -r C;", "export C; read -r C;",
+                "C=kind-ci; test -f x && read -r C;",
+                "read -r C; test -f x && C=kind-ci;",
+                "for C in $(cat f); do true; done;", "for C; do true; done;",
+                'for C in "$@"; do true; done;',
+                "for C in a b c d e f g h i; do :; done;"]
+        self.check([("%s K ${C%skind-ci}" % (pre, op), "ask")
+                    for pre in lost for op in (":-", "-")]
+                   + [("%s K ${C:-PROD}" % pre, "deny") for pre in lost[:3]]
+                   + [("read C; D=PROD; K ${C:-${D:-kind-ci}}", "deny"),
+                      ("read C; D=PROD; K ${C-${D-kind-ci}}", "deny"),
+                      ("read C; D=${C:-kind-ci}; K $D", "ask"),
+                      ("read C; test -f x && C=PROD; K ${C:-${C:-kind-ci}}",
+                       "deny"),
+                      ("export C; read C; bash -c 'K ${C:-kind-ci}'", "ask"),
+                      ("BASH_ENV=x bash -c 'K ${C:-kind-ci}'", "ask"),
+                      ('read C; echo "$C" "${C:-x}$C"; K ${C:-kind-ci}',
+                       "ask")])
+
+    def test_a_name_nothing_lost_still_reads_as_its_default(self):
+        self.check([(pre + " K ${C:-kind-ci}", None) for pre in (
+            "", "read D;", "D=(PROD);", "f() { K ${C:-kind-ci}; }; f;",
+            "unset C;", "export C;", "local C;", "read C; C=kind-b;",
+            "source env.sh; C=kind-b;", "( read C );", "read C | cat;",
+            "for D in PROD; do true; done;", "C=();", "set -e;",
+            "f() { local D=$1; }; f PROD;", "source env.sh | cat;")]
+            + [("source env.sh; env -i bash -c 'K ${C:-kind-ci}'", None),
+               ("read -r C; kubectl --context ${C:-kind-ci} get pods", None),
+               ("read C; C=kind-b; D=$C; K ${D:-kind-ci}", None),
+               # What each may have lost is not judged as a value of its own.
+               ("test -f x && read A; test -f x && read B; test -f x && read D;"
+                " test -f x && read E; C=kind-b; test -f x && C=kind-a; "
+                "echo ${Q:-}; K $C", None)])
+
+    def test_the_words_of_a_loop_and_an_array_are_its_values(self):
+        self.check([
+            ("for C in PROD; do K ${C:-kind-ci}; done", "deny"),
+            ("for C in kind-b PROD; do K ${C:-kind-ci}; done", "deny"),
+            ("for C in kind-a kind-b; do K ${C:-kind-ci}; done", None),
+            ("D=PROD; for C in kind-b $D; do K ${C:-kind-ci}; done", "deny"),
+            ("for C in kind-b; do D=$C; done; K ${D:-kind-ci}", "ask"),
+            ("C=PROD; for C in $X; do true; done; K ${C:-kind-ci}", "deny"),
+            ("for C in PROD; do C=kind-b; K ${C:-kind-ci}; done", None),
+            ("export C; for C in kind-b; do bash -c 'K ${C:-kind-ci}'; done",
+             "ask"),
+            ("select C in PROD; do K ${C:-kind-ci}; done", "deny"),
+            ("C=(PROD kind-b); K ${C:-kind-ci}", "deny"),
+            ("C=(kind-b PROD); K ${C:-kind-ci}", None),
+            ('C=("PROD"); K ${C:-kind-ci}', "deny"),
+            ("D=PROD; C=($D); K ${C:-kind-ci}", "deny"),
+            ("declare -a C=(PROD); K ${C:-kind-ci}", "deny"),
+            ("C+=(PROD); K ${C:-kind-ci}", "deny"),
+            ("C=($(cat f)); K ${C:-kind-ci}", "ask"),
+            ("C=([1]=PROD); K ${C:-kind-ci}", "ask"),
+            ("C=( ); K ${C:-kind-ci}", None),
+            ("mapfile -t C < f; C+=(kind-b); K ${C:-kind-ci}", "ask"),
+            ("C=(kind-b); C+=(PROD); K ${C:-kind-ci}", None),
+        ])
+
+    def test_the_arguments_of_a_call(self):
+        f = "f() { K ${1:-kind-ci}; }; "
+        self.check([(f + row, want) for row, want in (
+            ("true", None), ("f", None), ("f kind-b", None),
+            ("f PROD", "deny"), ('f "PROD"', "deny"), ("f kind-b PROD", None),
+            ("f PROD 2>/dev/null", "deny"), ("f 2>/dev/null", None),
+            ("f >log 2>&1", None), ('C=PROD; f "$C"', "deny"),
+            ('f "$X"', "ask"), ("f $(cat f)", "ask"), ("f nowhere", "ask"),
+            ('f "$@"', None), ('g() { f "$@"; }; g PROD', "deny"),
+            ('g() { f "$@"; }; g kind-b', None),
+            ('g() { f "$@"; }; g', None), ("g() { f $1; }; g PROD", "deny"),
+            ("g() { f; }; g PROD", None), ("f PROD | cat", "deny"),
+            ("X=$(f PROD)", "deny"), ("f kind-b; f PROD", "deny"),
+        )] + [
+            ("f() { K ${2:-kind-ci}; }; f PROD", None),
+            ("f() { K ${2:-kind-ci}; }; f a PROD", "deny"),
+            ('f() { K ${2:-kind-ci}; }; f "$X" kind-b', None),
+            ("f() { K ${2:-kind-ci}; }; f $X kind-b", "ask"),
+            ("f() { K ${2:-kind-ci}; }; f $X", "ask"),
+            ('f() { K ${2:-kind-ci}; }; f "${A[@]}"', "ask"),
+            ("f() { K ${10:-kind-ci}; }; f 1 2 3 4 5 6 7 8 9 PROD", "deny"),
+            ("f() { K ${1-kind-ci}; }; f PROD", "deny"),
+            ("f() { local c=${1:-kind-ci}; K $c; }; f PROD", "deny"),
+            ('f() { local c="$1"; K ${c:-kind-ci}; }; f PROD', "deny"),
+            ('f() { local c="$1"; K ${c:-kind-ci}; }; f kind-b', "ask"),
+            ('f() { K "${1:-$1}"; }; f PROD', "deny"),
+            ("f() { shift; K ${1:-kind-ci}; }; f kind-b PROD", "ask"),
+            ("f() { K ${2:-kind-ci}; }; g() { f \"$@\"; }; g $X", "ask"),
+            ("f() { set -- PROD; }; f; K ${1:-kind-ci}", None),
+            ("f() { set -e; K ${1:-kind-ci}; }; f PROD", "deny"),
+            ("f() { set --; K ${1:-kind-ci}; }; f PROD", None),
+            ("f() { set -- PROD; K ${1:-kind-ci}; }; f", "deny"),
+            ("f() { true; }; f PROD; K ${1:-kind-ci}", None),
+            ("f() { D=PROD; K ${2:-${D:-kind-ci}}; }; f a kind-b", "deny"),
+            ("K ${1:-kind-ci}", None), ("set -- PROD; K ${1:-kind-ci}", "deny"),
+            ("source x; set -- PROD; K ${1:-kind-ci}", "deny"),
+            ("set PROD; K ${1:-kind-ci}", "deny"),
+            ("set -- a PROD; set -- a; K ${2:-kind-ci}", None),
+            ("set -e PROD; K ${1:-kind-ci}", "deny"),
+            ("set -euo pipefail PROD; K ${1:-kind-ci}", "deny"),
+            ("set -euo pipefail; K ${1:-kind-ci}", None),
+            ("bash -c 'K ${1:-kind-ci}' _ PROD", "deny"),
+            ("bash -c 'K ${1:-kind-ci}' PROD", None),
+            ("bash -c 'K ${1:-kind-ci}' _ \"$X\"", "ask"),
+            ("bash -c 'K ${1:-kind-ci}' _ kind-b", None),
+        ])
+
+    def test_arguments_that_double_do_not_stall(self):
+        double = 'set -- "$@" "$@"; ' * 40
+        self.check([
+            ("set -- PROD; " + double + "K ${1:-kind-ci}", "deny"),
+            ("set -- kind-b; " + double + "K ${1:-kind-ci}", None),
+            ("set -- kind-b; " + double + "K ${101:-kind-ci}", "ask"),
+        ] + [("C=kind-b; set -- $C; " + step * 40 + "K ${%s:-kind-ci}" % name,
+              "ask") for step, name in (
+                  ('set -- "$1$1"; ', "1"), ('C=("$C$C"); ', "C"),
+                  ('for C in "$C$C"; do true; done; ', "C"))], cpu=10)
+
+    def test_knowing_a_word_only_adds_to_what_the_text_earned(self):
+        # Each left as text reads as its default does.
+        self.check([
+            ("f() { C=${1:-PROD}; }; f kind-b; K ${C:-kind-ci}", "deny"),
+            ("for D in kind-b; do C=${D:-PROD}; done; K ${C:-kind-ci}",
+             "deny"),
+            ("C=(kind-b); K ${C-kind-ci}", "deny"),
+        ])
+
     def test_the_value_goes_wherever_the_name_does(self):
         self.check([
             ("C=PROD; C=${C:-kind-ci}; K $C", "deny"),
