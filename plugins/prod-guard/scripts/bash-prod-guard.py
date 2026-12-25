@@ -757,10 +757,10 @@ def segment_layout(tokens):
     Each block is `('pop',)` or `('push', kind)`, in word order. A `{ …; }`
     pushes 'runs', an `if` or `case` 'maybe', a loop ('loop', its tokens up
     to `done`, or None where nothing closes it, which bash does not run), and
-    a function body ('fn', name, the tokens between its braces, whether the
-    definition runs apart). A function whose body is a `( … )` gives a change
-    `('def', …)` of the same shape, on the segment behind the `(`, and its
-    commands stay in a subshell here (Q523).
+    a function body ('fn', name, the tokens between its braces, or none where
+    nothing closes it, whether the definition runs apart). A function whose
+    body is a `( … )` gives a change `('def', …)` of the same shape, on the
+    segment behind the `(`, and its commands stay in a subshell here (Q523).
 
     Last, (the list operator ahead of the segment, the subshells opened after
     it): `'hoisted'` for the `;` a hoisted substitution body ends with, which
@@ -918,8 +918,9 @@ def segment_layout(tokens):
                         and header(i - 1) == len(segs[i - 1][1]):
                     name, start = segs[i - 1][0][-1], i - 1
                 if name:
-                    kind = ('fn', str(name),
-                            tokens[index[id(w)] + 1:closed_at(i, last)],
+                    end = closed_at(i, last)
+                    kind = ('fn', str(name), [] if end == len(tokens)
+                            else tokens[index[id(w)] + 1:end],
                             apart(start, last))
                 else:
                     kind = 'runs' if w == '{' else 'maybe'
@@ -1051,8 +1052,18 @@ ARGUMENTS = '@'
 _ARGUMENTS_MAX = 100
 
 
+# How many `shift` has dropped of them, or `?` where that is not known.
+SHIFTED = '00'
+
+
+def _moved(name):
+    """The key that says a word ahead of argument `name` may be more words or
+    none, so it may not be that one."""
+    return '-m' + name
+
+
 def _is_argument(name):
-    return (name[2:] if name[:2] == '-u' else name).isdigit() \
+    return (name[2:] if name[:2] in ('-u', '-m') else name).isdigit() \
         or name == _lost(ARGUMENTS)
 
 
@@ -1165,6 +1176,24 @@ def _loosen(names, defining, frames, functions, shell_env, exported):
                 defining, frames, functions, shell_env, exported)
 
 
+# A word that is a path whatever it expands to, so it names no function.
+_PATH_RE = re.compile(r'[/.~]|.*/[^$`)}]*\Z', re.S)
+
+
+def _maybe_called(head, env, functions):
+    """The names assigned by any function `head`, a command's first word as
+    written, may call where the guard cannot tell which: `$(echo f)`, or `$g`
+    in a loop over names."""
+    # Without the marks, a value reads as itself and not also as unknown.
+    env = {k: v for k, v in env.items() if k[:2] != '-u'}
+    words = {(w.split() or [''])[0] for w in _choices(expand_vars(head, env))
+             if w is not None}
+    if any(('$' in w or '`' in w) and not _PATH_RE.match(w) for w in words):
+        words = set(functions)
+    return {n for w in words for n in functions.get(w, ())
+            if not _is_argument(n)}
+
+
 def _referred(args):
     """The names the operands of `declare -n` refer to."""
     names = set()
@@ -1194,7 +1223,7 @@ def _outside_quotes(tok):
 
 def _arguments(toks, env, ifs=None):
     """`(word, sure)` for each argument that `toks` give, as lexed, and whether
-    there are no more. `"$@"` gives the caller's own. A word bash may split,
+    there are no more. A word bash may split,
     drop or read as a pattern leaves the place of what follows it not sure."""
     out, sure = [], True
     known = {k: v for k, v in env.items() if k[:2] != '-u'}
@@ -1204,13 +1233,12 @@ def _arguments(toks, env, ifs=None):
             and not set(value) & set(DEFAULT_IFS if ifs is None else ifs)
     for tok in toks:
         bare = _outside_quotes(tok)
-        if tok in ('$@', '${@}'):
-            own = [env[n] for n in itertools.takewhile(
-                env.__contains__, map(str, itertools.count(1)))]
-            if bare:
-                sure = sure and all(one(v) for w in own for v in _choices(w))
-            out += [(w, sure) for w in own]
-            sure = sure and not env.get(_lost(ARGUMENTS))
+        given = _GIVEN_RE.fullmatch(tok)
+        if given and given.group(1) in env:
+            word = env[given.group(1)]
+            sure = sure and not env.get(_moved(given.group(1))) and (
+                not bare or all(map(one, _choices(word))))
+            out.append((word, sure))
         elif _ANY_ARGUMENTS_RE.search(tok):
             sure = False
             out.append((tok, sure))
@@ -1231,16 +1259,123 @@ def _arguments(toks, env, ifs=None):
 
 def _with_arguments(given, env, limit):
     """`env` as a function sees it that is `given` what `_arguments` found,
-    each word `_bounded` by `limit`."""
+    each word `_bounded` by `limit`. `$1` is unknown too where a word ahead of
+    it may be more words or none. `${01}`, which `_spread` writes, is the word
+    alone, since `"$@"` gives them all in order whatever `$1` holds, and it
+    stays where it is at a `shift`."""
     args, sure = given
     env = {k: v for k, v in env.items() if not _is_argument(k)}
     for n, (word, placed) in enumerate(args, 1):
         env[str(n)] = _bounded(
             word if placed else Readings.of(word, {None}), limit)
         env[_lost(str(n))] = '1'
+        env['0%d' % n] = _bounded(word, limit)
+        if not placed:
+            env[_moved('0%d' % n)] = '1'
+        env[SHIFTED] = '0'
     if not sure:
         env[_lost(ARGUMENTS)] = '1'
     return env
+
+
+# `"$@"`, `$*`, `${1+"$@"}` or `${@:2}`: the arguments from that one on.
+_GIVEN_RE = re.compile(r'\$\{(0[1-9][0-9]*)\}')
+_EVERY_ARGUMENT_RE = re.compile(
+    r'\$(?:[@*]|\{[@*](?::\s*([1-9][0-9]*))?\}|\{1:?\+\$@\})')
+
+
+def _count(env, form):
+    """How many arguments `env` holds under the names `form` gives."""
+    return next(n for n in itertools.count() if form % (n + 1) not in env)
+
+
+def _offsets(env):
+    """How many arguments `shift` may have dropped, least first."""
+    held = _choices(env.get(SHIFTED, '0'))
+    if held & {None, '?'}:
+        return list(range(_count(env, '0%d') + 1))
+    return sorted(map(int, held))
+
+
+def _reworded(tok, start, end, text):
+    """`tok` with `text` in place of `tok[start:end]`, quoted as that was."""
+    def at(pos, inside):
+        if pos <= start:
+            return pos
+        return inside if pos < end else pos + len(text) - (end - start)
+    out = QuotedStr(tok[:start] + text + tok[end:])
+    if isinstance(tok, QuotedStr):
+        out.quotes, out.glued = tok.quotes, tok.glued
+        out.quoted_from = tok.quoted_from
+        out.quoted_runs = tuple((at(a, start), at(b, start + len(text)), c)
+                                for a, b, c in tok.quoted_runs)
+    return out
+
+
+def _spread(group, env, dropped):
+    """`group` with `"$1" "$2"` in place of `"$@"`, so a helper that runs its
+    arguments is judged by the command they make (Q535), after a `shift` of
+    `dropped`. A `${@:3}` behind them stands for any the guard lost track of.
+    `"$*"` and an assignment join them with spaces."""
+    def names(first, dropped):
+        last = _count(env, '0%d')
+        lost = ['${@:%d}' % (last + 1)] if env.get(_lost(ARGUMENTS)) else []
+        return ['${0%d}' % n for n in range(dropped + first, last + 1)] + lost
+    out = []
+    for tok in group:
+        at = 0
+        while True:
+            m = _EVERY_ARGUMENT_RE.search(tok, at)
+            # Inside another `${…}` it is left, and the word is unknown.
+            if not m or tok.rfind('${', 0, m.start()) > tok.rfind(
+                    '}', 0, m.start()) or any(
+                        a <= m.start() < b and c != '"'
+                        for a, b, c in getattr(tok, 'quoted_runs', ())):
+                out.append(tok)
+                break
+            start, end = m.span()
+            first = int(m.group(1) or 1)
+            words = names(first, dropped)
+            if ASSIGNMENT_RE.match(tok) or '*' in m.group() \
+                    and getattr(tok, 'quoted_from', None) is not None:
+                words = [' '.join(words)]
+                every = _offsets(env)
+                if len(every) > 1:
+                    # One name for them all, so no two are mixed.
+                    env['00%d' % first] = Readings.of(
+                        expand_vars(words[0], env),
+                        {expand_vars(' '.join(names(first, n)), env)
+                         for n in every})
+                    words = ['${00%d}' % first]
+            if end - start == len(tok):
+                # One bash may have dropped is written so it may be here too.
+                out += [n if isinstance(env.get(n[2:-1]), MayVanish)
+                        else _reworded(tok, start, end, n) for n in words]
+                break
+            if len(words) > 1:
+                out.append(_reworded(tok, start, len(tok), words[0]))
+                out += [_reworded(tok, 0, len(tok), n) for n in words[1:-1]]
+                tok, start = _reworded(tok, 0, end, words[-1]), 0
+            else:
+                tok = _reworded(tok, start, end, ''.join(words))
+            at = start + len(''.join(words[-1:]))
+    return out
+
+
+def _shifted(args, env):
+    """What `shift` with `args` changes in `env`, None for a name it drops."""
+    by, count = args[0] if args else '1', _count(env, '%d')
+    held = _choices(env.get(SHIFTED, '0'))
+    now = {str(n): None for n in range(1, count + 1)}
+    if len(args) > 1 or not re.fullmatch('[0-9]{1,3}', by):
+        return {**now, '1': Readings.of('$()', {None}), _lost('1'): '1',
+                _lost(ARGUMENTS): '1', SHIFTED: '?'}
+    by = int(by)
+    if by > count and not env.get(_lost(ARGUMENTS)):
+        return {}   # bash moves nothing
+    now.update({str(n - by): env[str(n)] for n in range(by + 1, count + 1)})
+    held = {'?' if o in (None, '?') else str(int(o) + by) for o in held}
+    return {**now, SHIFTED: Readings.of(min(held), held)}
 
 
 def _first_element(last, after, env, ifs):
@@ -1362,6 +1497,9 @@ def extract_env_prefix(argv, base_env=None, limit=None):
 # `$$`, `$?`). Only the second reading gives an argument such as `$1` a value.
 VAR_REF_RE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
 _OPERATOR_RE = re.compile(r'\$\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+):?[-=?]')
+# What only the second reading follows: those defaults, arguments, functions.
+_SECOND_LOOK_RE = re.compile(
+    _OPERATOR_RE.pattern + r'|\$\{?[@*1-9]|\(\s*\)|\bfunction\s')
 # The same, and `${NAME:-x}` with each operator that gives the value unchanged
 # where there is one, beside what it takes to find the `}` that ends it.
 _SCAN_RE = re.compile(
@@ -4601,6 +4739,21 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         if depth and work[0] > _WORK_MAX:
             return findings + [ask_unbounded()], override, session_reason
         at = places.get(id(group[-1]), len(tokens))
+        if words[-1:] == ['case']:
+            group = ['case', *group]   # what it tests is no command
+        written = group
+        if _operators:
+            every = _offsets(shell_env)
+            group = _spread(written, shell_env, every[0])
+            if len(every) > 1 and list(map(str, group)) != list(
+                    map(str, written)):
+                for n in every[1:]:
+                    findings += evaluate_command_string(
+                        None, ctx, depth, dict(exported), dict(shell_env),
+                        tokens=_spread(written, shell_env, n),
+                        known=(functions, bodies))[0]
+            if not group:
+                continue
         first = {n: _bounded(v, limit) for n, v in _first_element(
             group[-1], tokens[at + 1:at + 3], shell_env,
             shell_env.get('IFS')).items()}
@@ -4677,6 +4830,15 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 None, ctx, depth, dict(exported), dict(shell_env),
                 tokens=list(group), known=(functions, bodies),
                 reading='shell', settled=settled)[0]
+        called = argv_raw[0] if argv_raw else ''
+        if _operators and functions and live is not None \
+                and defining is None and ('$' in called or '`' in called):
+            may = _maybe_called(called, words_env, functions)
+            for scope in (shell_env, exported):
+                for n in may:
+                    if n in scope:
+                        _put(live, scope, n, Readings.of(scope[n], {None}))
+                    _put(live, scope, _lost(n), '1')
         # What the command behind the wrappers inherits: child_env as `env`
         # and `sudo` reshape it. Not merged into same_shell, which the parent
         # expands the arguments against before `env` runs (Q269).
@@ -4708,7 +4870,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 {'eval', *SHELL_NAMES, *EVALUATORS}):
             # A dropped value may be the command, or hold a flag that names
             # the target, and an unknown one of either gets no verdict.
-            findings.append(ask_unread(group))
+            findings.append(ask_unread(written))
         argv_raw = strip_wrappers(split_raw, {})
         for alt, alt_env in alternates:
             # Already expanded, so the child's env is all it needs (Q287). An
@@ -4756,6 +4918,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # `read C`, `unset C`, `source x.sh`: the value is no longer the
             # one the guard holds (Q299).
             forget = _unset if tool == 'unset' else _lose
+            if tool == 'unset':
+                for name in bodies.keys() & set(argv[1:]):
+                    bodies[name] = _bodies(bodies[name] + [[]])
             forget(reassigned_names(tool, argv[1:])
                    if tool in REASSIGN_BUILTINS else {EVERY_NAME},
                    defining, live, functions, shell_env, exported)
@@ -4769,8 +4934,11 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # after it.
             names = {str(t) for t in group[1:2]}
             _lose(names, defining, live, functions, shell_env, exported)
+            # `for a; do` takes the arguments.
             words = [w for w, _ in _arguments(
-                lexed[3:] if _operators else (), shell_env, ifs)[0]]
+                (lexed[3:] if len(lexed) > 2 else _spread(
+                    ['$@'], shell_env, _offsets(shell_env)[0]))
+                if _operators else (), shell_env, ifs)[0]]
             if 0 < len(words) <= _READINGS_MAX:
                 value = Readings.of(words[0], words)
                 _assign(dict.fromkeys(names, value), defining, live, functions,
@@ -5007,7 +5175,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 override = override or sub_o
                 session_reason = session_reason \
                     if session_reason is not None else sub_s
-            sure = len(lefts) == 1 and certain(seg_apart, subshells)
+            # `command f` and `env f` run no function, and `$F` may be another.
+            sure = len(lefts) == 1 and called == tool \
+                and certain(seg_apart, subshells)
             for left in lefts:
                 for name, held in left.get('bodies', {}).items():
                     had = bodies.get(name, [[]])
@@ -5052,16 +5222,20 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         defining, live, functions, shell_env)
         if _operators and tool in ('set', 'shift'):
             args, ended = lexed[1:], False
+            gone = {k for k in shell_env if _is_argument(k)}
             if tool == 'shift':
-                args = ['$()']   # which are left is not worked out
-            while args and args[0][:1] in ('-', '+') and not ended:
-                ended = args[0] == '--'
-                args = args[2 if args[0][-1] == 'o' else 1:]
-            if not args and not ended:
-                continue
-            now = _with_arguments(_arguments(args, words_env, ifs), {}, limit)
-            _unset({k for k in shell_env if _is_argument(k)} - set(now),
-                   defining, live, functions, shell_env)
+                now = _shifted(argv[1:], shell_env)
+                gone = {k for k, v in now.items() if v is None}
+                now = {k: v for k, v in now.items() if v is not None}
+            else:
+                while args and args[0][:1] in ('-', '+') and not ended:
+                    ended = args[0] == '--'
+                    args = args[2 if args[0][-1] == 'o' else 1:]
+                if not args and not ended:
+                    continue
+                now = _with_arguments(
+                    _arguments(args, words_env, ifs), {}, limit)
+            _unset(gone - set(now), defining, live, functions, shell_env)
             _assign(now, defining, live, functions, shell_env)
         evaluator = EVALUATORS.get(tool)
         if evaluator is None:
@@ -5079,7 +5253,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         child = _Watched(child)
         findings += evaluator(argv, child, ctx)
         if not unread.isdisjoint(child.read):
-            findings.append(ask_unread(group))
+            findings.append(ask_unread(written))
     for f in [f for f in reversed(frames) if not f['sub']]:
         settle(f)
     if outer:
@@ -5101,7 +5275,7 @@ def judge(command, ctx):
     started = time.monotonic()
     result = evaluate_command_string(command, dict(ctx))
     findings, override, session_reason = result
-    if not _OPERATOR_RE.search(command) or session_reason is None and any(
+    if not _SECOND_LOOK_RE.search(command) or session_reason is None and any(
             sev == DENY for sev, _r, _t in findings):
         return result
     _operators, _deadline = True, started + _READ_SECONDS

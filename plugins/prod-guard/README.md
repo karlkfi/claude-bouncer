@@ -237,6 +237,10 @@ The file may also define functions, so after it any command the string did not d
 A guard that only inspected the first token would be trivially bypassed by `echo hi && kubectl --context prod delete ns x`.
 A substitution is split out inside double quotes and unquoted heredoc bodies too, where bash still runs it.
 
+A helper that runs its arguments, such as `run() { "$@"; }` or `run() { eval "$*"; }`, is judged by the command each call makes, so `run kubectl --context <prod> delete ns x` denies and `run ls` says nothing.
+The guard follows `"$1"`, `"${@:2}"`, `shift` and `set --` the same way, and judges an argument it cannot read as it would in the command itself.
+A command whose first word it cannot read, `$(echo f)` or `$f`, may call any function the string defines, so each name those functions assign holds its value or an unknown one.
+
 Simple shell variables in a resolved target are expanded before classification, so the common `CTX=<ctx>; kubectl --context $CTX …` / `P=…; CTX=gke_${P}_…; kubectl --context $CTX …` pattern classifies by the context's *value*, not the literal `$CTX`.
 Expansion resolves `export`/bare (`P=x; …`) assignments left-to-right, following shell scope (a bare, unexported var does not expand inside a nested `bash -c` body).
 A command held in a variable is judged as the one it holds: an unquoted `$X` splits on whitespace the way bash splits it, as the command word or among the arguments, and `eval "$X"` re-reads the value, so `X="kubectl … delete …"; eval "$X"` and a bare `$X` are judged like the `kubectl` itself.
