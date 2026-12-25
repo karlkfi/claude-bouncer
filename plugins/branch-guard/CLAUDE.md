@@ -159,11 +159,19 @@ The all-segments rule applies unchanged, so nothing rides an override in.
 `confirm()`'s `liftable` argument names the prefix in a denial the override *would* lift and stays silent otherwise, because a hint that fails a second time is the dead end the wording exists to avoid; the interactive `ask` never advertises it.
 
 `git worktree remove --force` is routed by whose checkout it names, and `--force` is the only spelling that reaches the question, since git refuses the plain one on a dirty tree.
-An absolute literal path in the session's own scratchpad allows (Q308).
+An absolute literal path in the session's own scratchpad allows (Q308), under either layout.
 A path `held_by_another` recognizes keeps the `ask`: a direct child of a `.claude/worktrees` directory, which is a session's working tree and is kept after the session ends, or anything in Claude Code's temp root outside this session's tree.
 Every other operand returns `deny-force-remove`, a relative or unexpandable one included, because the loss is what `git status` lists there and its `DENY_ROUTES` entry is the sequence that needs no `--force`.
 Measured over transcripts started 2026-11-01 to 2026-11-27, the ask this replaced fired 56 times and never once on a path `held_by_another` matches: 35 named the session's own scratchpad through a `$S` the binder could not follow, and 21 a relative `tmp/…` checkout nested in the session's own worktree.
 The break-glass lifts the deny exactly as it lifted the ask, through `OVERRIDABLE_GIT`, and `test/run.sh` crosses the three outcomes over absolute, relative and variable spellings and over the permission mode.
+
+A gated verdict on a repository in this session's scratchpad is withdrawn after the classifier returns it, by `stays_in_own_scratch` in `classify_segment`, so no arm has its own copy of the rule and the probes run only where a prompt was coming.
+Location and sharing are separate questions, and both have to answer: `is_own_scratch_repo` wants the common dir, the realpath of its `refs` and the worktree root all inside, because a linked worktree in the scratchpad moves the refs of the repository it came from.
+`SCRATCH_WORKTREE_SUBS` (`clean`, `restore`) need the worktree root alone.
+A push is judged by `push_destinations` and not by its source, and every push URL has to be such a repository.
+The probes read the disk before the command runs, so a command that could swap what they read (`REPLACES_REPO_RE`, `REPLACES_REMOTE_RE`) keeps its ask: without that, `git remote set-url origin <github>; git push origin main` was approved on the old address.
+`-c` passes for `SCRATCH_SAFE_CONFIG` names alone, since `-c core.worktree=…` moves what `clean` deletes.
+Ownership of the short layout, `<root>/s/<digits>/`, comes from the transcript through `is_own_scratch` in `lib/bouncer_session.py`; the path names no session.
 
 `git worktree add` is the one verdict that moves on config rather than on the command: with `BRANCH_GUARD_WORKTREE_GRANTS=1` it asks instead of allowing, and the `PostToolUse` branch in `main()` records the created checkout's resolved path into `~/.claude/bouncer/session-grants/` — a namespace shared with workspace-guard, which reads it and never writes it.
 The ask is not a safety verdict: creating a checkout is safe, and this is the only moment that carries *ownership* of the new tree, which is what workspace-guard cannot otherwise establish.

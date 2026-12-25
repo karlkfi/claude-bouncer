@@ -28,6 +28,11 @@ asking. The non-force spellings need no query, because git already enforces the
 same check (`-d` refuses unmerged work; `-m`/`-c` refuse an existing
 destination), so only `-D`/`-M`/`-C`/`-f` are probed.
 
+A repository wholly inside this session's own scratchpad is in bounds whatever
+its branch (`stays_in_own_scratch`): the most a local command can lose there is
+unpushed work in a throwaway. A linked worktree of a repository elsewhere is
+not one, and neither is a push that leaves the scratchpad.
+
 A command is auto-approved only when EVERY segment in it is recognized-safe — a
 git/gh invocation classified `allow`, a read-only pager piped after one
 (`git log | head`), or a side-effect-free label/no-op (`echo "---"`) — so a
@@ -132,7 +137,7 @@ from bouncer_parse import (                                   # noqa: E402
     strip_sh_keywords,
 )
 from bouncer_grants import load_grants, record_grants         # noqa: E402
-from bouncer_session import claude_tmp_root, is_session_tmp_path  # noqa: E402
+from bouncer_session import claude_tmp_root, is_own_scratch  # noqa: E402
 from bouncer_stdin import shell_stdin_as_c  # noqa: E402
 from bouncer_wrappers import WRAPPER_VALUE_OPTS as _VALUE_OPTS, wrapper_option  # noqa: E402
 
@@ -687,6 +692,8 @@ FUNSUB_MARK_RE = re.compile('\\$\\{\x1e(\\d+)\x1e\\}')
 
 # `git push` options that consume a separate following value token.
 PUSH_VALUE_OPTS = {'--repo', '-o', '--push-option', '--receive-pack', '--exec'}
+# The ones that name another destination or a program to run at it.
+PUSH_REDIRECT_OPTS = PUSH_VALUE_OPTS - {'-o', '--push-option'}
 # `git push` flags that push more than the current branch.
 PUSH_MANY_FLAGS = {'--all', '--mirror', '--branches'}
 # `git push --force-with-lease=<dst>[:<expect>]` names the destination ref it is
@@ -1810,7 +1817,7 @@ def cd_substitution(token, cwd):
     return None if here is None else here + token[end + 1:]
 
 
-def held_by_another(rp, session_id):
+def held_by_another(rp, session_id, transcript):
     """True when resolved path `rp` is a checkout this session cannot be the
     one to give up: a direct child of a `.claude/worktrees` directory, which is
     a session's own working tree and is kept after the session ends, or a path
@@ -1821,7 +1828,7 @@ def held_by_another(rp, session_id):
         return True
     root = claude_tmp_root()
     return (rp == root or rp.startswith(root + os.sep)) \
-        and not is_session_tmp_path(rp, session_id, root)
+        and not is_own_scratch(rp, session_id, transcript)
 
 
 def cd_destination(tokens, cwd):
@@ -3013,7 +3020,7 @@ def classify_reset(branch, cwd, probe):
 
 
 def classify_git(sub, args, branch, policy, cwd, probe, mode='',
-                 session_id=''):
+                 session_id='', transcript=''):
     """Verdict ('allow' | 'ask' | 'ask-shared' | 'deny-rebase' |
     'deny-unreachable' | 'deny-force-remove' | 'defer', reason) for a
     `git <sub>` command."""
@@ -3149,8 +3156,7 @@ def classify_git(sub, args, branch, policy, cwd, probe, mode='',
                 target = pos[1] if len(pos) == 2 else None
                 if target and is_literal_path(target) and os.path.isabs(target):
                     rp = resolve_path(cwd, target)
-                    if rp and is_session_tmp_path(rp, session_id,
-                                                  claude_tmp_root()):
+                    if rp and is_own_scratch(rp, session_id, transcript):
                         return ('allow', None)
                 # Past that allow the verdict picks who answers. A checkout a
                 # person or a peer session holds is theirs to give up, so it
@@ -3162,7 +3168,7 @@ def classify_git(sub, args, branch, policy, cwd, probe, mode='',
                 # could not expand it either.
                 if target and is_literal_path(target):
                     rp = resolve_path(cwd, target)
-                    if rp and held_by_another(rp, session_id):
+                    if rp and held_by_another(rp, session_id, transcript):
                         return ('ask', "`git worktree remove --force` deletes "
                                        "a worktree holding modified or "
                                        "untracked files")
@@ -3535,7 +3541,8 @@ def is_overridable(inv, verdict, writes):
             and inv['sub'] in OVERRIDABLE_GIT)
 
 
-def classify_segment(inv, branch, policy, cwd, probe, mode='', session_id=''):
+def classify_segment(inv, branch, policy, cwd, probe, mode='', session_id='',
+                     transcript=''):
     """Verdict ('nongit' | 'allow' | 'ask' | 'ask-shared' | 'deny-rebase' |
     'deny-unreachable' | 'deny-unpinned' | 'deny-force-remove' | 'defer',
     reason) for one segment.
@@ -3564,7 +3571,14 @@ def classify_segment(inv, branch, policy, cwd, probe, mode='', session_id=''):
         return ('defer', None)            # bare `git`
     else:
         verdict, reason = classify_git(inv['sub'], inv['args'], branch, policy,
-                                       cwd, probe, mode, session_id)
+                                       cwd, probe, mode, session_id,
+                                       transcript)
+        if (verdict in ('ask', 'ask-shared') or verdict in DENY_ROUTES) \
+                and probe \
+                and stays_in_own_scratch(inv, branch, cwd, session_id, transcript):
+            # `protected` never approves a push, so there it stands aside.
+            approves = inv['sub'] != 'push' or policy == 'strict'
+            verdict, reason = 'allow' if approves else 'defer', None
     # An inline-config escape hatch blocks auto-allow, but must not weaken a
     # protective `ask` (e.g. `git -c k=v commit` on main still asks). A wrapper
     # does the same: it is peeled to find the protective verdicts (Q223), and
@@ -3639,6 +3653,125 @@ def same_worktree(here, there, cache):
         if d not in cache:
             cache[d] = worktree_root(d)
     return cache[here] is not None and cache[here] == cache[there]
+
+
+# Subcommands whose whole effect is on the repository's own refs, index and
+# files, so one inside the session's scratchpad can lose nothing else.
+SCRATCH_REPO_SUBS = frozenset({
+    'commit', 'merge', 'cherry-pick', 'revert', 'am', 'rebase', 'pull', 'reset',
+    'clean', 'restore', 'switch', 'checkout', 'branch', 'tag', 'stash', 'reflog',
+})
+# The ones that touch working-tree files and move no ref, so they are bounded by
+# the worktree even where its refs belong to a repository elsewhere.
+SCRATCH_WORKTREE_SUBS = frozenset({'clean', 'restore'})
+# `-c` names that change neither where git acts nor what it runs. Lowercase.
+SCRATCH_SAFE_CONFIG = frozenset({
+    'user.name', 'user.email', 'commit.gpgsign', 'tag.gpgsign',
+    'init.defaultbranch',
+})
+# Words in a command that could swap the repository or remote these checks read
+# for another one before the git command runs.
+REPLACES_REPO_RE = re.compile(r'\bworktree\s+(add|move)\b')
+REPLACES_REMOTE_RE = re.compile(
+    r'(?<![\w/-])(remote|config|clone|worktree)(?![\w/-])|(?<!\w)\.git/')
+
+
+def stays_in_own_scratch(inv, branch, cwd, session_id, transcript):
+    """True when a gated git command can only lose what this session keeps in
+    its own scratchpad: a local operation on a repository wholly inside it, a
+    file discard in a worktree inside it, or a push whose every destination is
+    such a repository. False whenever a probe can't answer."""
+    globals_ = inv['globals']
+    if env_runs(inv) or any(g.startswith('--config-env') for g in globals_):
+        return False
+    for opt, value in zip(globals_, globals_[1:]):
+        if opt == '-c' and value.partition('=')[0].lower() not in SCRATCH_SAFE_CONFIG:
+            return False
+    sub = inv['sub']
+    if sub == 'push':
+        return not REPLACES_REMOTE_RE.search(_bash_command) \
+            and all(is_own_scratch_repo(d, session_id, transcript)
+                    for d in push_destinations(inv['args'], branch, cwd) or [None])
+    if sub not in SCRATCH_REPO_SUBS or REPLACES_REPO_RE.search(_bash_command):
+        return False
+    if sub in SCRATCH_WORKTREE_SUBS:
+        root = worktree_root(cwd)
+        return root is not None and is_own_scratch(root, session_id, transcript)
+    return is_own_scratch_repo(cwd, session_id, transcript)
+
+
+def is_own_scratch_repo(cwd, session_id, transcript):
+    """True when the repository at `cwd` keeps both its refs and its working
+    tree in this session's scratchpad. A linked worktree of a repository
+    elsewhere does not: a commit or reset there moves that repository's refs."""
+    # The path test costs no process, and it is the one that fails for every
+    # checkout outside the scratchpad.
+    if not cwd or not is_own_scratch(os.path.realpath(cwd), session_id, transcript):
+        return False
+    common = git_common_dir(cwd)
+    if common is None:
+        return False
+    parts = [common, os.path.realpath(os.path.join(common, 'refs'))]
+    bare = run_git(cwd, 'rev-parse', '--is-bare-repository')
+    if bare is None or bare.stdout.strip() != 'true':
+        parts.append(worktree_root(cwd))
+    return all(p is not None and is_own_scratch(p, session_id, transcript)
+               for p in parts)
+
+
+def push_destinations(args, branch, cwd):
+    """The local directories a push writes to, or None when any destination is
+    a network address or can't be read."""
+    positionals, i = [], 0
+    while i < len(args):
+        t = args[i]
+        if t == '--':
+            positionals += args[i + 1:]
+            break
+        if t.startswith('-'):
+            if t.startswith('--') and (
+                    t.partition('=')[0] not in PUSH_READ_LONG_OPTS
+                    or t.partition('=')[0] in PUSH_REDIRECT_OPTS):
+                return None
+            i += 2 if t in PUSH_VALUE_OPTS else 1
+            continue
+        positionals.append(t)
+        i += 1
+    name = positionals[0] if positionals else default_push_remote(cwd, branch)
+    r = run_git(cwd, 'remote', 'get-url', '--push', '--all', '--', name)
+    if r is None:
+        return None
+    if r.returncode == 0:
+        urls = r.stdout.splitlines()
+    elif positionals and is_literal_path(name) and '/' in name.replace(os.sep, '/'):
+        rules = run_git(cwd, 'config', '--get-regexp', r'^url\..*\.(push)?insteadof$')
+        if rules is None or any(name.startswith(line.partition(' ')[2])
+                                for line in rules.stdout.splitlines()):
+            return None
+        urls = [name]
+    else:
+        return None
+    dirs = []
+    for url in urls:
+        path = url[len('file://'):] if url.startswith('file://') else url
+        # A relative one is read from the top of the worktree, so it is only
+        # placed when the command runs there.
+        if not os.path.isabs(path):
+            if not path.startswith('.') or worktree_root(cwd) != os.path.realpath(cwd):
+                return None
+            path = os.path.join(cwd, path)
+        dirs.append(path)
+    return dirs or None
+
+
+def default_push_remote(cwd, branch):
+    """The remote `git push` picks when the command names none."""
+    for key in (f'branch.{branch}.pushRemote', 'remote.pushDefault',
+                f'branch.{branch}.remote'):
+        r = run_git(cwd, 'config', '--get', key)
+        if r is not None and r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return 'origin'
 
 
 def branch_exists(cwd, name):
@@ -4230,7 +4363,8 @@ def judge_segments(segments, tail, invs, seg_cwd, cwd, ctx, depth=0,
             ctx['seen'].add(seg_branch)
             verdict, reason = classify_segment(
                 inv, seg_branch, ctx['policy'], inv_cwd or cwd,
-                inv_cwd is not None, ctx['mode'], ctx['session_id'])
+                inv_cwd is not None, ctx['mode'], ctx['session_id'],
+                ctx['transcript'])
             # An output redirect to a file is a write side-effect the
             # classifier can't see (`git log --format=… > f` writes
             # possibly-attacker-influenced content). Downgrade a would-be
@@ -4286,6 +4420,7 @@ def main():
         seen = set()
         ctx = {'policy': push_policy(), 'mode': mode,
                'session_id': data.get('session_id') or '',
+               'transcript': data.get('transcript_path') or '',
                'branches': {}, 'roots': {}, 'seen': seen}
 
         def judge_inner():
@@ -4391,6 +4526,12 @@ def main():
             # carries no signal. Probed only here, where the answer can change
             # the outcome — a feature-branch edit still costs no subprocess.
             if path_is_ignored(repo_dir, abs_path):
+                return
+            # Read where the write lands: a link in the scratchpad can point
+            # at a file in a real checkout.
+            landing = nearest_existing_dir(os.path.dirname(os.path.realpath(abs_path)))
+            if is_own_scratch_repo(landing, data.get('session_id') or '',
+                                   data.get('transcript_path') or ''):
                 return
             confirm(f"Targets protected branch '{branch}'", mode)
         return

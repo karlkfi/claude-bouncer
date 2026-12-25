@@ -21,7 +21,10 @@ from bouncer_parse import (                                    # noqa: E402
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_grants import load_grants, record_grants  # noqa: E402
-from bouncer_session import claude_tmp_root, is_session_tmp_path  # noqa: E402
+from bouncer_session import (                                  # noqa: E402
+    SHORT_SCRATCH_PARENT, claude_tmp_root, is_own_short_scratch,
+    is_session_tmp_path, transcript_scratchpads,
+)
 import bouncer_wrappers  # noqa: E402
 from bouncer_stdin import shell_stdin_as_c  # noqa: E402
 
@@ -720,55 +723,6 @@ def session_scratchpad(session_id, session_proj_dir, transcript_path=''):
     return None
 
 
-# Claude Code's short scratch layout, which the desktop app turns on with
-# CLAUDE_CODE_HOST_SHORT_SCRATCHPAD (first seen on 2.1.335): every session's
-# scratchpad is ``<tmp_root>/s/<12 digits>/scratchpad``, and nothing in the path
-# says which session owns it. The transcript does, in the `environment`
-# attachment Claude Code writes at the start of each run.
-SHORT_SCRATCH_PARENT = 's'
-_SCRATCHPAD_KEY = b'"scratchpadDirectory"'
-
-
-@functools.lru_cache(maxsize=None)
-def transcript_scratchpads(transcript_path):
-    """Realpaths of every scratchpad the transcript records, oldest first.
-
-    A resumed session gets a fresh scratchpad and a fresh record, so there can
-    be several and all of them are this session's. Only a line that parses as
-    an `environment` attachment counts: the same key inside a tool result is
-    escaped JSON in a string, so it never reaches ``snapshot`` here. A missing
-    or unreadable transcript yields nothing, which keeps every short-layout
-    path cross-session -- the failure is a deny, never a wider allow.
-    """
-    if not transcript_path:
-        return ()
-    try:
-        with open(transcript_path, 'rb') as fh:
-            data = fh.read()
-    except OSError:
-        return ()
-    out = []
-    i = data.find(_SCRATCHPAD_KEY)
-    while i != -1:
-        start = data.rfind(b'\n', 0, i) + 1
-        end = data.find(b'\n', i)
-        end = len(data) if end == -1 else end
-        try:
-            rec = json.loads(data[start:end])
-            att = rec.get('attachment') or {}
-            path = (att.get('snapshot') or {}).get('scratchpadDirectory') \
-                if rec.get('type') == 'attachment' \
-                and att.get('type') == 'environment' else None
-        except (ValueError, AttributeError):
-            path = None
-        if isinstance(path, str) and os.path.isabs(path):
-            rp = os.path.realpath(path)
-            if rp not in out:
-                out.append(rp)
-        i = data.find(_SCRATCHPAD_KEY, end)
-    return tuple(out)
-
-
 _SESSION_DIR_RE = re.compile(
     r'[0-9A-Za-z]{8}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{12}')
 
@@ -784,19 +738,9 @@ def is_other_session_scratch(rp, ctx):
         return False
     parts = rp[len(root) + 1:].split(os.sep)
     if parts[0] == SHORT_SCRATCH_PARENT:
-        return len(parts) > 1 and not is_own_short_scratch(rp, ctx)
+        return len(parts) > 1 and not is_own_short_scratch(
+            rp, root, ctx.transcript_path)
     return len(parts) > 1 and bool(_SESSION_DIR_RE.fullmatch(parts[1]))
-
-
-def is_own_short_scratch(rp, ctx):
-    """True when ``rp`` sits in the ``<tmp_root>/s/<n>/`` folder of a
-    scratchpad this session's transcript records."""
-    short = os.path.join(ctx.session_tmp_root, SHORT_SCRATCH_PARENT)
-    if not rp.startswith(short + os.sep):
-        return False
-    return any(path_at_or_under(rp, os.path.dirname(p))
-               for p in transcript_scratchpads(ctx.transcript_path)
-               if os.path.dirname(os.path.dirname(p)) == short)
 
 
 def build_scratch_hint(proj, scratch, scratchpad=None, bypass=False):
@@ -4816,7 +4760,7 @@ def classify_outside(rp, ctx, is_read):
     # a session opening another's output instead of asking for it. Both get a
     # category of their own so the reason can name this session's scratchpad
     # and the channels meant for sharing. (Q97)
-    if is_own_short_scratch(rp, ctx):
+    if is_own_short_scratch(rp, ctx.session_tmp_root, ctx.transcript_path):
         return None
     if is_other_session_scratch(rp, ctx):
         return ('crosssession', {

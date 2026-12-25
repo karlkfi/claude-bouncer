@@ -87,7 +87,8 @@ pass=0
 fail=0
 
 cleanup() {
-  rm -rf "$WORK" ${OUTSIDE:+"$OUTSIDE"}
+  rm -rf "$WORK" ${OUTSIDE:+"$OUTSIDE"} ${SCRATCH_PROJ:+"$SCRATCH_PROJ"} \
+    ${SHORT:+"$SHORT-own" "$SHORT-peer"}
 }
 trap cleanup EXIT INT TERM
 
@@ -1215,6 +1216,179 @@ check "[force-remove] riding beside rm it still denies" deny \
 # assignment ride along: a protected name through a variable is still one.
 check "B=main; git branch -f \"\$B\" HEAD -> ask" ask \
   "$(decision_for "$(sess_payload 'B=main; git branch -f "$B" HEAD')" "$WORK")"
+#     A repository wholly inside the session's own scratchpad keeps nothing
+#     anyone else holds, so its local operations run. Crossed over where the
+#     repository lives and what it shares: a linked worktree there moves the
+#     refs of the repository it came from, so it keeps every ask but the ones
+#     whose loss is files alone.
+REAL="$WORK/real-repo"
+quick_repo() {
+  git init -q -b main "$1"
+  git -C "$1" config user.name Test
+  git -C "$1" config user.email test@example.com
+  git -C "$1" commit -q --allow-empty -m one
+  git -C "$1" commit -q --allow-empty -m two
+}
+quick_repo "$REAL"
+quick_repo "$OWN/solo"
+quick_repo "$PEER/solo"
+git -C "$REAL" checkout -q --detach
+git -C "$REAL" worktree add -q "$OWN/linked" main
+for r in "$OWN/solo" "$PEER/solo"; do
+  git -C "$r" checkout -q -b side
+  git -C "$r" commit -q --allow-empty -m side
+  git -C "$r" checkout -q main
+done
+git init -q --bare "$OWN/origin.git"
+git init -q --bare "$REAL/origin.git"
+SOLO="$(nat "$OWN/solo")" LINKED="$(nat "$OWN/linked")"
+# in_scratch COMMAND [CWD] [SESSION] -> the decision under the scratch env.
+in_scratch() {
+  decision_for "$(sess_payload "$1" "${3-$SESS}" | jq -c --arg c "$(nat "${2:-$WORK}")" '. + {cwd: $c}')" \
+    "$WORK" "${TEMP_ENV[@]}"
+}
+for c in 'commit -m x' 'merge side' 'rebase side' 'pull' 'reset --hard HEAD~1' \
+         'branch -D side' 'branch -f main side' 'tag -d v1' 'switch -C main side' \
+         'stash drop'; do
+  check "[scratch repo] own: git $c -> allow" allow "$(in_scratch "git -C '$SOLO' $c")"
+  check "[scratch repo] no session id: git $c -> ask" ask \
+    "$(in_scratch "git -C '$SOLO' $c" "$WORK" '')"
+  check "[scratch repo] a peer's: git $c -> ask" ask \
+    "$(in_scratch "git -C '$(nat "$PEER/solo")' $c")"
+done
+for c in 'commit -m x' 'merge x' 'reset --hard HEAD~1' 'branch -f main HEAD~1' \
+         'tag -d v1' 'switch -C main HEAD~1' 'stash drop'; do
+  check "[scratch repo] a linked worktree of a real repo: git $c -> ask" ask \
+    "$(in_scratch "git -C '$LINKED' $c")"
+done
+for c in 'clean -fdx' 'restore file.txt'; do
+  check "[scratch repo] own: git $c -> allow" allow "$(in_scratch "git -C '$SOLO' $c")"
+  check "[scratch repo] linked, files alone: git $c -> allow" allow \
+    "$(in_scratch "git -C '$LINKED' $c")"
+  check "[scratch repo] a peer's: git $c -> ask" ask \
+    "$(in_scratch "git -C '$(nat "$PEER/solo")' $c")"
+  check "[scratch repo] a real checkout: git $c -> ask" ask \
+    "$(in_scratch "git -C '$(nat "$REAL")' $c")"
+done
+check "[scratch repo] dontAsk no longer denies there" allow \
+  "$(decision_for "$(sess_mode "git -C '$SOLO' commit -m x" dontAsk)" "$WORK" "${TEMP_ENV[@]}")"
+check "[scratch repo] a git config write still asks" ask \
+  "$(in_scratch "git -C '$SOLO' config --global user.name x")"
+# `-c` can move the working tree or run a program, so only names that do
+# neither pass, and those still approve nothing.
+check "[scratch repo] -c user.name -> defer" none \
+  "$(in_scratch "git -C '$SOLO' -c user.name=t commit -m x")"
+check "[scratch repo] -c core.worktree -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' -c core.worktree=/q clean -fdx")"
+check "[scratch repo] --config-env=… -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' --config-env=core.worktree=X clean -fdx")"
+check "[scratch repo] GIT_CONFIG_COUNT -> ask" ask \
+  "$(in_scratch "GIT_CONFIG_COUNT=1 git -C '$SOLO' clean -fdx")"
+check "[scratch repo] GIT_DIR elsewhere -> ask" ask \
+  "$(in_scratch "GIT_DIR='$(nat "$REAL/.git")' git -C '$SOLO' commit -m x")"
+check "[scratch repo] rebuilt as a worktree first -> ask" ask \
+  "$(in_scratch "git -C '$(nat "$REAL")' worktree add -f '$SOLO' main; git -C '$SOLO' commit -m x")"
+check "[scratch repo] beside a commit on a real main -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' commit -m x && git -C '$LINKED' commit -m x")"
+# The working tree and the refs are separate questions, and either can sit
+# outside while the other is in.
+git init -q -b main --separate-git-dir "$OWN/apart.git" "$WORK/apart" 2>/dev/null
+check "[scratch repo] refs inside, files outside: clean -> ask" ask \
+  "$(in_scratch "git -C '$(nat "$WORK/apart")' clean -fdx")"
+git -C "$OWN/solo" worktree add -q -b out "$WORK/out"
+check "[scratch repo] a scratch repo's worktree outside: clean -> ask" ask \
+  "$(in_scratch "git -C '$(nat "$WORK/out")' clean -fdx")"
+quick_repo "$OWN/aimed"
+git -C "$OWN/aimed" config core.worktree "$(nat "$WORK/apart")"
+for c in 'reset --hard HEAD~1' 'clean -fdx'; do
+  check "[scratch repo] core.worktree outside: git $c -> ask" ask \
+    "$(in_scratch "git -C '$(nat "$OWN/aimed")' $c")"
+done
+quick_repo "$OWN/borrowed"
+rm -rf "$OWN/borrowed/.git/refs"
+if ln -s "$REAL/.git/refs" "$OWN/borrowed/.git/refs" 2>/dev/null && [[ -L "$OWN/borrowed/.git/refs" ]]; then
+  check "[scratch repo] refs linked to a real repo -> ask" ask \
+    "$(in_scratch "git -C '$(nat "$OWN/borrowed")' commit -m x")"
+fi
+#     Pushes turn on the destination alone.
+git -C "$OWN/solo" remote add origin "$(nat "$OWN/origin.git")"
+git -C "$OWN/solo" remote add hub https://github.com/o/n.git
+git -C "$OWN/solo" remote add real "$(nat "$REAL/origin.git")"
+git -C "$OWN/solo" remote add viawt "$LINKED"
+git -C "$OWN/solo" remote add both "$(nat "$OWN/origin.git")"
+git -C "$OWN/solo" remote set-url --add --push both "$(nat "$OWN/origin.git")"
+git -C "$OWN/solo" remote set-url --add --push both https://github.com/o/n.git
+for c in 'push' 'push origin main' 'push --force origin main' 'push origin side' \
+         'push --mirror origin' 'push origin --delete side' \
+         "push '$(nat "$OWN/origin.git")' main"; do
+  check "[scratch push] to a scratch remote: git $c -> allow" allow \
+    "$(in_scratch "git -C '$SOLO' $c")"
+done
+for c in 'push hub main' 'push real main' 'push viawt main' 'push both main' \
+         'push nosuch main' 'push https://github.com/o/n.git main' \
+         'push --repo=hub origin main' 'push --receive-pack=x origin main' \
+         'push --recurse-submodules=on-demand origin main'; do
+  check "[scratch push] elsewhere or unread: git $c -> ask" ask \
+    "$(in_scratch "git -C '$SOLO' $c")"
+done
+check "[scratch push] a relative remote from the top -> allow" allow \
+  "$(in_scratch 'git push ../origin.git main' "$OWN/solo")"
+check "[scratch push] the remote re-aimed first -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' remote set-url origin https://github.com/o/n.git; git -C '$SOLO' push origin main")"
+check "[scratch push] policy protected approves none -> defer" none \
+  "$(decision_for "$(sess_payload "git -C '$SOLO' push origin main")" "$WORK" "${TEMP_ENV[@]}" BRANCH_GUARD_PUSH_POLICY=protected)"
+git -C "$OWN/solo" config branch.main.remote hub
+check "[scratch push] a bare push to a network default -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' push")"
+git -C "$OWN/solo" config branch.main.remote origin
+git -C "$OWN/solo" config "url.https://github.com/.pushInsteadOf" "$(nat "$OWN/origin.git")"
+check "[scratch push] a path rewritten to the network -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' push '$(nat "$OWN/origin.git")' main")"
+check "[scratch push] a remote rewritten to the network -> ask" ask \
+  "$(in_scratch "git -C '$SOLO' push origin main")"
+#     Edits, over the same cells and a link that leaves.
+scratch_edit() {
+  edit_payload Edit file_path "$1" "$WORK" | jq -c --arg s "$SESS" '. + {session_id: $s}'
+}
+printf 'x\n' > "$REAL/f.txt"
+git -C "$REAL" checkout -q --detach && git -C "$OWN/linked" checkout -q main
+quick_repo "$WORK/on-main"
+ln -s "$WORK/on-main/f.txt" "$OWN/solo/leaves" 2>/dev/null || true
+printf 'x\n' > "$WORK/on-main/f.txt"
+check "[scratch edit] own repo on main -> defer" none \
+  "$(decision_for "$(scratch_edit "$OWN/solo/new/f.txt")" "$WORK" "${TEMP_ENV[@]}")"
+check "[scratch edit] a linked worktree on main -> ask" ask \
+  "$(decision_for "$(scratch_edit "$OWN/linked/f.txt")" "$WORK" "${TEMP_ENV[@]}")"
+check "[scratch edit] a peer's repo on main -> ask" ask \
+  "$(decision_for "$(scratch_edit "$PEER/solo/f.txt")" "$WORK" "${TEMP_ENV[@]}")"
+if [[ -L "$OWN/solo/leaves" ]]; then
+  check "[scratch edit] a link into a real main -> ask" ask \
+    "$(decision_for "$(scratch_edit "$OWN/solo/leaves")" "$WORK" "${TEMP_ENV[@]}")"
+fi
+#     The short layout names no session; the transcript does.
+SHORT="$SCRATCH_ROOT/s/bgtest$$"
+mkdir -p "$SHORT-own/scratchpad" "$SHORT-peer/scratchpad"
+quick_repo "$SHORT-own/scratchpad/solo"
+quick_repo "$SHORT-peer/scratchpad/solo"
+jq -nc --arg p "$(nat "$SHORT-own/scratchpad")" \
+  '{type: "attachment", attachment: {type: "environment", snapshot: {scratchpadDirectory: $p}}}' \
+  > "$WORK/transcript.jsonl"
+short_payload() {
+  sess_payload "$1" | jq -c --arg t "${2-$(nat "$WORK/transcript.jsonl")}" '. + {transcript_path: $t}'
+}
+for c in "worktree remove --force '%s/pr1'" "-C '%s/solo' commit -m x"; do
+  # shellcheck disable=SC2059
+  own_c="git $(printf -- "$c" "$(nat "$SHORT-own/scratchpad" | sed 's/\\/\\\\/g')")"
+  # shellcheck disable=SC2059
+  peer_c="git $(printf -- "$c" "$(nat "$SHORT-peer/scratchpad" | sed 's/\\/\\\\/g')")"
+  check "[short scratch] own: $c -> allow" allow \
+    "$(decision_for "$(short_payload "$own_c")" "$WORK" "${TEMP_ENV[@]}")"
+  check "[short scratch] no transcript: $c -> ask" ask \
+    "$(decision_for "$(short_payload "$own_c" '')" "$WORK" "${TEMP_ENV[@]}")"
+  check "[short scratch] a peer's: $c -> ask" ask \
+    "$(decision_for "$(short_payload "$peer_c")" "$WORK" "${TEMP_ENV[@]}")"
+done
+rm -rf "$SHORT-own" "$SHORT-peer" "$REAL" "$WORK/apart" "$WORK/out" "$WORK/on-main" "$WORK/transcript.jsonl"
 rm -rf "$SCRATCH_PROJ"
 check "git worktree prune -> ask" ask \
   "$(decision_for "$(bash_cmd 'git worktree prune')" "$WORK")"

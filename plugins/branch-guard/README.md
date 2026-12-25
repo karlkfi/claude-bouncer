@@ -69,6 +69,8 @@ The table below assumes the worktree is on a feature branch (`claude/x`) under t
 | `git worktree remove ../wt` *(git refuses one holding modified or untracked files)* | allow |
 | `git worktree remove --force <scratchpad>/pr1` *(an absolute path into this session's own Claude Code scratchpad; another session's asks, and a relative path denies with the absolute one to write)* | allow |
 | `W=<scratchpad>/pr1; git worktree remove --force "$W"` *(the same path through a variable a literal assignment at the head of the command sets; see [Limitations](#limitations) for which assignments are followed)* | allow |
+| `git -C <scratchpad>/clone commit -m x` / `… reset --hard` / `… clean -fd` *(on `main` too, in a repository wholly inside this session's scratchpad; see [below](#a-repository-in-the-sessions-own-scratchpad))* | allow |
+| `git -C <scratchpad>/clone push origin main` *(only where `origin` is itself a repository in the scratchpad)* | allow |
 | `git commit -m "fix"` *(feature branch)* | allow |
 | `git add -A && git commit -m x && git push` *(feature branch)* | allow |
 | `git push` / `git push -u origin HEAD` *(worktree branch)* | allow |
@@ -139,6 +141,7 @@ The table below assumes the worktree is on a feature branch (`claude/x`) under t
 | `BRANCH_GUARD_OVERRIDE=<reason> git push origin other` / `… gh repo delete o/r` / `… git branch -D main` *(the break-glass reaches none of these)* | **ask** |
 | `git pull` / `git pull --rebase` *(on `main` — lands a merge, or rewrites history)* | **ask** |
 | `git rebase`/`git merge` *(onto `main`)* | **ask** |
+| editing a file on `main` in a repository wholly inside this session's scratchpad | defer |
 | editing a **gitignored** path on `main` *(`tmp/scratch.json` — nothing the branch can contain)* | defer |
 | `git status && rm -rf foo` *(non-git segment)* | defer |
 | `git log --format=… > out.txt` *(redirects git output to a real file)* | defer |
@@ -167,6 +170,21 @@ Redirects to `/dev/null` or the standard streams, and fd-duplications like `2>&1
 `git checkout file.txt` **defers** because `checkout` is ambiguous — it could switch branches or discard a file's changes — and the hook defers on ambiguity rather than guess.
 Only the unambiguous branch-create form (`git checkout -b`) auto-approves, and not with `-f`, which discards working changes on the way as `git switch -f` onto another commit does.
 Its force-create form, `git checkout -B`, resets a branch that already exists, so it is judged with `git switch -C` and `git worktree add -B` as the `git branch -f` it amounts to — see the next section.
+
+### A repository in the session's own scratchpad
+
+Claude Code gives each session a private scratchpad, and a repository cloned or created there is a throwaway: nobody else reads it, and the most a command can lose is work that was never pushed.
+So the local operations that otherwise ask or deny are allowed there, protected branch or not: commit, merge, rebase, pull, reset, clean, restore, and the branch, tag, stash and reflog forms.
+Edits on `main` there don't prompt either.
+
+What counts is where the repository keeps its data, not where its files sit.
+A linked worktree (`git worktree add <scratchpad>/pr1`) shares its branches with the repository it came from, so a commit on `main` there still asks.
+Only `git clean` and `git restore`, which lose files and move no branch, are allowed in one.
+
+A push is allowed only when every address it writes to is a repository in the scratchpad, and it asks as usual for anything else, including a push from a scratchpad clone to GitHub.
+Another session's scratchpad, plain `/tmp`, and a repo-local `tmp/` get none of this.
+
+The guard still asks where it can't tell: a path it can't expand, a repository or remote the same command creates or re-aims, and a `git -c` setting other than your name, email, signing or default branch.
 
 ### `git branch`: what the session owns, not how the verb looks
 
@@ -378,6 +396,7 @@ A bare `git push` / `git push origin` pushes the current branch to its same-name
 
 Wherever these rows say `main`/`master`, they mean the protected set — which you can widen with [`BRANCH_GUARD_PROTECTED_BRANCHES`](#configuration), so `git push origin release/2.0` asks under `protected` once `release/*` is in it.
 A push that names one of them asks wherever it runs, including in a clone the same command makes, whose own branch can't be read yet.
+The exception is a push whose every destination is a [repository in the session's scratchpad](#a-repository-in-the-sessions-own-scratchpad), which `strict` allows and `protected` leaves to your normal permission settings.
 
 **Tags.** Publishing a tag isn't a push of the worktree branch, so under `strict` it asks — whichever way it's spelled (`git push origin v1.3.0`, `git push origin refs/tags/v1.3.0`, `git push --tags`).
 Cutting a release is usually the one step worth a human keystroke, and `auto` gives you one rather than a dead end (see [Configuration](#configuration)); creating the tag was never gated at all.
@@ -678,6 +697,10 @@ protected branch (main/master) or destructive git commands. To keep work flowing
   path covered by `.gitignore`) never prompts, on any branch — an ignored file
   holds no branch contents. A file that's tracked despite matching an ignore
   rule still prompts on main/master.
+- **Clone a second repo into the session scratchpad.** Commits, resets and edits
+  in a clone there run without a prompt, on main/master too. A worktree added
+  there still prompts on main/master, and so does a push that leaves the
+  scratchpad unless it is the clone's own feature branch.
 - **Push the worktree's own branch.** `git push` / `git push -u origin HEAD`
   auto-approves; pushing a different branch or a refspec like `HEAD:main` prompts.
   To rewrite another unprotected branch, name it in a lease —

@@ -6,9 +6,12 @@
 
 Claude Code gives each session a scratch tree under a per-user temp root, and
 two guards must agree on where it is: workspace-guard exempts it from the
-outside-workspace check, and branch-guard lets a worktree inside it be removed
-with ``--force``. Both answers rest on the same two facts, so they live here.
+outside-workspace check, and branch-guard drops the prompts whose only loss
+would be the session's own throwaway checkout. Both answers rest on the same
+facts, so they live here.
 """
+import functools
+import json
 import os
 import tempfile
 
@@ -57,3 +60,74 @@ def is_session_tmp_path(rp, session_id, tmp_root):
     if rp != tmp_root and not rp.startswith(tmp_root + os.sep):
         return False
     return session_id in rp.split(os.sep)
+
+
+# Claude Code's short scratch layout, which the desktop app turns on with
+# CLAUDE_CODE_HOST_SHORT_SCRATCHPAD (first seen on 2.1.335): every session's
+# scratchpad is ``<tmp_root>/s/<12 digits>/scratchpad``, and nothing in the path
+# says which session owns it. The transcript does, in the `environment`
+# attachment Claude Code writes at the start of each run.
+SHORT_SCRATCH_PARENT = 's'
+_SCRATCHPAD_KEY = b'"scratchpadDirectory"'
+
+
+@functools.lru_cache(maxsize=None)
+def transcript_scratchpads(transcript_path):
+    """Realpaths of every scratchpad the transcript records, oldest first.
+
+    A resumed session gets a fresh scratchpad and a fresh record, so there can
+    be several and all of them are this session's. Only a line that parses as
+    an `environment` attachment counts: the same key inside a tool result is
+    escaped JSON in a string, so it never reaches ``snapshot`` here. A missing
+    or unreadable transcript yields nothing, which keeps every short-layout
+    path cross-session -- the failure is a deny, never a wider allow.
+    """
+    if not transcript_path:
+        return ()
+    try:
+        with open(transcript_path, 'rb') as fh:
+            data = fh.read()
+    except OSError:
+        return ()
+    out = []
+    i = data.find(_SCRATCHPAD_KEY)
+    while i != -1:
+        start = data.rfind(b'\n', 0, i) + 1
+        end = data.find(b'\n', i)
+        end = len(data) if end == -1 else end
+        try:
+            rec = json.loads(data[start:end])
+            att = rec.get('attachment') or {}
+            path = (att.get('snapshot') or {}).get('scratchpadDirectory') \
+                if rec.get('type') == 'attachment' \
+                and att.get('type') == 'environment' else None
+        except (ValueError, AttributeError):
+            path = None
+        if isinstance(path, str) and os.path.isabs(path):
+            rp = os.path.realpath(path)
+            if rp not in out:
+                out.append(rp)
+        i = data.find(_SCRATCHPAD_KEY, end)
+    return tuple(out)
+
+
+def is_own_short_scratch(rp, tmp_root, transcript_path):
+    """True when resolved path ``rp`` sits in the ``<tmp_root>/s/<n>/`` folder
+    of a scratchpad this session's transcript records."""
+    short = os.path.join(tmp_root, SHORT_SCRATCH_PARENT)
+    if not rp.startswith(short + os.sep):
+        return False
+    for pad in transcript_scratchpads(transcript_path):
+        own = os.path.dirname(pad)
+        if os.path.dirname(own) == short \
+                and (rp == own or rp.startswith(own + os.sep)):
+            return True
+    return False
+
+
+def is_own_scratch(rp, session_id, transcript_path):
+    """True when resolved path ``rp`` is in this session's scratch tree under
+    either layout."""
+    root = claude_tmp_root()
+    return is_session_tmp_path(rp, session_id, root) \
+        or is_own_short_scratch(rp, root, transcript_path)
