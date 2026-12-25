@@ -1693,6 +1693,25 @@ class DefaultValueTests(unittest.TestCase):
         self.check([("kubectl delete pod x -n ${C:-x} --context $C", None)],
                    env_extra={"C": "kind-ci"})
 
+    def test_both_readings_share_one_parse(self):
+        # Parsing is most of a deep nest's cost, and a second parse put one
+        # past the CPU cap on a slow machine.
+        command = ('C=a; f() { export "D=$C"; }; f; bash -c "echo $(echo $D)"; '
+                   "for i in 1 2; do C+=x; done; echo '$C'\"$C\" $(ls $C) & "
+                   "kubectl --context kind-ci delete ns ${C:-b} 2>/dev/null")
+        guard.tokenize.cache_clear()
+        with unittest.mock.patch.object(
+                guard, "_tokenize", wraps=guard._tokenize) as parse:
+            guard.judge(command, {"cwd": "/", "command": command})
+        self.assertEqual(
+            [c.args for c in parse.call_args_list].count((command, 0)), 1)
+        # So neither reading may change what the other is handed.
+        shared = guard.tokenize(command)
+        fresh = guard.tokenize.__wrapped__(command)
+        self.assertEqual(
+            [(t, type(t), getattr(t, "__dict__", None)) for t in shared],
+            [(t, type(t), getattr(t, "__dict__", None)) for t in fresh])
+
     def test_a_command_too_long_to_read_asks(self):
         command = "C=kind-ci; kubectl delete ns x --context ${C:-kind-dev}"
         ctx = {"cwd": "/", "command": command}
