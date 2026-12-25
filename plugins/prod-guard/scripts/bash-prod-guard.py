@@ -632,14 +632,16 @@ def _hoist_substitutions(tokens, raw, spans, bodies, sentinels, depth, deep):
     if not sentinels:
         return tokens
     marker = re.compile('%s(.)%s*' % sentinels)
-    out, seg_start = [], 0
+    out, seg_start, first = [], 0, True
     for t in tokens:
         if _is_operator_token(t):
             out.append(t)
-            seg_start = len(out)
+            seg_start, first = len(out), True
             continue
         if sentinels[0] in t:
-            words = [str(w) for w in strip_keywords(out[seg_start:])[0]]
+            words = [str(w) for w in strip_keywords(out[seg_start:])[0]] \
+                if first else ()
+            first = False
             if '{' in words:
                 seg_start += len(words) - words[::-1].index('{')
             for m in marker.finditer(t):
@@ -730,6 +732,17 @@ def _op_units(tok):
     return out
 
 
+def _goes_on(group, units):
+    """Whether bash allows nothing but a newline next, so that a `;` there is
+    one: after `&&`, `||` or a pipe, and between a function's name and its
+    body."""
+    if units:
+        return units[-1] in ('&&', '||', '|', '|&') \
+            or units == ['(', ')'] and not is_assignment(group[-1])
+    words, body = strip_keywords(group) if 'function' in group else ((), ())
+    return words[-2:-1] == ['function'] and not body
+
+
 def segment_layout(tokens):
     """One entry per segment `split_simple_commands` makes, in its order:
     (the segment, its reserved words, the command behind them, the blocks
@@ -764,8 +777,10 @@ def segment_layout(tokens):
             if segs:
                 offset = 0
                 for unit in _op_units(str(t)):
-                    places[len(segs) - 1, len(segs[-1][1])] = n, offset
-                    segs[-1][1].append(unit)
+                    if unit not in (';', ';;') or t is _HOISTED \
+                            or not _goes_on(*segs[-1]):
+                        places[len(segs) - 1, len(segs[-1][1])] = n, offset
+                        segs[-1][1].append(unit)
                     offset += len(unit)
                 if t is _HOISTED:
                     hoisted.add(len(segs) - 1)
@@ -865,16 +880,9 @@ def segment_layout(tokens):
         """How many of segment j's operators stand between the name of the
         function it defines and the body, or None where it defines none."""
         group, units = segs[j]
-        if units[:2] == ['(', ')'] and not is_assignment(group[-1]):
-            k = 2
-        elif stripped[j][0][-2:-1] == ['function']:
-            k = 0
-        else:
-            return None
-        # A newline there is a `;` by now.
-        while units[k:k + 1] in ([';'], [';;']):
-            k += 1
-        return k
+        if units[:2] == ['(', ')']:
+            return 2
+        return 0 if stripped[j][0][-2:-1] == ['function'] else None
 
     def defined(j):
         """The change for a function that segment j names and a `( … )` is
@@ -896,25 +904,23 @@ def segment_layout(tokens):
         held = len(forks)
         # Closers come innermost first, and openers outermost first.
         ends = list(span.get(i, []))
-        # The first `{` after the name opens a function's body, and one
-        # behind it a group inside that.
-        named = len(words) - words[::-1].index('function') \
-            if 'function' in words else 0
-        opener = words.index('{', named) if '{' in words[named:] else None
         for k, w in enumerate(words):
             if w in BLOCK_CLOSERS or w == '}':
                 blocks.append(('pop',))
             elif w in BLOCK_OPENERS or w == '{':
                 last = ends.pop() if ends else len(segs) - 1
-                name = None
-                if k == opener and named:
-                    name = words[named]
-                elif k == opener and i and header(i - 1) == len(segs[i - 1][1]):
-                    name = segs[i - 1][0][-1]
+                # A `{` straight after the name opens a function's body, and
+                # any other a group.
+                name, start = None, i
+                if w == '{' and words[max(k - 2, 0):k - 1] == ['function']:
+                    name = words[k - 1]
+                elif w == '{' and k == 0 < i \
+                        and header(i - 1) == len(segs[i - 1][1]):
+                    name, start = segs[i - 1][0][-1], i - 1
                 if name:
                     kind = ('fn', str(name),
                             tokens[index[id(w)] + 1:closed_at(i, last)],
-                            apart(i, last))
+                            apart(start, last))
                 else:
                     kind = 'runs' if w == '{' else 'maybe'
                     if w in LOOP_OPENERS:
@@ -1287,8 +1293,9 @@ def strip_keywords(group):
     keyword running `-p`, but under `--posix` and in dash `time` before an
     option is `/usr/bin/time`, which runs `cmd`."""
     body = strip_sh_keywords(group)
-    if len(body) < len(group) and group[len(group) - len(body) - 1] == 'function' \
-            and body:
+    # A body may open with another definition, `function g { function f {`.
+    while body and len(body) < len(group) \
+            and group[-len(body) - 1] == 'function':
         body = strip_sh_keywords(body[1:])
     cut = len(group) - len(body)
     if body and str(body[0]).startswith('-'):
@@ -1763,6 +1770,18 @@ _WORK_MAX = 20000
 # Bodies a function may have where bash settles which one it kept. A call to
 # one with more reads the last of them and asks.
 _BODIES_MAX = 8
+
+
+def _bodies(held):
+    """`held` without repeats, and no longer than a call needs to ask. An empty
+    body, which bash does not allow, stands for a name that may be no function
+    when it is called."""
+    kept = []
+    for b in held:
+        if b not in kept:
+            kept.append(b)
+    return [b for b in kept if not b] \
+        + [b for b in kept if b][-_BODIES_MAX - 1:]
 
 # How many seconds after the hook starts `judge` stops reading `${NAME:-x}`
 # values. One scan can overrun it by about as long as the first pass took, and
@@ -4421,15 +4440,16 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                        'scopes': (shell_env, exported), 'held': ({}, {}),
                        'snap': ({}, {})})
 
+    def certain(seg_apart, subshells):
+        """Whether bash surely runs a command here, in this shell."""
+        return not seg_apart and not subshells and not frames \
+            and all(b == 'runs' for b in blocks)
+
     def define(name, body, seg_apart, subshells):
         """Record a function's body. One bash may not define, or may define
-        in a shell that ends, stands beside those the name had (Q523)."""
-        sure = not seg_apart and not subshells \
-            and all(b == 'runs' for b in blocks) \
-            and all(f['kind'] == 'call' for f in frames)
-        bodies[name] = [] if sure else [
-            b for b in bodies.get(name, ()) if b != body][-_BODIES_MAX:]
-        bodies[name].append(body)
+        in a shell that ends, stands beside what the name had (Q523)."""
+        had = [] if certain(seg_apart, subshells) else bodies.get(name, [[]])
+        bodies[name] = _bodies(had + [body])
 
     def merge(frame):
         """Give each name assigned in `frame` every reading it may hold."""
@@ -4975,9 +4995,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 same_shell = _with_arguments(
                     _arguments(words, words_env, ifs), same_shell, limit)
             lefts = []
-            if len(bodies[tool]) > _BODIES_MAX:
+            if sum(map(bool, bodies[tool])) > _BODIES_MAX:
                 findings.append(ask_unbounded())
-            for body in bodies[tool][-_BODIES_MAX:]:
+            for body in bodies[tool]:
                 lefts.append({})
                 sub_f, sub_o, sub_s = evaluate_command_string(
                     ' '.join(body), ctx, depth + 1, child_env, same_shell,
@@ -4987,12 +5007,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 override = override or sub_o
                 session_reason = session_reason \
                     if session_reason is not None else sub_s
+            sure = len(lefts) == 1 and certain(seg_apart, subshells)
             for left in lefts:
                 for name, held in left.get('bodies', {}).items():
-                    had = bodies.get(name, [])
+                    had = bodies.get(name, [[]])
                     if held is not had:
-                        bodies[name] = (had + [
-                            b for b in held if b not in had])[-_BODIES_MAX - 1:]
+                        bodies[name] = held if sure else _bodies(had + held)
             # And what it assigns stays assigned beside unknown, unless the
             # call itself runs apart, where it reaches nothing (Q444).
             if defining is None and live is not None:

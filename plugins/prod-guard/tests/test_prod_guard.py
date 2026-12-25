@@ -2056,6 +2056,10 @@ class FunctionBodyTests(unittest.TestCase):
             ("f() ( g() { K ${1:-kind-ci}; }; g $1 ); f PROD", "deny"),
             ("f() ( g() ( K ${1:-kind-ci} ); g $1 ); f PROD", "deny"),
             ("g() ( K ${1:-kind-ci} ); f() { g kind-b; }; f", None),
+            ("function g { function f { K ${1:-kind-ci}; }; }; g; f PROD",
+             "deny"),
+            ("g() { function f { K ${1:-kind-ci}; }; f $1; }; g PROD", "deny"),
+            ("g() { { K ${1:-kind-ci}; }; }; g PROD", "deny"),
         ])
 
     def test_a_redefinition_bash_may_not_keep_leaves_both_bodies(self):
@@ -2067,8 +2071,37 @@ class FunctionBodyTests(unittest.TestCase):
         ] + [(prod + x + " f PROD", "deny") for x in (
             "test -f y && " + safe + ";", "if test -f y; then " + safe + "; fi;",
             "(" + safe + ");", safe + " &", "f() ( true ) &",
-            safe + " | cat;", "g() { " + safe + "; };", "X=$(" + safe + ");")
-        ] + [("g() { " + prod + "}; " + safe + "; g; f PROD", "deny")])
+            safe + " | cat;", "true | " + safe + ";",
+            "true | function f { true; };", "g() { " + safe + "; };",
+            "g() { function f { true; }; };", "X=$(" + safe + ");")
+        ] + [("g() { " + prod + "}; " + safe + "; g; f PROD", "deny"),
+             (prod + "g() { test -f y || return; " + safe + "; }; g; f PROD",
+              "deny"),
+             (prod + "g() { " + safe + "; }; g; f PROD", None),
+             (prod + "g() { " + safe + "; }; test -f y && g; f PROD", "deny")])
+
+    def test_a_newline_does_not_end_the_list_a_definition_is_in(self):
+        prod = "f() { K ${1:-kind-ci}; }; "
+        self.check([(prod + op + d + "; f PROD", "deny")
+                    for op in ("test -f y && ", "true || ")
+                    for d in ("f()\n{ true; }", "f()\n( true )",
+                              "function f\n{ true; }", "f()  # why\n\n{ true; }")]
+                   + [(prod + "test -f y &&\nf() { true; }; f PROD", "deny"),
+                      ("C=PROD; test -f y &&\n  C=kind-ci; K $C", "deny"),
+                      ("C=PROD; true ||\n\n  C=kind-ci; K $C", "deny"),
+                      ("C=PROD; true |\n  C=kind-ci; K $C", "deny"),
+                      ("C=PROD; test -f y && echo function; C=kind-ci; K $C",
+                       None),
+                      ("C=kind-ci; true &&\n  true\nK $C", None)])
+
+    def test_a_first_definition_bash_may_skip_leaves_no_function(self):
+        call = "; C=PROD; f; K ${C:-kind-ci}"
+        body = "f() { X=$(cat y); C=kind-b; }"
+        self.check([(d + call, "deny") for d in (
+            "test -f y && " + body, "true || f()\n{ C=kind-b; }",
+            "if test -f y; then " + body + "; fi", body + " | cat",
+            "g() { " + body + "; }")]
+            + [(body + call, None), ("g() { " + body + "; }; g" + call, None)])
 
     def test_each_body_a_call_may_run_leaves_what_it_assigns(self):
         self.check([("f() { true; }; test -f y || f() { %s; }; C=kind-ci; "
@@ -5986,6 +6019,8 @@ class SpecialCaseTests(unittest.TestCase):
                  ["time", "-p", "-p", "kubectl"]),
                 (["function", "f", "{", "kubectl"], ["function", "f", "{"],
                  ["kubectl"]),
+                (["function", "g", "{", "function", "f", "{", "kubectl"],
+                 ["function", "g", "{", "function", "f", "{"], ["kubectl"]),
                 (["then", "C=x"], ["then"], ["C=x"])):
             with self.subTest(group=group):
                 self.assertEqual(guard.strip_keywords(group), (words, rest))

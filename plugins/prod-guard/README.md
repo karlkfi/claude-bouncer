@@ -224,7 +224,7 @@ A loop's body, between a `do` and a `done` that each start a command, is judged 
 A value that is still changing after that is unknown and prompts, and so does a loop that assigns a name more than eight loops deep.
 After a call, a name the function assigns holds the new value or an unknown one, and every value it held on the way where the body has a `return`.
 A body may be `{ …; }` or `( … )`, and what the second assigns ends with it.
-A definition bash may skip, or make in a shell that ends, leaves the earlier one standing, so a call is judged against both.
+A definition bash may skip, or make in a shell that ends, leaves the name as it was, an earlier function or none, so a call is judged both ways.
 A call to a name with more than eight such bodies asks.
 Judging every value has limits: 2,000 extra commands a command line, and 64 values a name, none longer than the command itself or 4,096 characters, whichever is more.
 Past them, a covered tool that reads such a variable asks, and so does a command whose first word is one.
