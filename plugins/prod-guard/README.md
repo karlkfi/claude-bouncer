@@ -223,6 +223,9 @@ The rest of that body, and a later `&&` in the same list, run only if the assign
 A loop's body, between a `do` and a `done` that each start a command, is judged again with the values it assigns, since a later pass runs an early command after a late assignment.
 A value that is still changing after that is unknown and prompts, and so does a loop that assigns a name more than eight loops deep.
 After a call, a name the function assigns holds the new value or an unknown one, and every value it held on the way where the body has a `return`.
+A body may be `{ …; }` or `( … )`, and what the second assigns ends with it.
+A definition bash may skip, or make in a shell that ends, leaves the name as it was, an earlier function or none, so a call is judged both ways.
+A call to a name with more than eight such bodies asks.
 Judging every value has limits: 2,000 extra commands a command line, and 64 values a name, none longer than the command itself or 4,096 characters, whichever is more.
 Past them, a covered tool that reads such a variable asks, and so does a command whose first word is one.
 A command line that runs more than 20,000 commands, counting each call and each `bash -c` or `eval` body, asks too.

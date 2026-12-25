@@ -626,17 +626,24 @@ def _hoist_substitutions(tokens, raw, spans, bodies, sentinels, depth, deep):
 
     Each body goes in inside `( … )`, since bash runs it in a subshell: what it
     assigns dies there, and `segment_layout` reads the parentheses as running
-    apart, so nothing after it sees the assignment (Q290)."""
+    apart, so nothing after it sees the assignment (Q290). A `{` ahead of the
+    command stays ahead of the body, which a function runs at each call
+    (Q523)."""
     if not sentinels:
         return tokens
     marker = re.compile('%s(.)%s*' % sentinels)
-    out, seg_start = [], 0
+    out, seg_start, first = [], 0, True
     for t in tokens:
         if _is_operator_token(t):
             out.append(t)
-            seg_start = len(out)
+            seg_start, first = len(out), True
             continue
         if sentinels[0] in t:
+            words = [str(w) for w in strip_keywords(out[seg_start:])[0]] \
+                if first else ()
+            first = False
+            if '{' in words:
+                seg_start += len(words) - words[::-1].index('{')
             for m in marker.finditer(t):
                 sub_tokens = _tokenize_body(
                     bodies[ord(m.group(1)) - _SUBST_BASE], depth, deep)
@@ -725,6 +732,17 @@ def _op_units(tok):
     return out
 
 
+def _goes_on(group, units):
+    """Whether bash allows nothing but a newline next, so that a `;` there is
+    one: after `&&`, `||` or a pipe, and between a function's name and its
+    body."""
+    if units:
+        return units[-1] in ('&&', '||', '|', '|&') \
+            or units == ['(', ')'] and not is_assignment(group[-1])
+    words, body = strip_keywords(group) if 'function' in group else ((), ())
+    return words[-2:-1] == ['function'] and not body
+
+
 def segment_layout(tokens):
     """One entry per segment `split_simple_commands` makes, in its order:
     (the segment, its reserved words, the command behind them, the blocks
@@ -739,20 +757,31 @@ def segment_layout(tokens):
     Each block is `('pop',)` or `('push', kind)`, in word order. A `{ …; }`
     pushes 'runs', an `if` or `case` 'maybe', a loop ('loop', its tokens up
     to `done`, or None where nothing closes it, which bash does not run), and
-    a function body ('fn', name, the tokens between its braces).
+    a function body ('fn', name, the tokens between its braces, whether the
+    definition runs apart). A function whose body is a `( … )` gives a change
+    `('def', …)` of the same shape, on the segment behind the `(`, and its
+    commands stay in a subshell here (Q523).
 
     Last, (the list operator ahead of the segment, the subshells opened after
     it): `'hoisted'` for the `;` a hoisted substitution body ends with, which
     bash never wrote (Q301), and `;;` for each of the operators that end a
     `case` arm."""
     segs, cur, ops, hoisted = [], [], [], set()
-    for t in tokens:
+    # Where each unit of a segment stands: a token, and an offset in it.
+    places = {}
+    for n, t in enumerate(tokens):
         if _is_operator_token(t):
             if cur:
                 segs.append([cur, []])
                 cur = []
             if segs:
-                segs[-1][1].extend(_op_units(str(t)))
+                offset = 0
+                for unit in _op_units(str(t)):
+                    if unit not in (';', ';;') or t is _HOISTED \
+                            or not _goes_on(*segs[-1]):
+                        places[len(segs) - 1, len(segs[-1][1])] = n, offset
+                        segs[-1][1].append(unit)
+                    offset += len(unit)
                 if t is _HOISTED:
                     hoisted.add(len(segs) - 1)
             else:
@@ -762,24 +791,25 @@ def segment_layout(tokens):
     if cur:
         segs.append([cur, []])
 
-    def list_op(j):
+    def list_op(j, after=0):
         """(the list operator ending the command at segment j, the segment it
-        follows): a redirect's target is a segment of its own, so step past."""
+        follows): a redirect's target is a segment of its own, so step past.
+        `after` is how many of that segment's operators to pass over."""
         while j < len(segs):
-            units = segs[j][1]
+            units, after = segs[j][1][after:], 0
             hit = next((u for u in units if u in _LIST_OPS or u == ')'), None)
             if hit is not None or not units:
                 return hit, j
             j += 1
         return None, j
 
-    def apart(first, last, opened=False):
+    def apart(first, last, opened=False, after=0):
         """Whether segments first..last run apart. `opened` says a block
         opening at `first` already does, so a `|` ahead is that block's."""
         before = segs[first - 1][1] if first else ops
         if not opened and any(u in _PIPE_OPS for u in before[-1:]):
             return True
-        op, k = list_op(last)
+        op, k = list_op(last, after)
         while op in ('&&', '||') and k + 1 < len(segs):
             op, k = list_op(k + 1)
         return op in _PIPE_OPS or op == '&'
@@ -788,7 +818,7 @@ def segment_layout(tokens):
     # Each open `(` is named by where it stands, so two sibling subshells at
     # one depth are told apart.
     stripped, opens, closes, nest = [], {}, {}, []
-    stack, case_parens = [], []
+    stack, case_parens, shut = [], [], {}
     parens = [(-1, k) for k, u in enumerate(ops) if u == '(']
     for i, (group, units) in enumerate(segs):
         words, body = strip_keywords(group)
@@ -817,7 +847,7 @@ def segment_layout(tokens):
                 # A `case` pattern's `)` opened nothing, so it closes nothing.
                 if parens and not (case_parens
                                    and len(parens) <= case_parens[-1]):
-                    parens.pop()
+                    shut[parens.pop()] = i, k
     # The first place each token object stands.
     index = {id(t): i for i, t in reversed(list(enumerate(tokens)))}
     span = {}
@@ -846,26 +876,51 @@ def segment_layout(tokens):
         return 'loop', None if end == len(tokens) \
             else tokens[index[id(word)]:end]
 
+    def header(j):
+        """How many of segment j's operators stand between the name of the
+        function it defines and the body, or None where it defines none."""
+        group, units = segs[j]
+        if units[:2] == ['(', ')']:
+            return 2
+        return 0 if stripped[j][0][-2:-1] == ['function'] else None
+
+    def defined(j):
+        """The change for a function that segment j names and a `( … )` is
+        the body of, if there is one."""
+        opened = j, header(j)
+        if opened not in shut:
+            return []
+        last, after = shut[opened]
+        (n, start), (m, end) = places[opened], places[last, after]
+        return [('def', str(segs[j][0][-1]),
+                 [str(tokens[n])[start:], *tokens[n + 1:m],
+                  str(tokens[m])[:end + 1]],
+                 apart(j, last, after=after + 1))]
+
     for i, (group, units) in enumerate(segs):
         words, body = stripped[i]
-        blocks = []
+        blocks = defined(i - 1) if i else []
         forks = [f for f in forks if i < f[0]]
         held = len(forks)
         # Closers come innermost first, and openers outermost first.
         ends = list(span.get(i, []))
-        # The first `{` after the name opens a function's body, and one
-        # behind it a group inside that.
-        named = len(words) - words[::-1].index('function') \
-            if 'function' in words else 0
-        opener = words.index('{', named) if '{' in words[named:] else None
         for k, w in enumerate(words):
             if w in BLOCK_CLOSERS or w == '}':
                 blocks.append(('pop',))
             elif w in BLOCK_OPENERS or w == '{':
                 last = ends.pop() if ends else len(segs) - 1
-                if k == opener and function_defined(tokens, group, words):
-                    kind = ('fn', function_defined(tokens, group, words),
-                            tokens[index[id(w)] + 1:closed_at(i, last)])
+                # A `{` straight after the name opens a function's body, and
+                # any other a group.
+                name, start = None, i
+                if w == '{' and words[max(k - 2, 0):k - 1] == ['function']:
+                    name = words[k - 1]
+                elif w == '{' and k == 0 < i \
+                        and header(i - 1) == len(segs[i - 1][1]):
+                    name, start = segs[i - 1][0][-1], i - 1
+                if name:
+                    kind = ('fn', str(name),
+                            tokens[index[id(w)] + 1:closed_at(i, last)],
+                            apart(start, last))
                 else:
                     kind = 'runs' if w == '{' else 'maybe'
                     if w in LOOP_OPENERS:
@@ -890,6 +945,9 @@ def segment_layout(tokens):
             lead = ';;'
         up = 0 if at is None else before[at + 1:].count('(')
         up += len(forks) - held
+        if units[:2] == ['(', ')'] and len(body) == 1 \
+                and not is_assignment(body[0]):
+            body = []   # the name of a function being defined, not a call
         subshells = list(nest[i])
         for n, (_, depth, start) in enumerate(forks):
             subshells.insert(depth + n, ('block', start, n))
@@ -930,7 +988,7 @@ def _assign(values, defining, frames, functions, *scopes):
     where `frames` is None, they reach nothing; elsewhere the names take their
     values, and an open frame keeps the old ones beside them."""
     if defining is not None:
-        functions.setdefault(defining, set()).update(values)
+        functions[defining] = functions.get(defining, set()) | set(values)
     elif frames is not None:
         for scope in scopes:
             for name, value in values.items():
@@ -1079,7 +1137,7 @@ def _unset(names, defining, frames, functions, *scopes):
     """`_assign` for names set to a value the guard cannot read: forgotten
     wherever the command may run, and at each call inside a function body."""
     if defining is not None:
-        functions.setdefault(defining, set()).update(names)
+        functions[defining] = functions.get(defining, set()) | set(names)
     elif frames is not None:
         _forget(names, frames, *scopes)
 
@@ -1119,7 +1177,7 @@ def _referred(args):
 
 
 # What bash may turn into other words, or into none, outside quotes.
-_REWORDED_RE = re.compile(r'[$`*?[]|\{.*(?:,|\.\.)')
+_REWORDED_RE = re.compile(r'[$`*?[]|\{[^{\n]*(?:,|\.\.)')
 _ANY_ARGUMENTS_RE = re.compile(r'\$@|\$\{@|\[@\]')
 
 
@@ -1235,8 +1293,9 @@ def strip_keywords(group):
     keyword running `-p`, but under `--posix` and in dash `time` before an
     option is `/usr/bin/time`, which runs `cmd`."""
     body = strip_sh_keywords(group)
-    if len(body) < len(group) and group[len(group) - len(body) - 1] == 'function' \
-            and body:
+    # A body may open with another definition, `function g { function f {`.
+    while body and len(body) < len(group) \
+            and group[-len(body) - 1] == 'function':
         body = strip_sh_keywords(body[1:])
     cut = len(group) - len(body)
     if body and str(body[0]).startswith('-'):
@@ -1246,20 +1305,6 @@ def strip_keywords(group):
         if j and group[j - 1] == 'time' and is_reserved_word(group[j - 1]):
             cut = j - 1
     return group[:cut], group[cut:]
-
-
-def function_defined(tokens, group, words):
-    """The name a segment's `{` opens the body of, or None. `NAME()` reaches
-    here as the segment before, with `()` as one operator token between, and
-    `function NAME` as reserved words of this one."""
-    if 'function' in words:
-        rest = group[len(words) - words[::-1].index('function'):]
-        return str(rest[0]) if rest else None
-    at = next((i for i, t in enumerate(tokens) if t is group[0]), None)
-    if at is not None and at >= 2 and tokens[at - 1] == '()' \
-            and _is_operator_token(tokens[at - 1]):
-        return str(tokens[at - 2])
-    return None
 
 
 def extract_env_prefix(argv, base_env=None, limit=None):
@@ -1722,6 +1767,21 @@ _READINGS_BUDGET = 2000
 # Commands judged in all, past which a nested body is not read and asks. Calls
 # inside calls multiply, and the hook's timeout lets a command run unjudged.
 _WORK_MAX = 20000
+# Bodies a function may have where bash settles which one it kept. A call to
+# one with more reads the last of them and asks.
+_BODIES_MAX = 8
+
+
+def _bodies(held):
+    """`held` without repeats, and no longer than a call needs to ask. An empty
+    body, which bash does not allow, stands for a name that may be no function
+    when it is called."""
+    kept = []
+    for b in held:
+        if b not in kept:
+            kept.append(b)
+    return [b for b in kept if not b] \
+        + [b for b in kept if b][-_BODIES_MAX - 1:]
 
 # How many seconds after the hook starts `judge` stops reading `${NAME:-x}`
 # values. One scan can overrun it by about as long as the first pass took, and
@@ -4303,9 +4363,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     if depth and work[0] > _WORK_MAX:
         return [ask_unbounded()], override, session_reason
     size = 0
+    if raw is not None:
+        size = len(raw) // 256 + raw.count('$') // 16
     if tokens is None:
         tokens = tokenize(raw)
-        size = len(raw) // 256 + raw.count('$') // 16
     if tokens is None:
         return findings, override, session_reason  # unparseable: fail-open
     if getattr(tokens, 'too_deep', False):
@@ -4353,8 +4414,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     # assignment there reaches the rest of that subshell and nothing past its
     # end (Q323).
     # `known` carries the caller's functions into a body it judges (Q299).
-    functions, bodies = ({k: set(v) for k, v in known[0].items()},
-                         dict(known[1])) if known else ({}, {})
+    functions, bodies = map(dict, known or ({}, {}))
     # A frame is a stretch bash may not run: the and-or list after `&&` or
     # `||`, or the body of an `if`, `case` or loop. It holds what each name
     # assigned in it was before. Inside the list a later `&&` runs only where
@@ -4379,6 +4439,17 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         frames.append({'sub': (), 'blocks': 0, 'kind': 'call', 'leaves': True,
                        'scopes': (shell_env, exported), 'held': ({}, {}),
                        'snap': ({}, {})})
+
+    def certain(seg_apart, subshells):
+        """Whether bash surely runs a command here, in this shell."""
+        return not seg_apart and not subshells and not frames \
+            and all(b == 'runs' for b in blocks)
+
+    def define(name, body, seg_apart, subshells):
+        """Record a function's body. One bash may not define, or may define
+        in a shell that ends, stands beside what the name had (Q523)."""
+        had = [] if certain(seg_apart, subshells) else bodies.get(name, [[]])
+        bodies[name] = _bodies(had + [body])
 
     def merge(frame):
         """Give each name assigned in `frame` every reading it may hold."""
@@ -4473,6 +4544,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             keep += 1
         while len(outer) > keep:
             shell_env, exported, functions = outer.pop()
+        for change in [c for c in changes if c[0] == 'def']:
+            functions.setdefault(change[1], set())
+            define(*change[1:], subshells[:-1])
         # A block that runs apart may open at the head of the function body
         # this segment opens, and the function is defined outside it.
         around = [functions]
@@ -4483,7 +4557,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 around = []
             outer.append((shell_env, exported, functions))
             shell_env, exported = dict(shell_env), dict(exported)
-            functions = {k: set(v) for k, v in functions.items()}
+            functions = dict(functions)
         inside = subshells
         if lead in ('&&', '||') and not (here and here[-1] in frames):
             scopes = (shell_env, exported) if level == len(outer) \
@@ -4493,6 +4567,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                            'held': ({}, {}),
                            'snap': tuple(dict(x) for x in scopes)})
         for change in changes:
+            if change[0] == 'def':
+                continue
             if change[0] == 'pop':
                 if blocks:
                     blocks.pop()
@@ -4500,12 +4576,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                           if f['blocks'] > len(blocks)]:
                     settle(f)
                 continue
-            blocks.append(change[1])
             if change[1][0] == 'fn':
                 for known_here in (*around, functions):
                     known_here.setdefault(change[1][1], set())
-                bodies[change[1][1]] = change[1][2]
-            elif change[1] != 'runs':
+                define(*change[1][1:], subshells)
+            blocks.append(change[1])
+            if change[1][0] != 'fn' and change[1] != 'runs':
                 kind, again = ('maybe', None) if change[1] == 'maybe' \
                     else change[1]
                 frames.append({'sub': subshells, 'blocks': len(blocks),
@@ -4912,37 +4988,51 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # The body runs here, with the values in scope at the call and
             # the call's own prefix, so it is judged again against them
             # (Q299).
-            left = {}
             if _operators:
                 # The `2` of a `2>` is not an argument.
                 words = lexed[1:-1] if argv[-1].isdigit() \
                     and getattr(group[-1], 'glued', False) else lexed[1:]
                 same_shell = _with_arguments(
                     _arguments(words, words_env, ifs), same_shell, limit)
-            sub_f, sub_o, sub_s = evaluate_command_string(
-                None, ctx, depth + 1, child_env, same_shell, left,
-                tokens=bodies[tool], known=(functions, bodies),
-                early=any('return' in t for t in bodies[tool]))
-            findings += sub_f
-            override = override or sub_o
-            session_reason = session_reason if session_reason is not None else sub_s
+            lefts = []
+            if sum(map(bool, bodies[tool])) > _BODIES_MAX:
+                findings.append(ask_unbounded())
+            for body in bodies[tool]:
+                lefts.append({})
+                sub_f, sub_o, sub_s = evaluate_command_string(
+                    ' '.join(body), ctx, depth + 1, child_env, same_shell,
+                    lefts[-1], tokens=body, known=(functions, bodies),
+                    early=any('return' in t for t in body))
+                findings += sub_f
+                override = override or sub_o
+                session_reason = session_reason \
+                    if session_reason is not None else sub_s
+            sure = len(lefts) == 1 and certain(seg_apart, subshells)
+            for left in lefts:
+                for name, held in left.get('bodies', {}).items():
+                    had = bodies.get(name, [[]])
+                    if held is not had:
+                        bodies[name] = held if sure else _bodies(had + held)
             # And what it assigns stays assigned beside unknown, unless the
             # call itself runs apart, where it reaches nothing (Q444).
             if defining is None and live is not None:
-                for scope, start, end in (
-                        (shell_env, same_shell, left.get('shell', {})),
-                        (exported, child_env, left.get('exported', {}))):
+                for scope, start, key in ((shell_env, same_shell, 'shell'),
+                                          (exported, child_env, 'exported')):
                     names = functions[tool] | {
-                        k for k, v in end.items() if start.get(k) is not v}
+                        k for left in lefts
+                        for k, v in left.get(key, {}).items()
+                        if start.get(k) is not v}
                     names = {k for k in names if not _is_argument(k)}
                     _forget(names, live, scope)
                     for k in names:
-                        before, sure = left.get('local', {}).get(
-                            k, ((), False))
-                        seen = {None, *before}
-                        known_as = None if sure else end.get(k)
-                        if known_as is None:
-                            known_as = min(seen - {None}, default=None)
+                        seen = {None}
+                        for left in lefts:
+                            before, sure = left.get('local', {}).get(
+                                k, ((), False))
+                            seen.update(before)
+                            if not sure:
+                                seen |= _choices(left.get(key, {}).get(k))
+                        known_as = min(seen - {None}, default=None)
                         _put(live, scope, k, known_as if known_as is None
                              else Readings.of(known_as, seen))
         elif EVERY_NAME in functions:
@@ -4995,7 +5085,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     if outer:
         shell_env, exported, functions = outer[0]
     if out is not None:
-        out.update(shell=shell_env, exported=exported, local=local)
+        out.update(shell=shell_env, exported=exported, local=local,
+                   bodies=bodies)
     return findings, override, session_reason
 
 
