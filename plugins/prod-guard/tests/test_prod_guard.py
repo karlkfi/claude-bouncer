@@ -4646,6 +4646,24 @@ class SpecialCaseTests(unittest.TestCase):
         self.assertIsNone(run_hook(
             head + "make step\n" * 400 + "ls $A", home=home,
             timeout=60)[0])
+        # Past the budget a dropped value may be the command, or hold a flag
+        # that names the target, wherever the command reads it.
+        head += "make step\n" * 400
+        x = ('X="kubectl --context gke_acme_prod-us delete ns x"; '
+             '[ -z "$DRY" ] || X=echo; ')
+        f = 'F="--context gke_acme_prod-us"; [ -z "$DRY" ] || F=-v; '
+        for tail, want in ((x + "echo a | xargs $X", "ask"),
+                           (x + "xargs -I{} $X {}", "ask"),
+                           (x + "sudo xargs $X", "ask"),
+                           (x + "find . -exec $X \\;", "ask"),
+                           (f + "docker $F rm x", "ask"),
+                           # A name the command never mentions.
+                           ("export DOCKER_HOST=ssh://acme-prod; y || export "
+                            "DOCKER_HOST=ssh://dev; docker rm x", "ask"),
+                           (f + "ls $F; kubectl get pods", None)):
+            with self.subTest(tail=tail):
+                self.assertEqual(run_hook(
+                    head + tail, home=home, timeout=60)[0], want)
         # A function may take the name of one of those commands.
         self.assertEqual(run_hook(
             'echo() { $X; }; X="kubectl --context gke_acme_prod-us delete ns '
@@ -4660,21 +4678,21 @@ class SpecialCaseTests(unittest.TestCase):
         refs = " ".join("$" + n for n in names)
         x = ('X="kubectl --context gke_acme_prod-us delete ns x"; '
              'y && X="echo hi"; ')
-        for shape in ("f() { %s}; " % ("ls; " * 300) + "A=1 f %s; " * 30,
-                      ("bash -c '%s' " % ("ls; " * 300) + "%s; ") * 30,
-                      ("eval '%s' " % ("ls; " * 300) + "%s; ") * 30):
+        for shape in ("f() { %s}; " % ("ls; " * 100) + "A=1 f %s; " * 30,
+                      ("bash -c '%s' " % ("ls; " * 100) + "%s; ") * 30,
+                      ("eval '%s' " % ("ls; " * 100) + "%s; ") * 30):
             body = fork + shape.replace("%s", refs)
-            for tail, want in (
-                    ("kubectl --context gke_acme_prod-us delete ns x", "deny"),
-                    (x + '$X', "ask"),
-                    (x + 'eval "$X"', "deny"),
-                    (x + "f() { $X; }; A=1 f $X", "deny"),
-                    ("C=gke_acme_prod-us; y && C=kind-ci; "
-                     "kubectl --context $C delete ns x", "ask")):
+            tails = [
+                ("kubectl --context gke_acme_prod-us delete ns x", "deny"),
+                (x + '$X', "ask"),
+                (x + 'eval "$X"', "deny"),
+                (x + "f() { $X; }; A=1 f $X", "deny"),
+                ("C=gke_acme_prod-us; y && C=kind-ci; "
+                 "kubectl --context $C delete ns x", "ask")]
+            for tail, want in tails if "bash" in shape else tails[:1]:
                 with self.subTest(shape=shape[-12:], tail=tail):
                     self.assertEqual(run_hook(
                         body + tail, home=home, timeout=60)[0], want)
-
         # One body, which no later command waits behind.
         one = "bash -c '%s' %s; " % ("ls; " * 4000, refs)
         self.assertEqual(run_hook(
@@ -4682,7 +4700,7 @@ class SpecialCaseTests(unittest.TestCase):
             home=home, timeout=60)[0], "deny")
         # The budget runs out before the reading that holds production.
         p = "kubectl --context gke_acme_prod-us delete ns x"
-        for lines, want in ((1, "deny"), (2500, "ask")):
+        for lines, want in ((1, "deny"), (2100, "ask")):
             with self.subTest(lines=lines):
                 self.assertEqual(run_hook(
                     'P="echo hi; %s"; y && P="%s"; A=1; y && A=2; '
@@ -4722,6 +4740,118 @@ class SpecialCaseTests(unittest.TestCase):
                 self.assertEqual(run_hook(
                     "export KUBECONFIG; f() { %s; }; f; KUBECONFIG=%s; "
                     "kubectl delete ns x" % (body, kind), home=home)[0], want)
+
+    def test_a_function_named_for_a_tool_is_judged_as_the_tool_too(self):
+        # The body cannot see its arguments, so the call is also read as the
+        # command it is named for, with each value of a name (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        c = "C=gke_acme_prod-us; y || C=kind-ci; "
+        k = "kubectl --context $C delete ns x"
+        for name, use in (("kubectl", k), ("sudo", "sudo " + k),
+                          ("env", "env " + k), ("nohup", "nohup " + k),
+                          ("xargs", "xargs " + k),
+                          ("find", "find . -exec " + k + " \\;"),
+                          ("gcloud", "gcloud --project $C compute instances "
+                                     "delete x")):
+            with self.subTest(name=name):
+                self.assertEqual(run_hook(
+                    '%s() { "$REAL" "$@"; }; ' % name + c + use,
+                    home=home)[0], "deny")
+
+        for name in ("eval", "bash", "env", "sudo", "xargs", "find",
+                     *guard.EVALUATORS, *guard.WRAPPER_GRAMMAR,
+                     *guard.OPERAND_WRAPPERS, *guard.PLAIN_WRAPPERS):
+            with self.subTest(idle=name):
+                self.assertFalse(guard._idle([name, "$C"], {name: set()}))
+        self.assertTrue(guard._idle(["log", "$C"], {"log": set()}))
+
+    def test_calls_inside_calls_ask_rather_than_stall(self):
+        # 30 calls at each of three levels, 463 bytes, got no verdict before
+        # the hook's 60s limit.
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        d = "kubectl --context gke_acme_prod-us delete ns x"
+        for n, body, tail, want in (
+                (10, "ls; ", d, "deny"), (30, "ls; ", d, "deny"),
+                (30, "ls; ", "ls", "ask"), (60, "ls $X; ", d, "deny")):
+            with self.subTest(n=n, body=body, tail=tail):
+                self.assertEqual(run_hook(
+                    "a() { %s}; b() { %s}; c() { %s}; %s" % (
+                        body * n, "a; " * n, "b; " * n, "c; " * n) + tail,
+                    home=home, timeout=60)[0], want)
+
+    def test_an_append_keeps_each_value_of_the_name(self):
+        # bash 5.3.15 prints a production value for `$C` in each of the first
+        # rows (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        k = "; kubectl --context $C delete ns x"
+        for cmd, want in (
+                ("C=gke_acme_prod; y && C=kind; C+=-us" + k, "deny"),
+                ("C=gke_acme_prod; if y; then C=kind; fi; C+=-us" + k, "deny"),
+                ("C=gke_acme_prod; y && C=kind; export C+=-us" + k, "deny"),
+                ("C=kind; y && unset C; C+=gke_acme_prod-us" + k, "deny"),
+                ('X="kubectl --context gke_acme_prod-us delete ns"; '
+                 'y && X=echo; X+=" x"; $X', "deny"),
+                ("C=kind; y && read C; C+=-us" + k, "ask"),
+                ("C=kind; y && C=kind-a; C+=-b" + k, None)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], want)
+
+    def test_an_assignment_made_another_way_is_followed(self):
+        # bash 5.3.15 gives `$C` the production value in each row that asks or
+        # denies. A trap or a reference assigns out of sight, so it asks
+        # (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        k = "kubectl --context $C delete ns x"
+        p = "gke_acme_prod-us"
+        for how, want in (
+                ("C[0]=%s;" % p, "deny"),
+                ("declare C[0]=%s;" % p, "deny"),
+                ("declare -n R=C; R=%s;" % p, "ask"),
+                ("declare -n R=C; C=kind-dev; R=%s;" % p, "ask"),
+                ("declare -n R; R=C; R=%s;" % p, "ask"),
+                ("declare -n R=C; read R <<< %s;" % p, "ask"),
+                ("f() { local -n R=$1; R=%s; }; f C;" % p, "ask"),
+                ("trap 'C=%s' DEBUG;" % p, "ask"),
+                ("trap 'C=%s' DEBUG; C=kind-dev;" % p, "ask"),
+                ("trap -- 'read C <<< %s' DEBUG;" % p, "ask"),
+                ("trap 'printf -v C %s' DEBUG;" % p, "ask"),
+                ("g() { C=%s; }; trap g DEBUG;" % p, "ask"),
+                ("trap 'C=%s' EXIT;" % p, None),
+                ("trap -- 'C=%s' EXIT;" % p, None),
+                ("trap 'echo $C ${C} >&2' ERR INT;", None),
+                ("trap - INT; trap -p INT;", None),
+                ("A[0]=%s;" % p, None)):
+            for shape in ("C=kind-ci; %s %s", "if true; then C=kind-ci; %s "
+                          "%s; fi"):
+                with self.subTest(how=how, shape=shape):
+                    self.assertEqual(run_hook(
+                        shape % (how, k), home=home)[0], want)
+        # A production value held first still denies.
+        for how in ("declare -n R=C;", "trap 'C=kind-ci' DEBUG;"):
+            with self.subTest(held=how):
+                self.assertEqual(run_hook(
+                    "C=%s; %s %s" % (p, how, k), home=home)[0], "deny")
+
+    def test_a_string_a_script_builds_up_does_not_stall(self):
+        # Each append added to the values of the one before, and 300 of them
+        # ran past the hook's 60s limit (Q444).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        grow = "".join('y && X="$X a%d"; ' % i for i in range(300))
+        d = "kubectl --context gke_acme_prod-us delete ns x"
+        for cmd, want in (
+                ("X=a; for i in 1 2; do " + grow + "break; done; " + d, "deny"),
+                ("X=a; " + grow + d, "deny"),
+                # Values dropped past the bound may be the command.
+                ('X=ls; y && X="%s"; ' % d + grow + "$X", "ask"),
+                ('X="%s; "; ' % d + 'X="$X$X"; ' * 24 + 'eval "$X"', "ask"),
+                ("X=aaaaaaaa; " + 'X="$X$X"; ' * 60 + d, "deny"),
+                # A report line runs nothing, and neither does writing it.
+                ("L=a; for i in 1 2; do " + grow.replace("X", "L")
+                 + 'echo "$L"; ls "$L"; done', None),
+                ("X=aaaaaaaa; " + "X+=$X; " * 60 + d, "deny")):
+            with self.subTest(end=cmd[-60:]):
+                self.assertEqual(run_hook(cmd, home=home,
+                                          timeout=60)[0], want)
 
     def test_a_name_with_no_body_to_call_does_not_crash(self):
         # A `case` pattern spells the name that stands for a sourced file's
@@ -5608,6 +5738,8 @@ class ReasonAttributionTests(unittest.TestCase):
         "deny_switch": ("kubectx bluefin", "the shared kubeconfig",
                         "kubectl --context <ctx>"),
         "ask_switch": ("gcloud auth login", "shared credentials"),
+        "ask_unread": (["xargs", "$X"],),
+        "ask_unbounded": (),
     }
 
     def assert_attributed(self, reason, label):

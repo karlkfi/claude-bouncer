@@ -82,7 +82,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from bouncer_parse import (                                    # noqa: E402
     ASSIGN_APPEND, ASSIGN_SUBSCRIPT, ASSIGNMENT_RE, MAX_SUBST_DEPTH, PUNCT_CHARS,
     QuotedStr,
-    QuoteTrackingLexer, command_substitutions, is_assignment, is_reserved_word,
+    QuoteTrackingLexer, assignment_end, command_substitutions, is_assignment,
+    is_reserved_word,
     newlines_to_semicolons, split_assignment, strip_comments,
     strip_heredoc_bodies, strip_sh_keywords,
 )
@@ -914,7 +915,11 @@ def _assign_var(values, export, defining, frames, functions, shell_env,
     """`_assign` for variables. bash exports a name, not a value, so the
     exported scope takes the value too wherever the name carries the export
     attribute (Q387). `export` is True where the command sets the attribute,
-    False where it clears it, and None where it leaves it as it was."""
+    False where it clears it, and None where it leaves it as it was. A name
+    `_loosen` marked may hold another value by the next command."""
+    values = {n: Readings.of(v, {None}) if _loose(n) in shell_env
+              or _loose(EVERY_NAME) in shell_env else v
+              for n, v in values.items()}
     _assign(values, defining, frames, functions, shell_env)
     if defining is not None or frames is None:
         return
@@ -938,6 +943,10 @@ ALLEXPORT = '-a'
 
 def _mark(name):
     return '-x' + name
+
+
+def _loose(name):
+    return '-l' + name
 
 
 def _exported(name, shell_env, exported):
@@ -1019,6 +1028,44 @@ def _unset(names, defining, frames, functions, *scopes):
         _forget(names, frames, *scopes)
 
 
+def _loosen(names, defining, frames, functions, shell_env, exported):
+    """Mark names that a trap or a `declare -n` reference can assign out of
+    sight: each value they take from here on stays beside an unknown one."""
+    _assign({_loose(n): '1' for n in names}, defining, frames, functions,
+            shell_env)
+    if EVERY_NAME in names:
+        _unset({EVERY_NAME}, defining, frames, functions, shell_env, exported)
+    _assign_var({n: shell_env[n] for n in names if n in shell_env}, None,
+                defining, frames, functions, shell_env, exported)
+
+
+def _referred(args):
+    """The names the operands of `declare -n` refer to."""
+    names = set()
+    for arg in args:
+        for a in _choices(arg) if not arg.startswith('-') else ():
+            m = _NAME_RE.match(split_assignment(a)[2]) \
+                if a and ASSIGNMENT_RE.match(a) else None
+            names.add(m.group() if m else EVERY_NAME)
+    return names
+
+
+def _trap_names(args, functions):
+    """The names a `trap` body may assign while later commands run. Any bare
+    word in it may be one, and a function it calls assigns its own."""
+    args = [a for a in args if a != '--']
+    if not {a.upper() for a in args[1:]} - {'EXIT', '0'} \
+            or args[0].startswith('-'):
+        return set()
+    names = set()
+    for body in filter(None, _choices(args[0])):
+        if body.startswith(('$', '. ', 'source ')):
+            names.add(EVERY_NAME)
+        for word in _BARE_WORD_RE.findall(body):
+            names |= {word, *functions.get(word, ())}
+    return names
+
+
 def strip_keywords(group):
     """(reserved words, the simple command behind them) for one segment.
 
@@ -1060,7 +1107,7 @@ def function_defined(tokens, group, words):
     return None
 
 
-def extract_env_prefix(argv, base_env=None):
+def extract_env_prefix(argv, base_env=None, limit=None):
     """Peel leading NAME=VALUE assignments off a simple command. Returns
     (env_dict, remaining_argv). The assignments matter twice over: they can
     pin a target (AWS_PROFILE=dev, TF_WORKSPACE=prod) and they can carry the
@@ -1075,6 +1122,8 @@ def extract_env_prefix(argv, base_env=None):
     base_env = base_env or {}
     env = {}
     i = 0
+    if limit is None:
+        limit = max(_VALUE_MAX, sum(map(len, argv)))
     while i < len(argv) and is_assignment(argv[i]):
         name, form, value = split_assignment(argv[i])
         if form == ASSIGN_SUBSCRIPT:
@@ -1098,11 +1147,11 @@ def extract_env_prefix(argv, base_env=None):
                 prior = base_env.get(name, '')
             word = expand_word(argv[i], {**base_env, **env},
                                len(argv[i]) - len(value))
-            env[name] = Readings.of(prior + word, {
-                prior + o for o in getattr(word, 'others', ())})
+            env[name] = _appended(prior, word)
         else:
             env[name] = expand_word(argv[i], {**base_env, **env},
                                     len(argv[i]) - len(value))
+        env[name] = _bounded(env[name], limit)
         i += 1
     return env, argv[i:]
 
@@ -1281,6 +1330,11 @@ EVERY_NAME = '*'
 _NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
+# A word that is not itself an expansion.
+_BARE_WORD_RE = re.compile(
+    r'(?<![A-Za-z0-9_$])(?<!\$\{)[A-Za-z_][A-Za-z0-9_]*')
+
+
 def reassigned_names(tool, args):
     """The names `tool` may set or unset, read off its options and operands
     the way the builtin parses them. Over-reading is the safe direction: a
@@ -1330,6 +1384,9 @@ class Readings(str):
         choices.discard(str(value))
         if not choices:
             return str(value)
+        if len(choices) > _SINGLES_MAX:
+            choices = {None, _DROPPED, *sorted(
+                choices - {None}, key=lambda v: (len(v), v))[:_SINGLES_MAX]}
         r = cls(value)
         r.others = frozenset(choices)
         return r
@@ -1341,26 +1398,81 @@ def _choices(value):
     return {str(value)} | set(getattr(value, 'others', ()))
 
 
+def _appended(prior, value):
+    """What `NAME+=value` leaves, for each reading of the two. An unset name
+    gives `value` alone, and an unknown value leaves the name unknown."""
+    return Readings.of(prior + value, {
+        None if v is None else (p or '') + v
+        for p in _choices(prior) for v in _choices(value)})
+
+
 # Combinations of readings past this many are not judged. Each name is then
 # read on its own, up to `_SINGLES_MAX` values in all.
 _READINGS_MAX = 8
 _SINGLES_MAX = 64
+# A script that builds up a string in a name gives it another reading at each
+# append, and a longer one. So a name holds at most `_SINGLES_MAX`, and none
+# longer than the command itself or `_VALUE_MAX`. What is over either is
+# dropped, and this stands in for it: text no word can hold, so the name reads
+# as unknown, and the command that reads it asks (Q444).
+_VALUE_MAX = 4096
+_DROPPED = '$\0'
+
+
+def _bounded(value, limit):
+    if all(v is None or len(v) <= limit for v in _choices(value)):
+        return value
+    cut = [v if v is None or len(v) <= limit else _DROPPED
+           for v in (str(value), *_choices(value))]
+    return Readings.of(cut[0], cut)
+
+
+def _drops(value):
+    return any(_DROPPED in v for v in _choices(value) if v)
+
+
 # Commands judged under another reading, for one hook run, each command of a
 # body they run counted. They multiply at each call and `eval` inside another,
 # so those draw on a budget apart from the outermost commands'.
 _READINGS_BUDGET = 2000
+# Commands judged in all, past which a nested body is not read and asks. Calls
+# inside calls multiply, and the hook's timeout lets a command run unjudged.
+_WORK_MAX = 20000
 
 # Commands that do the same, as far as the guard judges, whatever a variable
 # holds. A script is mostly these, so they leave the budget alone. So does a
-# call, whose body is judged with every reading of each name.
+# call, whose body is judged with every reading of each name, unless the
+# function takes the name of a command that is judged beside it.
 _IDLE = ASSIGN_BUILTINS | frozenset(REASSIGN_BUILTINS) | frozenset({
     'echo', ':', 'true', 'false', 'test', '[', '[[', 'for', 'select', 'cd',
     'sleep', 'return', 'exit', 'break', 'continue', 'shift', 'wait'})
 
 
+class _Watched(dict):
+    """An environment that records the names looked up in it."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        self.read = set()
+
+    def __contains__(self, name):
+        self.read.add(name)
+        return super().__contains__(name)
+
+    def __getitem__(self, name):
+        self.read.add(name)
+        return super().__getitem__(name)
+
+    def get(self, name, default=None):
+        self.read.add(name)
+        return super().get(name, default)
+
+
 def _idle(group, functions):
-    return all(map(is_assignment, group)) or group[0] in functions \
-        or group[0] in _IDLE
+    return all(map(is_assignment, group)) or group[0] in _IDLE or (
+        group[0] in functions and group[0] not in {
+            'eval', 'env', 'sudo', 'xargs', 'find', *SHELL_NAMES, *EVALUATORS,
+            *WRAPPER_GRAMMAR, *OPERAND_WRAPPERS, *PLAIN_WRAPPERS})
 
 
 # A nest of loops deeper than this is not judged again with the values it
@@ -1372,8 +1484,8 @@ def _alternatives(env, names):
     """Each copy of `env` that picks another reading for one or more of
     `names`, every value flattened to a plain str, or None when there are too
     many to judge."""
-    per = [sorted(_choices(env[n]), key=lambda v: (v is None, v or ''))
-           for n in names]
+    per = [sorted({None if v == _DROPPED else v for v in _choices(env[n])},
+                  key=lambda v: (v is None, v or '')) for n in names]
     # Counted before any are built: they double with each name of two readings.
     if math.prod(map(len, per)) > _READINGS_MAX + 1:
         return None
@@ -1400,7 +1512,7 @@ def _singles(env, names, read, limit=_SINGLES_MAX):
     Returns the copies, and whether any were left out."""
     base = {k: str(v) for k, v in env.items() if k not in names}
     single = [(n, v) for n in dict.fromkeys(read) if n in names
-              for v in sorted(_choices(env[n]) - {None})]
+              for v in sorted(_choices(env[n]) - {None, _DROPPED})]
     return [base] + [{**base, n: v} for n, v in single[:limit]], \
         len(single) > limit
 
@@ -3828,6 +3940,18 @@ def _runs_in_one_shell(raw):
     return not any(c in rest for c in '()`<|&')
 
 
+def ask_unbounded():
+    return (ASK, 'prod-guard: this command nests more calls and bodies than '
+            'the guard reads, so what it runs may be unknown. Confirm it is '
+            'safe.', None)
+
+
+def ask_unread(group):
+    return (ASK, 'prod-guard: `%s` reads a variable that may hold more values '
+            'than the guard judges, so what it runs may be unknown. Confirm it '
+            'is safe.' % ' '.join(group)[:80].replace(_DROPPED, '$…'), None)
+
+
 def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                             out=None, tokens=None, known=None, reading=None,
                             early=False):
@@ -3849,8 +3973,13 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     session_reason = None
     if depth > 3:
         return findings, override, session_reason
+    work = ctx.setdefault('work', [0])
+    if depth and work[0] > _WORK_MAX:
+        return [ask_unbounded()], override, session_reason
+    size = 0
     if tokens is None:
         tokens = tokenize(raw)
+        size = len(raw)
     if tokens is None:
         return findings, override, session_reason  # unparseable: fail-open
     if getattr(tokens, 'too_deep', False):
@@ -3910,7 +4039,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
     # again after the function, and whether the declaration certainly ran.
     local = {}
     budget = ctx.setdefault('budget', [_READINGS_BUDGET] * 2)
-    work = ctx.setdefault('work', [0])
+    # A body costs by its length too, as reading it does.
+    work[0] += size // 256
+    limit = max(_VALUE_MAX, len(ctx.get('command') or ''))
     leaves = _leaves(tokens)
     if 'left_dollar' not in ctx:
         ctx['left_dollar'] = bool(
@@ -4053,6 +4184,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         if not group:
             continue
         work[0] += 1
+        if depth and work[0] > _WORK_MAX:
+            return findings + [ask_unbounded()], override, session_reason
         # Only the names this segment can read: the exported ones and those
         # its words reference. The rest wait for a segment that reads them,
         # so they do not count toward the cap (Q377).
@@ -4066,21 +4199,27 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                 '$' in ifs or '`' in ifs):
             shell_env['IFS'] = Readings.of(ifs, {None})
         read.add('IFS')
-        forked = sorted(n for n in (set(shell_env) | set(exported)) & read
-                        if isinstance(shell_env.get(n, exported.get(n)), Readings))
-        unread = False
-        if forked and not _idle(group, functions):
+        held = {n: shell_env.get(n, exported.get(n))
+                for n in (set(shell_env) | set(exported)) & read}
+        forked = sorted(n for n, v in held.items()
+                        if isinstance(v, Readings) or _DROPPED in v)
+        # Names with a value this command is not judged with.
+        unread = {n for n in forked if _drops(held[n])}
+        idle = _idle(group, functions)
+        if forked and not idle:
             # Judge the command once more under each other reading (Q301).
             view = {**exported, **shell_env}
             alts = _alternatives(view, forked)
             if alts is None or budget[depth > 0] < len(alts):
-                alts, unread = _singles(
+                alts, cut = _singles(
                     view, forked, [*named, 'IFS'],
                     max(0, min(_SINGLES_MAX, budget[depth > 0])))
+                # A name the command does not mention is judged as unknown.
+                unread |= set(forked) if cut else set(forked) - set(named)
             for n, alt in enumerate(alts):
                 if n and budget[depth > 0] <= 0:
                     # Its body cost more than the budget held.
-                    unread = True
+                    unread |= set(forked)
                     break
                 before = work[0]
                 alt_shell = {k: alt[k] for k in shell_env if k in alt}
@@ -4090,7 +4229,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     None, ctx, depth, alt_exported, alt_shell,
                     tokens=list(group), known=(functions, bodies))[0]
                 budget[depth > 0] -= work[0] - before
-        seg_env, argv_raw = extract_env_prefix(group, shell_env)
+        seg_env, argv_raw = extract_env_prefix(group, shell_env, limit)
         # This segment's inline `A=x cmd` assignments, already resolved. They
         # export to this command's own children but do not persist to the
         # chain.
@@ -4133,14 +4272,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # is judged too.
         unsplit_raw = strip_wrappers(list(argv_raw), {})
         head = unsplit_raw[0] if unsplit_raw else ''
-        if unread and ('$' in head or os.path.basename(head) in
-                       SHELL_NAMES | {'eval'}):
-            # An unknown command word would pass with no verdict, where an
-            # unknown target asks.
-            findings.append((ASK, 'prod-guard: `%s` runs a variable that may '
-                             'hold more values than the guard judges, so what '
-                             'it runs may be unknown. Confirm it is safe.'
-                             % ' '.join(group)[:80], None))
+        if not idle and not unread.isdisjoint(named) and (
+                not head or '$' in head or os.path.basename(head) in
+                {'eval', *SHELL_NAMES, *EVALUATORS}):
+            # A dropped value may be the command, or hold a flag that names
+            # the target, and an unknown one of either gets no verdict.
+            findings.append(ask_unread(group))
         argv_raw = strip_wrappers(split_raw, {})
         for alt, alt_env in alternates:
             # Already expanded, so the child's env is all it needs (Q287). An
@@ -4169,7 +4306,14 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             session_reason = seg_inline['PROD_GUARD_SESSION_OVERRIDE']
         if not argv:
             # Assignment-only segment (`P=x`): a shell var, exported only
-            # where the name already is.
+            # where the name already is. `P[0]=x` sets `$P` and `P[1]=x` does
+            # not, so either leaves both values.
+            for t in filter(is_assignment, group):
+                name, form, value = split_assignment(t)
+                if form == ASSIGN_SUBSCRIPT:
+                    seg_inline[name] = Readings.of(
+                        expand_word(t, words_env, len(t) - len(value)),
+                        {None, *_choices(words_env.get(name))})
             _assign_var(seg_inline, None, defining, live, functions,
                         shell_env, exported)
             continue
@@ -4219,7 +4363,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         _unset({tok}, defining, live, functions, exported)
                         _unset({_mark(tok)}, defining, live, functions,
                                shell_env)
-                elif not tok.startswith('-') and ASSIGNMENT_RE.match(tok):
+                elif assignment_end(tok) >= 0:
                     name, form, value = split_assignment(tok)
                     # An operand expanded from a name with several readings
                     # assigns each of them (Q377). One that splits to another
@@ -4231,12 +4375,13 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         others.add(v if n == name else None)
                     # `export NAME+=v` appends to the inherited value; unset
                     # gives just `v` (Q174).
-                    if form == ASSIGN_APPEND:
-                        prior = shell_env.get(name, '')
-                        value = prior + value
-                        others = {None if o is None else prior + o
-                                  for o in others}
                     value = Readings.of(value, others)
+                    if form == ASSIGN_APPEND:
+                        value = _appended(shell_env.get(name, ''), value)
+                    elif form == ASSIGN_SUBSCRIPT:
+                        value = Readings.of(value, {
+                            None, *_choices(shell_env.get(name))})
+                    value = _bounded(value, limit)
                     flag = export
                     if export is False and tool != 'export':
                         # `declare +x` clears the attribute and then assigns,
@@ -4246,6 +4391,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         flag = None
                     _assign_var({name: value}, flag, defining, live,
                                 functions, shell_env, exported)
+            if tool not in ('export', 'readonly') and any(
+                    t[:1] == '-' and 'n' in t for t in argv[1:]):
+                _loosen(_referred(argv[1:]), defining, live, functions,
+                        shell_env, exported)
             continue
         if tool in SHELL_NAMES:
             # bash -c 'kubectl ...': evaluate the -c body as its own command,
@@ -4415,6 +4564,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # A sourced file may have defined it, so it may set any name.
             _unset({EVERY_NAME}, defining, live, functions, shell_env,
                    exported)
+        elif tool == 'trap':
+            _loosen(_trap_names(argv[1:], functions), defining, live,
+                    functions, shell_env, exported)
         elif tool == 'set':
             on = _allexport(argv[1:])
             if on is False:
@@ -4436,7 +4588,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         # The walk's `child`, so it carries the `env NAME=v` operands and
         # drops what `env -i`/`-u` removed; a reader falls back to the hook's
         # own environment for a name it lacks.
+        child = _Watched(child)
         findings += evaluator(argv, child, ctx)
+        if not unread.isdisjoint(child.read):
+            findings.append(ask_unread(group))
     for f in [f for f in reversed(frames) if not f['sub']]:
         settle(f)
     if outer:
