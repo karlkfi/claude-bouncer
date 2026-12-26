@@ -1689,7 +1689,7 @@ class DefaultValueTests(unittest.TestCase):
             ('f() { local c="$1"; K ${c:-kind-ci}; }; f PROD', "deny"),
             ('f() { local c="$1"; K ${c:-kind-ci}; }; f kind-b', "ask"),
             ('f() { K "${1:-$1}"; }; f PROD', "deny"),
-            ("f() { shift; K ${1:-kind-ci}; }; f kind-b PROD", "ask"),
+            ("f() { shift; K ${1:-kind-ci}; }; f kind-b PROD", "deny"),
             ("f() { K ${2:-kind-ci}; }; g() { f \"$@\"; }; g $X", "ask"),
             ("f() { set -- PROD; }; f; K ${1:-kind-ci}", None),
             ("f() { set -e; K ${1:-kind-ci}; }; f PROD", "deny"),
@@ -1736,6 +1736,10 @@ class DefaultValueTests(unittest.TestCase):
             "A=a; test -f x && A=PROD; for C in $A; do true; done; "
             "K ${C:-kind-ci}",
             f + "A=PROD; test -f x && A='kind-b a'; f $A",
+            g + 'set -- a PROD; f "${@:1}" kind-b',
+            g + 'set -- a PROD; f "x$@" kind-b',
+            g + 'set -- a PROD; f ${1+"$@"} kind-b',
+            "set -- a b PROD; shift; K ${2:-kind-ci}",
         )] + [(row, "ask") for row in (
             f + "A=; test -f x && A=kind-b; f $A PROD",
             f + "A=kind-b; test -f x && A=; f $A PROD",
@@ -1743,9 +1747,6 @@ class DefaultValueTests(unittest.TestCase):
             "E=; C=($E PROD); K ${C:-kind-ci}",
             f + "A=a; test -f x && A=; f $A kind-b",
             f + 'set -- "" PROD; f $@', g + 'set -- "a PROD"; f $@',
-            g + 'set -- a PROD; f "${@:1}" kind-b',
-            g + 'set -- a PROD; f "x$@" kind-b',
-            g + 'set -- a PROD; f ${1+"$@"} kind-b',
             g + "f {a,b} kind-b", g + 'f {a,"b"} kind-b', g + "f x{1..2} kind-b",
             g + "f *.yaml kind-b", g + 'f "x"* kind-b', g + "f [ab] kind-b",
             g + 'f "x"$(cat f) kind-b', g + 'f "x"$X kind-b',
@@ -1754,7 +1755,7 @@ class DefaultValueTests(unittest.TestCase):
             g + "IFS=-; A=a-b; f $A$(cat f) kind-b",
             'f() { K ${3:-kind-ci}; }; IFS=-; set -- a-b; f $@ kind-b',
             'set -- PROD; for C in "${@:-kind-b}"; do true; done; '
-            "K ${C:-kind-ci}", "set -- a b PROD; shift; K ${2:-kind-ci}",
+            "K ${C:-kind-ci}",
         )] + [(row, None) for row in (
             f + 'E=; f "$E" PROD', f + 'E=; f "$E"$E PROD',
             'E=; C=("$E" PROD); K ${C:-kind-ci}',
@@ -2136,6 +2137,216 @@ class FunctionBodyTests(unittest.TestCase):
                     (unsure + "; f PROD", "deny")], cpu=10)
         words = "f() { : %s; K ${1:-kind-ci}; }" % (" $A" * 10000)
         self.check([(words + "; f kind-ci" * 1000, "ask")])
+
+
+class HelperArgumentTests(unittest.TestCase):
+    """What a helper runs through `"$@"` (Q535). Each verdict here was compared
+    with what bash 5.3.15 passed kubectl."""
+
+    P = DefaultValueTests.P
+    check = DefaultValueTests.check
+
+    RUN = 'run() { "$@"; }; '
+
+    def test_a_helper_that_runs_its_arguments(self):
+        for body in (
+                '"$@"', "$@", '"${@}"', "$*", '( "$@" )', 'command "$@"',
+                'eval "$@"', 'eval "$*"', "eval $*", 'bash -c "$*"',
+                'echo "+ $*"; "$@"', 'if "$@"; then :; fi',
+                '[ -n "$DRY" ] && echo "$@" || "$@"', '"$@" >/dev/null',
+                'for i in 1 2; do "$@" && break; done', 'out=$("$@")',
+                'local c="$*"; eval "$c"', '$DRY "$@"', 'time "$@"',
+                '"$1" "${@:2}"', 'a=$1; shift; $a "$@"',
+                'c=("$@"); "${c[@]}"', 'c="$@"; $c'):
+            with self.subTest(body=body):
+                self.check([
+                    ("run() { %s; }; run K PROD" % body, "deny"),
+                    ("run() { %s; }; run K kind-b" % body, None)])
+
+    def test_a_helper_that_runs_one_argument(self):
+        self.check([
+            ('run() { bash -c "$1"; }; run "K PROD"', "deny"),
+            ('run() { eval "$1"; }; run "K PROD"', "deny"),
+            ('run() { $1; }; run "K PROD"', "deny"),
+            ("run() { sh -c \"$1\"; }; run 'K PROD'", "deny"),
+            ('step() { bash -c "$2"; }; step a "K PROD"', "deny"),
+            ('step() { bash -c "$2"; }; step "K PROD" "K kind-b"', None),
+            ('run() { eval "$@"; }; run "true; K PROD"', "deny"),
+            ('run() { bash -c "true; $*"; }; run "K PROD"', "deny")])
+
+    def test_shift_drops_the_arguments_it_is_given(self):
+        self.check([
+            ('retry() { n=$1; shift; "$@"; }; retry 3 K PROD', "deny"),
+            ('retry() { shift 2; "$@"; }; retry 3 5 K PROD', "deny"),
+            ('retry() { shift 2; "$@"; }; retry 3 5 K kind-b', None),
+            ('f() { shift; K ${1:-kind-ci}; }; f PROD kind-b', None),
+            # A shift past the end fails and moves nothing.
+            ('f() { shift 2; K ${1:-kind-ci}; }; f PROD', "deny"),
+            ('f() { shift 3; K ${1:-kind-ci}; }; f kind-b $X', "ask"),
+            ('f() { shift $N; K ${1:-kind-ci}; }; f kind-b PROD', "ask")])
+
+    def test_a_helper_that_reads_options_first(self):
+        """How far it shifted is one value, so the words stay in step: taken
+        apart they make commands no call runs."""
+        loop = ("run() { while [ $# -gt 0 ]; do case $1 in -n) D=1; shift;; "
+                "-t) T=$2; shift 2;; *) break;; esac; done; %s; }; run ")
+        once = 'run() { [ "$1" = x ] && shift; %s; }; run '
+        get = "kubectl --context PROD get ns"
+        rows = []
+        for run in ('"$@"', 'c="$*"; eval "$c"', 'bash -c "$*"'):
+            rows += [(loop % run + call, want) for call, want in (
+                ("K PROD", "deny"), ("-n -t 5 K PROD", "deny"),
+                (get, None), ("-n " + get, None), ("K kind-b", None))]
+            rows += [(once % run + call, want) for call, want in (
+                ("x K PROD", "deny"), ("K PROD", "deny"),
+                ("x " + get, None), (get, None), ("x K kind-b", None))]
+        self.check(rows + [
+            (once % 'for a; do bash -c "$a"; done' + '"K PROD"', "deny"),
+            ('run() { shift $((OPTIND-1)); "$@"; }; run -n K PROD', "deny"),
+            ('run() { shift $((OPTIND-1)); "$@"; }; run -n ' + get, None),
+            ("X=kubectl; case $X in kubectl) K kind-b;; esac", None),
+            ("case a in a) K PROD;; esac", "deny")])
+
+    def test_what_a_double_bracket_tests_is_no_command(self):
+        get = '; "$@"; }; run kubectl --context kind-b get ns'
+        self.check([("run() { %s%s" % (test, get), None) for test in (
+            "[[ $1 == -n ]] && shift",
+            "while [[ $# -gt 0 && $1 == -* ]]; do shift; done",
+            "[[ ! $1 == a ]] || shift", "[[ ( $1 == a ) ]] && shift",
+            "[[ -n $2 || $1 ]] || return")] + [
+            ("[[ a =~ (a) ]] && K PROD", "deny"),
+            ("[[ a =~ ^(a|b)$ ]] && K PROD", "deny"),
+            ("[[ -n x && a == a ]]\nK PROD", "deny"),
+            ("[[ -z x || $(K PROD) == a ]]", "deny"),
+            ("[[ $(K PROD) == a ]]", "deny"),
+            ('function [[ { K PROD; }; "[["', "deny"),
+            ('X="kubectl delete ns x --context PROD"; '
+             '[[ a =~ (a) ]] && $X == a', "deny")])
+
+    def test_a_close_the_guard_does_not_see(self):
+        """A function keeps its body where a word bash takes as plain text
+        hides the `}` that ends it."""
+        body = "K ${1:-kind-ci}"
+        self.check([(form % body, "deny") for form in (
+            "f() { local s=(\nbuild\nuntil\ntest\n); %s; }; f PROD",
+            "f() { a=(if x); %s; }; f PROD",
+            "f() { a=({ x); %s; }; f PROD",
+            "f() { case $1 in\n if) :;;\n *) %s;;\n esac\n}\nf PROD",
+            "f() { [[ -n x && { == { ]] && %s; }; f PROD",
+            "function f { function g { %s; } }; f; g PROD",
+            "function f { function g { function h { %s; } } }; f; g; h PROD",
+            "function f { function g { true; }; %s; }; f PROD")] + [
+            ("function f { function g { %s; } }; f; g kind-b" % body, None)])
+
+    def test_names_the_guard_uses_for_itself(self):
+        self.check([
+            ("f() { shift; K ${01:-kind-ci}; }; f a PROD", "deny"),
+            ("f() { shift; K ${01:-kind-ci}; }; f PROD kind-b", None),
+            ("f() { shift; eval 'K ${01:-kind-ci}'; }; f a PROD", "deny"),
+            ('run() { eval "$*"; }; run $X kubectl --context kind-b get ns',
+             None),
+            ('run() { eval "$@"; }; run $X kubectl --context kind-b get ns',
+             None),
+            ('run() { eval "$*"; }; run $X K PROD', "deny"),
+            ('shift() { :; }; run() { shift; "$@"; }; run K PROD', "deny"),
+            ('set -- PROD; C=("$@"); K ${C:-kind-ci}', "deny"),
+            ('set -- kind-b; C=("$@"); K ${C:-kind-ci}', None),
+            ('set --; C=("$@" PROD); K ${C:-kind-ci}', "ask")])
+
+    def test_arguments_set_outside_a_function(self):
+        self.check([
+            ('set -- K PROD; "$@"', "deny"),
+            ('set -- a K PROD; shift; "$@"', "deny"),
+            ('set -- "K PROD"; bash -c "$1"', "deny"),
+            ("bash -c '\"$@\"' _ K PROD", "deny"),
+            ('set -- K kind-b; "$@"', None)])
+
+    def test_the_words_are_the_calls_own(self):
+        run = self.RUN
+        self.check([
+            (run + "run run K PROD", "deny"),
+            (run + 'run bash -c "K PROD"', "deny"),
+            (run + "C=PROD; run K $C", "deny"),
+            (run + "run $DRY K PROD", "deny"),
+            (run + "E=; run $E K PROD", "deny"),
+            ('run() { for a; do bash -c "$a"; done; }; run ls "K PROD"',
+             "deny"),
+            (run + 'C=PROD; run K "$C"', "deny"),
+            (run + "run K $C", "ask"),
+            (run + "run kubectl --context PROD get ns", None),
+            (run + 'run() { echo "$@"; }; run K PROD', None),
+            ('k() { kubectl --context ${C:-PROD} "$@"; }; k delete ns x',
+             "deny"),
+            ('k() { kubectl --context kind-b "$@"; }; k delete ns x', None),
+            ("k() { kubectl --context kind-b '$@'; }; k --context PROD", None),
+            ('f() { K ${2:-kind-ci}; }; g() { f "x$@y"; }; g a PROD b',
+             "deny"),
+            ('f() { K ${2:-kind-ci}; }; g() { f "x$*"; }; g a PROD', None),
+            ('run() { "${@:2}"; }; run a K PROD', "deny"),
+            ('f() { K ${2:-kind-ci}; }; g() { f "${X:-$@}"; }; g a PROD',
+             "ask"),
+            # An unquoted word may be several, and so may an array.
+            ('f() { K ${2:-kind-ci}; }; g() { f "$@"; }; g $X kind-b', "ask"),
+            ('f() { K ${3:-kind-ci}; }; g() { f "$@"; }; g a "${A[@]}"',
+             "ask"),
+            ('f() { K ${2:-kind-ci}; }; g() { f "$@"; }; g a$X kind-b',
+             "ask"),
+            ('f() { K ${3:-kind-ci}; }; g() { f "$@"; }; g a b$X', "ask"),
+            ('g() { bash -c "$1"; }; f() { g "true; $*"; }; '
+             'f true "x; K PROD"', "deny"),
+            (run + 'run "$X" K PROD', None),
+            ('f() { K ${2:-kind-ci}; }; g() { f "$@"; }; g $X PROD', "deny"),
+            ('run() { "$@" K PROD; }; run', "deny")])
+
+    def test_ordinary_helpers_do_not_ask(self):
+        """A word the guard cannot read is no reason to: these are common."""
+        run = self.RUN
+        self.check([(c + "; K kind-b", None) for c in (
+            run + ":", run + "run ls", run + "run", run + 'run "$TOOL" x',
+            run + "X=$(cat y); run ls $X", run + 'run ls "${FILES[@]}"',
+            run + "for f in *; do run cat $f; done",
+            run + "run kubectl --context $C get ns",
+            'say() { echo "$@"; }; say K PROD',
+            "say() { printf '%s\\n' \"$*\"; }; say K PROD")])
+
+    def test_a_function_called_by_a_name_the_guard_cannot_read(self):
+        """It may have set what a function sets, and the value from before may
+        still stand."""
+        f = "C=kind-ci; f() { X=$(cat y); C=PROD; }; " + self.RUN
+        self.check([
+            (f + "run f; K $C", "deny"),
+            (f + "for g in f; do $g; done; K $C", "deny"),
+            (f + "for g in h f; do $g; done; K $C", "ask"),
+            (f + "$(echo f); K $C", "ask"),
+            (f + "`echo f`; K $C", "ask"),
+            ("function f { C=PROD; }; C=kind-ci; $(echo f); K $C", "ask"),
+            (f + '$TOOL x; K $C', "ask"),
+            (f + "$(echo f); K ${C:-kind-ci}", "ask"),
+            (f + "$(echo f); C=kind-b; K $C", None),
+            (f + "( $(echo f) ); K $C", None),
+            (f + "w() { $(echo f); }; K $C", None),
+            (f + "w() { $(echo f); }; w; K $C", "ask"),
+            (f + "run ls; K $C", None),
+            (f + "for g in ls; do $g; done; K $C", None),
+            ("f() { set -- x; }; set -- kind-b; $(echo f); K ${1:-kind-ci}",
+             None),
+            (f + "G=ls; $G; K $C", None),
+            (f + '"$HOME/bin/x"; K $C', None),
+            (f + "B=$(pwd)/x; $B; K $C", None)])
+
+    def test_a_call_bash_may_not_make_leaves_both_bodies(self):
+        g = "f() { K ${1:-kind-ci}; }; g() { f() { true; }; }; "
+        self.check([(g + call + "; f PROD", "deny") for call in (
+            "command g", "env g", "nohup g", "timeout 5 g", "builtin g",
+            "[ -t 0 ] && F=g; $F", "F=true; [ -t 0 ] && F=g; $F",
+            "unset -f g; g")] + [(g + "g; f PROD", None)])
+
+    def test_long_helpers_do_not_outlast_the_hook(self):
+        delete = "K PROD\n"
+        self.check([
+            (delete + "function f { " * 40000, "deny"),
+            (self.RUN + "run ls a b c; " * 2000 + "K kind-b", None),
+            (self.RUN + "run " * 500 + "K kind-b", "ask")], cpu=60)
 
 
 class KubectlDecisionTests(unittest.TestCase):

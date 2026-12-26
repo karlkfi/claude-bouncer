@@ -191,6 +191,8 @@ It is bounded to the two directions that are unambiguous:
   A name the guard lost track of, after `read C` or `source`, is not one it never saw: the first keeps an unknown value beside its default and prompts, and the second reads as its default.
   The words of a call or a `for` are values it can state, but the text stays beside them, so a deny the text earned stands.
   The exception is a copy: `D=${1:-x}` was text that might be empty, and is a known value once `$1` is (Q510).
+  `"$@"` is read as the words of the call, `"$1"` and on (Q535).
+  One the guard cannot read is no reason to ask: `run "$TOOL" x` is as unknown as `$TOOL x`, which gets no verdict either.
   A word bash may drop, split or expand as a pattern makes the place of every later argument unknown, so `f *.yaml kind-b` prompts where `f` reads `${2:-kind-ci}`. The price is a false deny on `C=kind-ci; kubectl --context ${C:-<prod>} …`.
   Command substitution `$(…)`, arithmetic `$((…))`, and the other `${…}` operators (`${V%x}`, `${#V}`, `${!V}`, …) are left literal, so a target the guard can't evaluate with certainty falls back to the existing prompt/deny rather than a guessed value.
   The words in a `$(…)` are what a command reads and not what it prints, so a built-in non-production word there says nothing: the `dev` in `$(cat .ctx 2>/dev/null)` once cleared any target.
