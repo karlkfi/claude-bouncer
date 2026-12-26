@@ -177,6 +177,67 @@ class StripCommentsTests(unittest.TestCase):
         self.assertEqual('echo ${x:- ', bp.strip_comments('echo ${x:- # c'))
         self.assertEqual('echo `true ', bp.strip_comments('echo `true # c'))
 
+    def test_a_list_in_a_brace_expansion_holds_comments(self):
+        # Each is a list bash 5.3.15 reads with its own comments, and it runs
+        # `id` after each. A `'` left in one hid `id` from the guards (Q514).
+        for cmd in ("echo ${x:-<(true%s\n)}; id", "echo ${x:->(true%s\n)}; id",
+                    "echo ${x:-$(true%s\n)}; id", "echo ${x:-${y:-<(true%s\n)}}; id",
+                    "echo $(echo ${x:-<(true%s\n)}; id)", "echo ${ true%s\n}; id",
+                    "echo ${x:-${ true%s\n}}; id", "echo ${ echo <(true%s\n); }; id",
+                    "echo ${x:-$(echo ${y:- #}%s\n) #}; id",
+                    "echo ${x:-<([[ a =~ b ]]%s\n)}; id"):
+            for note in ("# it's", '# a "b', '# ${', '# )'):
+                with self.subTest(cmd=cmd, note=note):
+                    self.assertEqual(cmd % ' ', bp.strip_comments(cmd % (' ' + note)))
+        self.assertEqual("[[ a =~ ${x:-$(\necho a)} ]]; id", bp.strip_comments(
+            "[[ a =~ ${x:-$(# it's\necho a)} ]]; id"))
+
+    def test_dollar_arithmetic_holds_no_comment(self):
+        # A `#` there is an error that ends only the subshell it is in, so
+        # bash 5.3.15 runs `id` after each.
+        for cmd in ("(echo $((1 #2))); id", "echo ${x:-$( (echo $((1 #2))); id)}",
+                    "echo ${x:-<(echo $((1 #2)))}; id"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(cmd, bp.strip_comments(cmd))
+        # Neither a subshell nor an unclosed one is arithmetic.
+        self.assertEqual("echo $((echo a \n) ); id",
+                         bp.strip_comments("echo $((echo a # b\n) ); id"))
+        self.assertEqual("echo $((echo a \n) ); id",
+                         bp.strip_comments("echo $((echo a # it's\n) ); id"))
+
+    def test_text_beside_a_list_in_a_brace_expansion_stays(self):
+        for cmd in ("echo ${x:-$(true) #}; id", "echo ${x:-<(true) # it}; id",
+                    "echo ${x:-$(a)#b}#c; id",
+                    # bash reads no comment anywhere in an extglob group.
+                    "shopt -s extglob\necho @(a|$(true # ${\n)); id",
+                    "shopt -s extglob\necho @(a|${x:-$(true # ${\n)}); id",
+                    "shopt -s extglob\necho ${x:-a} @(a|$(true # ${\n)); id",
+                    "shopt -s extglob\necho ${x:-$(echo @(a|$(true # ${\n)))}; id",
+                    "[[ a == ${x:-b} || a =~ (#b) ]]; id"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(cmd, bp.strip_comments(cmd))
+        # A quote left open in a list ends with it.
+        for word in ("%s", "${y:-%s}", "@(%s)"):
+            cmd = "echo " + word % "${x:-$(cat <<E\nit's\nE\n)}" + ' '
+            self.assertEqual(cmd, bp.strip_comments(cmd + '# c'))
+        self.assertEqual("[[ a =~ ${x:-$(true \n)}(#b) ]] ", bp.strip_comments(
+            "[[ a =~ ${x:-$(true # c\n)}(#b) ]] # d"))
+
+    def test_a_misread_comment_stops_at_the_close(self):
+        # The scan that finds the close reads this `#` as text and the walk as
+        # a comment. bash rejects the command; the two must not disagree on
+        # where the `${…}` ends.
+        self.assertEqual('echo ${x:-$(a[(( )}; id',
+                         bp.strip_comments('echo ${x:-$(a[(( #)))}; id'))
+
+    def test_deep_lists_in_brace_expansions_stay_quick(self):
+        for opener, close in (('${x:-<(', ')}'), ('${x:-$(', ')}'), ('${ ', '; }')):
+            with self.subTest(opener=opener):
+                cmd = opener * 5000 + 'true # c\n' + close * 5000
+                start = time.process_time()
+                self.assertNotIn('#', bp.strip_comments(cmd))
+                self.assertLess(time.process_time() - start, 1.5)
+
 
 class NewlinesToSemicolonsTests(unittest.TestCase):
     def test_only_an_unquoted_newline_separates(self):

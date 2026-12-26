@@ -412,13 +412,16 @@ def strip_comments(cmd):
     `(a)#b` ends a subshell (Q264). Each opener's close is found with the
     substitution scanner and only a close found that way joins the word.
 
-    A backtick substitution and a `${…}` expansion are copied whole, in or out
-    of double quotes, since no comment starts inside either for the outer
-    line: bash ends a comment in `` `true # c` `` at the closing backtick and
-    reads the `#` in `${x:- #}` as text (Q254). So is a `$(…)` in double
-    quotes, where a `"` inside it does not end the outer string (Q257). A
-    substitution body's own comments are the caller's, when it recurses into
-    the body.
+    A backtick substitution is copied whole, in or out of double quotes, since
+    bash ends a comment in `` `true # c` `` at the closing backtick (Q254). So
+    is a `$(…)` or a `${…}` in double quotes, where a `"` inside it does not
+    end the outer string (Q257). A copied body's own comments are the
+    caller's, when it recurses into the body.
+
+    The word of an unquoted `${…}` is text, so the `#` in `${x:- #}` stays,
+    but a `$(…)`, `<(…)` or `>(…)` in it is a list whose comments go, and so
+    is a funsub `${ …; }`: left in, the `'` of `${x:-<(a # it's⏎)}` opens a
+    quote that hides the rest of the command (Q514).
 
     An extglob group is text to its balanced close, and its close does not
     end a word: bash 5.3 prints `@(a #b)`, `@(a|#b)` and `@(a)#b` whole (Q293).
@@ -431,7 +434,8 @@ def strip_comments(cmd):
     then hides the lines after it. A `(( … ))` arithmetic command holds no
     comment either: `(( 1 #2 )); id` fails its arithmetic and runs `id`. bash
     reads `((` as one only when its two closes are adjacent; `((cmd) #c` is
-    two subshells, and the `#` there starts a comment.
+    two subshells, and the `#` there starts a comment. A `$((…))` is text the
+    same way: `(echo $((1 #2))); id` runs `id`.
     """
     out = []
     in_single = in_double = False
@@ -441,8 +445,13 @@ def strip_comments(cmd):
     quiet = 0             # no comment before this index: an extglob group
     dbracket = False      # inside `[[ … ]]`
     regex = None          # a `=~` operand: None, 'op', 'next', paren depth
-    arith_ends = {}
+    arith_ends, ends = {}, {}
+    word = False          # directly in the word of a `${…}`
+    spans = []            # (end, state to restore) of each span walked into
     while i < n:
+        while spans and i >= spans[-1][0]:
+            quiet, word, dbracket, regex = spans.pop()[1]
+            in_single = in_double = False
         c = cmd[i]
         if in_single:
             out.append(c)
@@ -470,7 +479,12 @@ def strip_comments(cmd):
         elif c == '`':
             end = _scan_backticks(cmd, i + 1)[1]
         elif cmd.startswith('${', i):
-            end = _brace_end(cmd, i)
+            end = _brace_end(cmd, i, ends)
+            if end > 0 and (word or i >= quiet):
+                spans.append((end, (quiet, word, dbracket, regex)))
+                word = not _funsub_at(cmd, i)
+                quiet, dbracket, regex = end if word else 0, False, None
+                end = -1
         else:
             end = -1
         if end > i + 1:                            # copied whole (Q254)
@@ -483,17 +497,23 @@ def strip_comments(cmd):
             out.append(c); i += 1
             continue
         if c == '(' and not in_double and i and cmd[i-1] in '$<>':
-            body, end = _scan_dollar_paren(cmd, i + 1)   # `$((` nests in it
+            body, end = _trampoline(                   # `$((` nests in it
+                _scan_dollar_paren_steps(cmd, i + 1), ends)
             if body is not None:
                 closes.add(end - 1)
+                if word:
+                    spans.append((end, (quiet, word, dbracket, regex)))
+                    quiet, word = 0, False
         at_word = (not out or out[-1] in COMMENT_PRECEDERS) and len(out) != glued
         if not in_double and i >= quiet:
             if c == '(' and i and cmd[i-1] in '?*+@!' and not (
                     cmd[i-1] == '!' and _at_command_start(out[:-1])):
                 quiet = _skip_balanced_parens(cmd, i)       # extglob group
                 closes.add(quiet - 1)
-            elif at_word and cmd.startswith('((', i) and _arith_end(cmd, i) > 0:
-                quiet = _arith_end(cmd, i)                  # `(( … ))`
+            elif cmd.startswith('((', i) and (at_word or cmd[i-1:i] == '$'):
+                end = _arith_end(cmd, i)           # `(( … ))` or `$((…))`
+                if at_word or cmd.startswith('))', end - 2):
+                    quiet = end
             if at_word and cmd[i+2:i+3] in ('', ' ', '\t', '\n'):
                 if cmd.startswith('[[', i):
                     dbracket = dbracket or _command_position(cmd, i, closes)
@@ -505,7 +525,8 @@ def strip_comments(cmd):
                 dbracket = False
         if not in_double and c == '#' and at_word and i >= quiet \
                 and not (isinstance(regex, int) and out[-1] not in ' \t\n'):
-            while i < n and cmd[i] != '\n':        # keep the newline itself
+            stop = spans[-1][0] - 1 if spans else n
+            while i < stop and cmd[i] != '\n':     # keep the newline itself
                 i += 1
             continue
         m = _WORD_RE.match(cmd, i) if at_word and not in_double else None
