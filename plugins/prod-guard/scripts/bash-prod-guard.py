@@ -743,6 +743,12 @@ def _goes_on(group, units):
     return words[-2:-1] == ['function'] and not body
 
 
+# What stands second in a test that `&&`, `||` or `(` comes ahead of.
+_TEST_WORDS = frozenset((
+    ']]', '=', '==', '!=', '=~', '-eq', '-ne', '-lt', '-le', '-gt', '-ge',
+    '-nt', '-ot', '-ef'))
+
+
 def segment_layout(tokens):
     """One entry per segment `split_simple_commands` makes, in its order:
     (the segment, its reserved words, the command behind them, the blocks
@@ -820,8 +826,31 @@ def segment_layout(tokens):
     stripped, opens, closes, nest = [], {}, {}, []
     stack, case_parens, shut = [], [], {}
     parens = [(-1, k) for k, u in enumerate(ops) if u == '(']
+    # The segments that list plain words, whether a `[[` is still open, and
+    # whether each open `case` stands at a pattern.
+    elements, testing, patterns = set(), False, []
     for i, (group, units) in enumerate(segs):
         words, body = strip_keywords(group)
+        tests = [k for k, w in enumerate(words, 1) if w in ('[[', 'case')
+                 and words[max(k - 2, 0):k - 1] != ['function']]
+        # An array and a `case` pattern list plain words, and what `case` or
+        # `[[` tests is no command. None has a word that opens or closes a
+        # block.
+        if parens and parens[-1][1] == 0 and parens[-1][0] >= 0 \
+                and is_assignment(segs[parens[-1][0]][0][-1]) \
+                or patterns and patterns[-1] and stack[-1][1] == 'case' \
+                and (words[:1] != ['esac']
+                     or segs[i - 1][1][-1:] in (['('], ['|'])):
+            elements.add(i)
+            words = []
+        elif testing and _TEST_WORDS.intersection(
+                [w for w in group if w != '!'][1:2]):
+            words, body = [], ['[[', *group]
+        elif tests:
+            at = tests[0]
+            words, body = group[:at], group[at:] and ['[[', *group[at:]]
+            testing = words[-1] == '[['
+        testing = testing and ']]' not in group
         stripped.append((words, body))
         nest.append(tuple(parens))
         for w in words:
@@ -831,12 +860,14 @@ def segment_layout(tokens):
                     closes.setdefault(i, []).append(o)
                     if w0 == 'case':
                         case_parens.pop()
+                        patterns.pop()
             elif w in BLOCK_OPENERS or w == '{':
                 stack.append((i, str(w)))
                 opens.setdefault(i, []).append(str(w))
                 if w == 'case':
                     case_parens.append(len(parens))
-        if body and body[0] in BLOCK_HEADS \
+                    patterns.append(group[-1] != 'esac')
+        if body and body[0] in BLOCK_HEADS and i not in elements \
                 and getattr(body[0], 'quoted_from', None) is None:
             stack.append((i, 'for'))
             opens.setdefault(i, []).append('for')
@@ -848,6 +879,9 @@ def segment_layout(tokens):
                 if parens and not (case_parens
                                    and len(parens) <= case_parens[-1]):
                     shut[parens.pop()] = i, k
+        if stack and stack[-1][1] == 'case':
+            patterns[-1] = ';;' in units or ';&' in ''.join(units) \
+                or patterns[-1] and ')' not in units
     # The first place each token object stands.
     index = {id(t): i for i, t in reversed(list(enumerate(tokens)))}
     span = {}
@@ -933,7 +967,7 @@ def segment_layout(tokens):
                         kind = loop(i, last, w)
                     fork(i, last, len(forks) > held)
                 blocks.append(('push', kind))
-        if body and body[0] in BLOCK_HEADS \
+        if body and body[0] in BLOCK_HEADS and i not in elements \
                 and getattr(body[0], 'quoted_from', None) is None:
             last = ends.pop() if ends else len(segs) - 1
             blocks.append(('push', loop(i, last, body[0])))
@@ -1057,7 +1091,8 @@ ARGUMENTS = '@'
 _ARGUMENTS_MAX = 100
 
 
-# How many `shift` has dropped of them, or `?` where that is not known.
+# How many `shift` has dropped of them, or `?` where that is not known. Too
+# many to list leave None and `_DROPPED`.
 SHIFTED = '00'
 
 
@@ -1379,7 +1414,7 @@ def _shifted(args, env):
     if by > count and not env.get(_lost(ARGUMENTS)):
         return {}   # bash moves nothing
     now.update({str(n - by): env[str(n)] for n in range(by + 1, count + 1)})
-    held = {'?' if o in (None, '?') else str(int(o) + by) for o in held}
+    held = {'?' if o in (None, '?', _DROPPED) else str(int(o) + by) for o in held}
     return {**now, SHIFTED: Readings.of(min(held), held)}
 
 
@@ -4479,12 +4514,6 @@ def ask_unread(group):
             'is safe.' % ' '.join(group)[:80].replace(_DROPPED, '$…'), None)
 
 
-# What stands second in a test that `&&`, `||` or `(` comes ahead of.
-_TEST_WORDS = frozenset((
-    ']]', '=', '==', '!=', '=~', '-eq', '-ne', '-lt', '-le', '-gt', '-ge',
-    '-nt', '-ot', '-ef'))
-
-
 def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                             out=None, tokens=None, known=None, reading=None,
                             early=False, settled=False):
@@ -4660,15 +4689,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     for v in sorted(seen - {None})[:1]:
                         _put(frames, scope, name, Readings.of(v, seen | {None}))
 
-    testing = False   # between `[[` and `]]`
     for whole, words, group, changes, seg_apart, subshells, (lead, up) in \
             segment_layout(tokens):
-        # What `case` or `[[` tests is no command.
-        opens = words[-2 if words[-1:] == ['!'] else -1:][:1] == ['[[']
-        if group and (opens or words[-1:] == ['case']
-                      or testing and group[1:2] and group[1] in _TEST_WORDS):
-            group = ['[[', *group]
-        testing = (opens or testing) and ']]' not in whole
         for f in [f for f in reversed(frames)
                   if f['sub'] != subshells[:len(f['sub'])]]:
             settle(f)   # its subshell has ended, and its scopes with it
