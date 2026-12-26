@@ -6656,6 +6656,15 @@ class HeredocCdTests(OutsideParentFixture, unittest.TestCase):
             "echo <(cd sub; cat <<E\n$(cat ../in.txt)\nE\n)",
             "echo <(cd ..); cat <<E\n$(cat x)\nE"))
 
+    def test_a_comment_in_a_brace_expansion_hides_nothing(self):
+        for note in ("# it's", '# a "b'):
+            for word in ("${x:-<(true %s\n)}", "${x:-$(true %s\n)}",
+                         "${x:-${y:-<(true %s\n)}}", "${ true %s\n}"):
+                word %= note
+                self._all("ask", ("echo %s; cat ../x" % word, "cat ../x; echo " + word,
+                                  "echo $(echo %s; cat ../x)" % word))
+                self._all("allow", ("echo %s; cat in.txt" % word,))
+
     def test_a_body_starts_after_its_whole_line(self):
         inner = ["$(%s)" % self.INNER, "`%s`" % self.INNER, "<(%s)" % self.INNER,
                  "\"$(%s)\"" % self.INNER, "${x:-$(%s)}" % self.INNER,
