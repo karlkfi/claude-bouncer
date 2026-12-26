@@ -11,6 +11,7 @@ either one.
 """
 import os
 import sys
+import time
 import unittest
 from importlib import util
 from unittest import mock
@@ -176,6 +177,67 @@ class StripCommentsTests(unittest.TestCase):
         self.assertEqual('echo ${x:- ', bp.strip_comments('echo ${x:- # c'))
         self.assertEqual('echo `true ', bp.strip_comments('echo `true # c'))
 
+    def test_a_list_in_a_brace_expansion_holds_comments(self):
+        # Each is a list bash 5.3.15 reads with its own comments, and it runs
+        # `id` after each. A `'` left in one hid `id` from the guards (Q514).
+        for cmd in ("echo ${x:-<(true%s\n)}; id", "echo ${x:->(true%s\n)}; id",
+                    "echo ${x:-$(true%s\n)}; id", "echo ${x:-${y:-<(true%s\n)}}; id",
+                    "echo $(echo ${x:-<(true%s\n)}; id)", "echo ${ true%s\n}; id",
+                    "echo ${x:-${ true%s\n}}; id", "echo ${ echo <(true%s\n); }; id",
+                    "echo ${x:-$(echo ${y:- #}%s\n) #}; id",
+                    "echo ${x:-<([[ a =~ b ]]%s\n)}; id"):
+            for note in ("# it's", '# a "b', '# ${', '# )'):
+                with self.subTest(cmd=cmd, note=note):
+                    self.assertEqual(cmd % ' ', bp.strip_comments(cmd % (' ' + note)))
+        self.assertEqual("[[ a =~ ${x:-$(\necho a)} ]]; id", bp.strip_comments(
+            "[[ a =~ ${x:-$(# it's\necho a)} ]]; id"))
+
+    def test_dollar_arithmetic_holds_no_comment(self):
+        # A `#` there is an error that ends only the subshell it is in, so
+        # bash 5.3.15 runs `id` after each.
+        for cmd in ("(echo $((1 #2))); id", "echo ${x:-$( (echo $((1 #2))); id)}",
+                    "echo ${x:-<(echo $((1 #2)))}; id"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(cmd, bp.strip_comments(cmd))
+        # Neither a subshell nor an unclosed one is arithmetic.
+        self.assertEqual("echo $((echo a \n) ); id",
+                         bp.strip_comments("echo $((echo a # b\n) ); id"))
+        self.assertEqual("echo $((echo a \n) ); id",
+                         bp.strip_comments("echo $((echo a # it's\n) ); id"))
+
+    def test_text_beside_a_list_in_a_brace_expansion_stays(self):
+        for cmd in ("echo ${x:-$(true) #}; id", "echo ${x:-<(true) # it}; id",
+                    "echo ${x:-$(a)#b}#c; id",
+                    # bash reads no comment anywhere in an extglob group.
+                    "shopt -s extglob\necho @(a|$(true # ${\n)); id",
+                    "shopt -s extglob\necho @(a|${x:-$(true # ${\n)}); id",
+                    "shopt -s extglob\necho ${x:-a} @(a|$(true # ${\n)); id",
+                    "shopt -s extglob\necho ${x:-$(echo @(a|$(true # ${\n)))}; id",
+                    "[[ a == ${x:-b} || a =~ (#b) ]]; id"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(cmd, bp.strip_comments(cmd))
+        # A quote left open in a list ends with it.
+        for word in ("%s", "${y:-%s}", "@(%s)"):
+            cmd = "echo " + word % "${x:-$(cat <<E\nit's\nE\n)}" + ' '
+            self.assertEqual(cmd, bp.strip_comments(cmd + '# c'))
+        self.assertEqual("[[ a =~ ${x:-$(true \n)}(#b) ]] ", bp.strip_comments(
+            "[[ a =~ ${x:-$(true # c\n)}(#b) ]] # d"))
+
+    def test_a_misread_comment_stops_at_the_close(self):
+        # The scan that finds the close reads this `#` as text and the walk as
+        # a comment. bash rejects the command; the two must not disagree on
+        # where the `${…}` ends.
+        self.assertEqual('echo ${x:-$(a[(( )}; id',
+                         bp.strip_comments('echo ${x:-$(a[(( #)))}; id'))
+
+    def test_deep_lists_in_brace_expansions_stay_quick(self):
+        for opener, close in (('${x:-<(', ')}'), ('${x:-$(', ')}'), ('${ ', '; }')):
+            with self.subTest(opener=opener):
+                cmd = opener * 5000 + 'true # c\n' + close * 5000
+                start = time.process_time()
+                self.assertNotIn('#', bp.strip_comments(cmd))
+                self.assertLess(time.process_time() - start, 1.5)
+
 
 class NewlinesToSemicolonsTests(unittest.TestCase):
     def test_only_an_unquoted_newline_separates(self):
@@ -257,6 +319,68 @@ class StripHeredocBodiesTests(unittest.TestCase):
                 with self.subTest(head=head, own_level_only=own):
                     self.assertEqual(head + '\nid', bp.strip_heredoc_bodies(
                         head + "\nit's\nF\nid", own_level_only=own))
+
+    def test_a_newline_in_a_substitution_opens_no_outer_body(self):
+        # The `<<F` body starts after the line, past the `)`. Each runs `id` on
+        # bash 5.3.15.
+        for inner in ('$(a\n)', '"$(a\n)"', '`a\n`', '<(a\n)', '>(a\n)', '${ a\n}',
+                      '$(case a in a) b\n;; esac)', '${x:-$(a\n)}', '${x:-<(a\n)}',
+                      '$(a <(b\n))', '$(a $(b\n))'):
+            for own in (False, True):
+                with self.subTest(inner=inner, own_level_only=own):
+                    head = 'cat <<F ' + inner
+                    self.assertEqual(head + '\nid', bp.strip_heredoc_bodies(
+                        head + "\nit's\nF\nid", own_level_only=own))
+
+    def test_a_closed_backtick_leaves_the_next_line_whole(self):
+        # `id` runs on bash 5.3.15.
+        self.assertEqual('echo `a`; cat <<F $(b\n)\nid', bp.strip_heredoc_bodies(
+            "echo `a`; cat <<F $(b\n)\nit's\nF\nid"))
+
+    def test_a_body_ends_at_the_first_whole_line(self):
+        for op, body, rest in (('<<E', 'E\n', 'id'), ('<<E', 'a\nE\n', 'id'),
+                               ('<<E', 'Ex\nxE\n E\n\tE\nE \nE\n', 'id'),
+                               ('<<E', 'a\nE', ''), ('<<E', 'E', ''),
+                               ('<<-E', '\t\tE\n', 'id'), ('<<-E', 'a\n \tE\n\tE', ''),
+                               ('<<E.', 'Ex\nE.\n', 'id'), ('<<-E.', 'Ex\nE.\n', 'id')):
+            with self.subTest(op=op, body=body):
+                unterminated = []
+                self.assertEqual('cat %s\n%s' % (op, rest), bp.strip_heredoc_bodies(
+                    'cat %s\n%s%s' % (op, body, rest), unterminated=unterminated))
+                self.assertEqual([], unterminated)
+
+    def test_many_unclosed_substitutions_stay_quick(self):
+        for unit in ('$(cat <<E\n', '$(cat <<-E\n', '${ a ', '<(a '):
+            with self.subTest(unit=unit):
+                start = time.process_time()
+                bp.strip_heredoc_bodies('cat <<F\nF\n' + unit * 4000)
+                self.assertLess(time.process_time() - start, 1.5)
+
+    def test_a_process_substitution_keeps_its_body_when_asked(self):
+        cmd = "cat <(cat <<E\nit's\nE\n) <<F\na\nF\nid"
+        self.assertEqual('cat <(cat <<E\n) <<F\nid',
+                         bp.strip_heredoc_bodies(cmd, own_level_only=True))
+        self.assertEqual("cat <(cat <<E\nit's\nE\n) <<F\nid", bp.strip_heredoc_bodies(
+            cmd, own_level_only=True, keep_process=True))
+
+    def test_text_that_opens_nothing_leaves_the_next_line_whole(self):
+        # `id` runs on bash 5.3.15 after each.
+        for head in ('echo "<("; cat <<F <(a\n)', 'echo "`a`" \'<(\'; cat <<F ${ a\n}',
+                     'echo $(a)#b; cat <<F', 'echo ${ a; }#b <(a)#b; cat <<F'):
+            for own in (False, True):
+                with self.subTest(head=head, own_level_only=own):
+                    self.assertEqual(head + '\nid', bp.strip_heredoc_bodies(
+                        head + "\nit's\nF\nid", own_level_only=own))
+
+    def test_an_unclosed_substitution_hides_nothing_new(self):
+        # bash runs none of these. The body still ends at its own line.
+        for head in ('echo $(a; cat <<F', 'cat <(a; cat <<F', 'echo `a; cat <<F'):
+            with self.subTest(head=head):
+                self.assertEqual(head + '\nid', bp.strip_heredoc_bodies(
+                    head + "\nit's\nF\nid"))
+        # At its own level the body belongs to the substitution, and stays.
+        cmd = "echo $(\ncat <<F\nit's\nF\nid"
+        self.assertEqual(cmd, bp.strip_heredoc_bodies(cmd, own_level_only=True))
 
     def test_a_heredoc_in_a_funsub_is_one(self):
         self.assertEqual('echo ${ cat <<E\n}\nid',
@@ -743,6 +867,15 @@ class ProcessSubstitutionTests(unittest.TestCase):
         # The new function is additive: no other guard's view of `<(…)` moves.
         self.assertEqual([], bp.command_substitutions('tail <(make check)'))
 
+    def test_one_inside_a_funsub_is_left_for_the_rescan(self):
+        for cmd in ('echo ${ cat <(id); }', 'echo "${ cat <(id); }"',
+                    'echo ${ cat ${x:-<(id)}; }'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual([], bp.process_substitutions(cmd))
+        self.assertEqual(['id'], bp.process_substitutions('echo ${ a; }; cat <(id)'))
+        # One that never closes hides nothing after it.
+        self.assertEqual(['id'], bp.process_substitutions('echo ${ a; cat <(id)'))
+
     def test_one_inside_a_command_substitution_is_left_for_the_rescan(self):
         cmd = 'x=$(cat <(make check))'
         self.assertEqual([], bp.process_substitutions(cmd))
@@ -862,19 +995,26 @@ class HeredocBodySequenceTests(unittest.TestCase):
         bp.strip_heredoc_bodies(cmd, own_level_only=True, bodies=bodies)
         self.assertEqual([("top\nA\n", False)], bodies)
 
-
-    def test_a_double_less_in_a_brace_expansion_holds_a_place(self):
-        # The tokenizer reads an operator there, so a caller counting them
-        # against the bodies needs an entry, in the order they are written.
-        body = ('$(id)\nF\n', False)
-        for head, want in (('echo ${x:-<<E}; cat <<F', [('', True), body]),
-                           ('cat <<F; echo ${x:1<<2}', [body, ('', True)]),
-                           ('cat <<F ${x:-<<<E}', [body])):
-            with self.subTest(head=head):
-                bodies = []
-                bp.strip_heredoc_bodies(head + '\n$(id)\nF\nid', own_level_only=True,
-                                        bodies=bodies)
-                self.assertEqual(want, bodies)
+    def test_a_place_is_the_double_less_of_each_body(self):
+        for head in ('echo $((1<<2)); cat <<%s', '((x=1<<2)); cat << %s',
+                     'echo ${x:-<<E}; cat <<%s', 'cat <<%s; echo ${x:1<<2}',
+                     'echo "<<"; cat <<-%s', 'cat <<<E <<%s; ((1<<2))',
+                     "echo $(cat <<E\nit's\nE\n); cat <<%s",
+                     "cat <<%s; echo $(cat <<E\nit's\nE\n)",
+                     'cat <<%s <<%s; echo a'):
+            for own in (False, True):
+                with self.subTest(head=head, own_level_only=own):
+                    bodies, places = [], []
+                    names = ['F%d' % k for k in range(head.count('%s'))]
+                    cmd = head % tuple(names) + ''.join(
+                        '\n$(id)\n' + n for n in names) + '\nid'
+                    text = bp.strip_heredoc_bodies(
+                        cmd, own_level_only=own, bodies=bodies, places=places)
+                    self.assertEqual(len(bodies), len(places))
+                    got = [(text[at-2:at], text[at:].lstrip(' -')[:2])
+                           for (body, _), at in zip(bodies, places)
+                           if '$(id)' in body]
+                    self.assertEqual([('<<', n) for n in names], got)
 
 
 class CasePatternScanTests(unittest.TestCase):
@@ -1232,6 +1372,15 @@ class CommentOutsideSubstitutionTests(unittest.TestCase):
             cmd = cmd.replace('P', self.P)
             with self.subTest(cmd=cmd):
                 self.assertIn(self.P, bp.command_substitutions(cmd))
+
+    def test_a_heredoc_waits_for_the_end_of_a_nested_substitution(self):
+        # Each prints `T` last on bash 5.3.15.
+        for inner in ("$(cat <<E\nit's\nE\n)", "<(cat <<E\nit's\nE\n)", '$(a\n)',
+                      "${x:-<(cat <<E\nit's }\nE\n)}", '${x:-<(echo })}'):
+            body = "cat <<F %s\nit's )\nF\ncat /etc/f" % inner
+            with self.subTest(inner=inner):
+                self.assertEqual([body], bp.command_substitutions(
+                    'echo "$(%s)" T' % body))
 
 
 class OwnLevelHeredocStripTests(unittest.TestCase):

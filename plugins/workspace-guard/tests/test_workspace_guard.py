@@ -6616,6 +6616,91 @@ class FunctionCdTests(OutsideParentFixture, unittest.TestCase):
             "f() { cd sub; cat ../in.txt; }"))
 
 
+class HeredocCdTests(OutsideParentFixture, unittest.TestCase):
+    """Q514: a heredoc's body is judged from where its own `<<` sits.
+
+    The hook counted the `<<` words against the bodies, so one with no body, or
+    a body with no word, gave every later body the wrong directory. Every shape
+    was driven under bash 5.3.15 in an `eval` ahead of `&&`: one that asks reads
+    outside and one that allows does not.
+    """
+
+    _all = SkippedCdTests._all
+    LATE = "cd ..; cat <<F\n$(cat x)\nF"
+    # The `<<F` body starts after `cd @`, and the `<<G` one reads nothing.
+    SPLIT = "cd ..; cat <<F; echo %s; cd @; cat <<G\n$(cat x)\nF\nok\nG"
+    INNER = "cat <<E\nit's\nE\n"
+
+    def test_a_double_less_with_no_body_moves_no_other(self):
+        shifts = ("echo $((1<<2))", "((x=1<<2))", "echo \"$((1<<2))\"",
+                  "for ((i=1<<0;i<2;i++)); do :; done", "[[ 1 -lt $((1<<2)) ]]",
+                  "echo $((${x:-1}<<2))", "echo ${x:-$((1<<2))}",
+                  "echo ${x:-$((${x:-1}<<2))}", "echo ${x:-<<Q}", "echo '<<'",
+                  "a=(1); echo ${a[1<<2]}", "let 'x=1<<2'", "cat <<<a",
+                  "echo $((1<<2)) $((1<<3)) <(cat <<E\na\nE\n)")
+        self._all("ask", [s + "; " + self.LATE for s in shifts])
+        self._all("allow", [
+            s + "; cd sub; cat <<F\n$(cat ../in.txt)\nF" for s in shifts])
+
+    def test_a_heredoc_in_a_process_substitution_is_its_own(self):
+        self._all("ask", (
+            "echo <(cat <<E\na\nE\n); " + self.LATE,
+            "echo a > >(cat <<E\na\nE\n); " + self.LATE,
+            "echo ${x:-<(cat <<E\na\nE\n)}; " + self.LATE,
+            "cat <(cat <<E\nit's\nE\n); echo \"$(%s\n)\"" % self.LATE,
+            "cd ..; echo <(cat <<E\n$(cat x)\nE\n)",
+            "cd ..; echo <(cat <<E\n$(cat x)\nE\n); cd @",
+            "echo <(cd ..; cat <<E\n$(cat x)\nE\n)"))
+        self._all("allow", (
+            "echo <(cat <<E\na\nE\n); cd sub; cat <<F\n$(cat ../in.txt)\nF",
+            "echo <(cd sub; cat <<E\n$(cat ../in.txt)\nE\n)",
+            "echo <(cd ..); cat <<E\n$(cat x)\nE"))
+
+    def test_a_comment_in_a_brace_expansion_hides_nothing(self):
+        for note in ("# it's", '# a "b'):
+            for word in ("${x:-<(true %s\n)}", "${x:-$(true %s\n)}",
+                         "${x:-${y:-<(true %s\n)}}", "${ true %s\n}"):
+                word %= note
+                self._all("ask", ("echo %s; cat ../x" % word, "cat ../x; echo " + word,
+                                  "echo $(echo %s; cat ../x)" % word))
+                self._all("allow", ("echo %s; cat in.txt" % word,))
+
+    def test_a_body_starts_after_its_whole_line(self):
+        inner = ["$(%s)" % self.INNER, "`%s`" % self.INNER, "<(%s)" % self.INNER,
+                 "\"$(%s)\"" % self.INNER, "${x:-$(%s)}" % self.INNER,
+                 "${x:-`%s`}" % self.INNER, "${x:-<(%s)}" % self.INNER,
+                 "$(cat <<E\na \"b\nE\n)", "$(cat <<E\na)b\nE\n)",
+                 "$(case a in a) true\n;; esac)", "$(true\n)", "<(true\n)"]
+        split = [self.SPLIT % i for i in inner]
+        self._all("ask", split)
+        self._all("ask", ['echo "$(%s\n)"' % s for s in split])
+        self._all("allow", [
+            "cat <<F; echo %s; cd ..; cat <<'G'\n$(cat x)\nF\n$(cat x)\nG" % i
+            for i in inner])
+
+    def test_a_heredoc_on_a_group_or_alone_has_a_place(self):
+        shapes = ("(cat) <<F", "(cd sub; cat) <<F", "(true; cat) <<F; true",
+                  "true && (cat) <<F")
+        self._all("allow", [s + "\n$(cat in.txt)\nF" for s in shapes] + [
+            "(cd ..) <<F; cat in.txt\n$(cat in.txt)\nF"])
+        self._all("ask", ["cd ..; %s\n$(cat x)\nF" % s for s in shapes] + [
+            "cd ..; <<F\n$(cat x)\nF", "cd ..; ((1)) <<F\n$(cat x)\nF"])
+
+    def test_a_delimiter_after_a_blank_is_no_operand(self):
+        self._all("allow", ("cd sub << E; cat <<F\na\nE\n$(cat ../in.txt)\nF",))
+
+    def test_a_number_in_the_text_is_not_a_heredocs(self):
+        fake = "\ue0000\ue000"
+        text, pattern = guard.mark_heredocs("<<F %s" % fake, [2])
+        self.assertIsNone(pattern.search(fake))
+        self.assertEqual("0", pattern.search(text).group(1))
+
+    def test_a_function_called_in_a_body_runs_there(self):
+        self._all("ask", ("m() { cat x; }; echo $((1<<2)); cd ..; cat <<F\n$(m)\nF",
+                          "m() { cat x; }; " + (self.SPLIT % "$(true\n)").replace(
+                              "$(cat x)", "$(m)")))
+
+
 class FunctionCallCdTests(OutsideParentFixture, unittest.TestCase):
     """Q465: a function's body is judged from each directory a call runs it in.
 
@@ -16105,7 +16190,7 @@ class MarkerByteTests(OutsideParentFixture, unittest.TestCase):
                       out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_a_heredoc_body_is_still_placed(self):
-        # Heredocs are counted, not marked, so the walk places them even here:
+        # Heredocs have a marker of their own, so the walk places them even here:
         # the body reads `sub/../in.txt`, inside the workspace.
         self.assertEqual("allow", self._decision(
             'cd sub; cat <<EOF "%s"\n$(cat ../in.txt)\nEOF' % self.RS))

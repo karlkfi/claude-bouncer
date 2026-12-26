@@ -41,6 +41,7 @@ repository root; `scripts/sync-lib.py` copies it into each plugin, and CI fails
 if a copy has drifted. Edit the root copy, never a vendored one.
 """
 import io
+import itertools
 import re
 import shlex
 
@@ -103,6 +104,9 @@ MAX_SUBST_DEPTH = 25
 # The `last` value that leaves the scanner at a command position, where a `#`
 # starts a comment -- what bash sees just inside a `$(` or a backtick.
 SUBST_OPEN = '('
+# How deep `strip_heredoc_bodies` looks ahead for each substitution's close.
+# Every level reads what it holds again.
+MAX_SCANNED = 8
 
 # Reserved words after which bash reads another command, so a `case` following
 # one is the keyword and not an argument (`if x; then case $y in ...`). Any
@@ -368,15 +372,20 @@ def _consume_heredoc_body_ex(text, i, delim, strip_tabs):
     rather than assume the friendlier reading.
     """
     n = len(text)
-    while i < n:
-        j = i
-        while j < n and text[j] != '\n':
-            j += 1
-        line = text[i:j]
-        if (line.lstrip('\t') if strip_tabs else line) == delim:
-            return (j + 1 if j < n else n), True  # drop the terminator line
-        i = j + 1 if j < n else n                 # drop this body line
-    return n, False
+    if i >= n or '\n' in delim or strip_tabs and delim[:1] == '\t':
+        return n, False
+    if strip_tabs:
+        close = re.compile(r'\t*%s(?:\n|\Z)' % re.escape(delim))
+        found = close.match(text, i) or re.compile(
+            r'\n' + close.pattern).search(text, i)
+        return (found.end(), True) if found else (n, False)
+    if text.startswith(delim, i) and text[i+len(delim):i+len(delim)+1] in (
+            '', '\n'):
+        return min(i + len(delim) + 1, n), True
+    at = text.find('\n%s\n' % delim, i)
+    if at >= 0:
+        return at + len(delim) + 2, True
+    return n, text.endswith('\n' + delim) and n - len(delim) > i
 
 def strip_comments(cmd):
     """Remove unquoted `#` comments and fold backslash-newline continuations.
@@ -403,13 +412,16 @@ def strip_comments(cmd):
     `(a)#b` ends a subshell (Q264). Each opener's close is found with the
     substitution scanner and only a close found that way joins the word.
 
-    A backtick substitution and a `${…}` expansion are copied whole, in or out
-    of double quotes, since no comment starts inside either for the outer
-    line: bash ends a comment in `` `true # c` `` at the closing backtick and
-    reads the `#` in `${x:- #}` as text (Q254). So is a `$(…)` in double
-    quotes, where a `"` inside it does not end the outer string (Q257). A
-    substitution body's own comments are the caller's, when it recurses into
-    the body.
+    A backtick substitution is copied whole, in or out of double quotes, since
+    bash ends a comment in `` `true # c` `` at the closing backtick (Q254). So
+    is a `$(…)` or a `${…}` in double quotes, where a `"` inside it does not
+    end the outer string (Q257). A copied body's own comments are the
+    caller's, when it recurses into the body.
+
+    The word of an unquoted `${…}` is text, so the `#` in `${x:- #}` stays,
+    but a `$(…)`, `<(…)` or `>(…)` in it is a list whose comments go, and so
+    is a funsub `${ …; }`: left in, the `'` of `${x:-<(a # it's⏎)}` opens a
+    quote that hides the rest of the command (Q514).
 
     An extglob group is text to its balanced close, and its close does not
     end a word: bash 5.3 prints `@(a #b)`, `@(a|#b)` and `@(a)#b` whole (Q293).
@@ -422,7 +434,8 @@ def strip_comments(cmd):
     then hides the lines after it. A `(( … ))` arithmetic command holds no
     comment either: `(( 1 #2 )); id` fails its arithmetic and runs `id`. bash
     reads `((` as one only when its two closes are adjacent; `((cmd) #c` is
-    two subshells, and the `#` there starts a comment.
+    two subshells, and the `#` there starts a comment. A `$((…))` is text the
+    same way: `(echo $((1 #2))); id` runs `id`.
     """
     out = []
     in_single = in_double = False
@@ -432,8 +445,13 @@ def strip_comments(cmd):
     quiet = 0             # no comment before this index: an extglob group
     dbracket = False      # inside `[[ … ]]`
     regex = None          # a `=~` operand: None, 'op', 'next', paren depth
-    arith_ends = {}
+    arith_ends, ends = {}, {}
+    word = False          # directly in the word of a `${…}`
+    spans = []            # (end, state to restore) of each span walked into
     while i < n:
+        while spans and i >= spans[-1][0]:
+            quiet, word, dbracket, regex = spans.pop()[1]
+            in_single = in_double = False
         c = cmd[i]
         if in_single:
             out.append(c)
@@ -461,7 +479,12 @@ def strip_comments(cmd):
         elif c == '`':
             end = _scan_backticks(cmd, i + 1)[1]
         elif cmd.startswith('${', i):
-            end = _brace_end(cmd, i)
+            end = _brace_end(cmd, i, ends)
+            if end > 0 and (word or i >= quiet):
+                spans.append((end, (quiet, word, dbracket, regex)))
+                word = not _funsub_at(cmd, i)
+                quiet, dbracket, regex = end if word else 0, False, None
+                end = -1
         else:
             end = -1
         if end > i + 1:                            # copied whole (Q254)
@@ -474,17 +497,23 @@ def strip_comments(cmd):
             out.append(c); i += 1
             continue
         if c == '(' and not in_double and i and cmd[i-1] in '$<>':
-            body, end = _scan_dollar_paren(cmd, i + 1)   # `$((` nests in it
+            body, end = _trampoline(                   # `$((` nests in it
+                _scan_dollar_paren_steps(cmd, i + 1), ends)
             if body is not None:
                 closes.add(end - 1)
+                if word:
+                    spans.append((end, (quiet, word, dbracket, regex)))
+                    quiet, word = 0, False
         at_word = (not out or out[-1] in COMMENT_PRECEDERS) and len(out) != glued
         if not in_double and i >= quiet:
             if c == '(' and i and cmd[i-1] in '?*+@!' and not (
                     cmd[i-1] == '!' and _at_command_start(out[:-1])):
                 quiet = _skip_balanced_parens(cmd, i)       # extglob group
                 closes.add(quiet - 1)
-            elif at_word and cmd.startswith('((', i) and _arith_end(cmd, i) > 0:
-                quiet = _arith_end(cmd, i)                  # `(( … ))`
+            elif cmd.startswith('((', i) and (at_word or cmd[i-1:i] == '$'):
+                end = _arith_end(cmd, i)           # `(( … ))` or `$((…))`
+                if at_word or cmd.startswith('))', end - 2):
+                    quiet = end
             if at_word and cmd[i+2:i+3] in ('', ' ', '\t', '\n'):
                 if cmd.startswith('[[', i):
                     dbracket = dbracket or _command_position(cmd, i, closes)
@@ -496,7 +525,8 @@ def strip_comments(cmd):
                 dbracket = False
         if not in_double and c == '#' and at_word and i >= quiet \
                 and not (isinstance(regex, int) and out[-1] not in ' \t\n'):
-            while i < n and cmd[i] != '\n':        # keep the newline itself
+            stop = spans[-1][0] - 1 if spans else n
+            while i < stop and cmd[i] != '\n':     # keep the newline itself
                 i += 1
             continue
         m = _WORD_RE.match(cmd, i) if at_word and not in_double else None
@@ -621,7 +651,8 @@ def _scan_heredoc_delim(text, i):
     return ''.join(chars), strip_tabs, quoted, i
 
 def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
-                         own_level_only=False, bodies=None):
+                         own_level_only=False, bodies=None, places=None,
+                         keep_process=False):
     """Remove heredoc body text from the raw command string, before shlex.
 
     Bash slurps everything between the newline after a `<<WORD` / `<<-WORD`
@@ -682,7 +713,8 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     top level's data gone, since an apostrophe in one opens a quoted run that
     swallows the rest of the scan, and each body whole, since its terminator is
     what lets the next strip disarm it cleanly (Q119). A funsub is copied
-    through whole for the same reason (Q357). The returned string is
+    through whole for the same reason (Q357). A ``<(…)`` counts as the top
+    level's own unless ``keep_process`` is set. The returned string is
     not itself re-strippable — the top level's own `<<WORD` comes back disarmed,
     as it does by default — so re-scan the bodies, never the result. The default
     strips every level, because the callers that hand it to shlex need all of it
@@ -693,8 +725,15 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     subset — the unquoted ones — so it cannot be counted against the `<<WORD`
     operators the tokenizer still sees: one quoted heredoc earlier in the string
     shifts every later body by one. A caller pairing a body with the command it
-    was written on needs the full sequence to index into (Q169). A `<<` in a
-    `${…}` has no body but the tokenizer sees it, so it adds `('', True)`.
+    was written on needs the full sequence to index into (Q169), and a list
+    passed as ``places``, which collects the index in the returned string just
+    past the `<<` of each. Counting the `<<` tokens does not pair them: one in
+    arithmetic or in a `${…}` has no body.
+
+    A line's bodies start after the newline that ends it, and a newline inside a
+    substitution is not that one: the body of `cat <<F $(a⏎b)` starts after the
+    `)`. So each substitution's close is looked up as it opens, with the
+    scanners that find its body.
     """
     if '<<' not in cmd:
         return cmd
@@ -708,8 +747,16 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                                                   # opened with `outer` in_double
     ends = {}                                     # `_brace_end`'s memo
     stack = []                                    # (term, in_double to outer)
+    whole = True                                  # until one never closes
+    # The default mode steps into a backtick span, so a '`' there may close one.
+    openers = '$`<>' if own_level_only else '$<>'
     while i < n:
         c = cmd[i]
+        if stack and isinstance(stack[-1][0], int) and i >= stack[-1][0]:
+            end, in_double, pending, depth, brace, outer = stack.pop()
+            in_single = False
+            out.append(cmd[i:end+1]); last = 'x'; i = max(i, end + 1)
+            continue
         if brace and i >= brace:                  # no quote in it outlasts it
             in_single, in_double, brace = False, outer, 0
         if in_single:
@@ -725,11 +772,18 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
             elif cmd[i-1] != '\n':                # a continuation joins words
                 last = c                          # `\ ` opens no word (Q324)
             continue
-        # A funsub's heredocs are its own as much as a `$(…)` body's are.
-        end = _brace_end(cmd, i) if own_level_only and _funsub_at(cmd, i) \
-            else -1
-        if end > 0:
+        end = _substitution_end(cmd, i, in_double) \
+            if whole and c in openers and len(stack) < MAX_SCANNED else -1
+        whole = whole and end != 0
+        if end > 0 and own_level_only and (
+                keep_process or brace or c not in '<>'):
             out.append(cmd[i:end]); last = 'x'; i = end
+            continue
+        if end > 0:
+            stack.append((end - 1, in_double, pending, depth, brace, outer))
+            in_double = False; pending = []; depth = brace = 0
+            j = _funsub_body_start(cmd, i) if cmd[i+1] == '{' else i + 2
+            out.append(cmd[i:j]); last = SUBST_OPEN; i = j
             continue
         # A substitution body is parsed in its own quote context, so these two
         # openers are recognised whether or not a `"` is still open.
@@ -773,8 +827,6 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                 out.append(cmd[i:i+2]); last = SUBST_OPEN; i += 2
                 continue
             j = i + (3 if cmd.startswith('<<<', i) else 1)
-            if j == i + 1 and cmd.startswith('<<', i):
-                pending.append((None, False, True))   # keeps `bodies` in step
             out.append(cmd[i:j]); last = c; i = j
             continue
         if c == '#' and (last == '' or last in COMMENT_PRECEDERS):
@@ -802,25 +854,24 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                 out.append('<<<'); last = '<'; i += 3
                 continue
             delim, strip_tabs, quoted, end = _scan_heredoc_delim(cmd, i + 2)
-            out.append(cmd[i:end])
+            out += ('<<', cmd[i+2:end])
             i = end
             if delim:
-                pending.append((delim, strip_tabs, quoted))
+                pending.append((delim, strip_tabs, quoted, len(out) - 1))
             last = 'x'
             continue
         if c == '\n':
             out.append('\n'); last = '\n'; i += 1
-            if own_level_only and stack:          # a substitution's own heredoc
+            if own_level_only and stack and stack[-1][0] in (')', '`'):
                 continue
             while pending and i < n:
-                delim, strip_tabs, quoted = pending.pop(0)
-                if delim is None:                 # a `<<` that opened none
-                    end, closed = i, True
-                else:
-                    end, closed = _consume_heredoc_body_ex(
-                        cmd, i, delim, strip_tabs)
+                delim, strip_tabs, quoted, piece = pending.pop(0)
+                end, closed = _consume_heredoc_body_ex(
+                    cmd, i, delim, strip_tabs)
                 if bodies is not None:
                     bodies.append((cmd[i:end], quoted))
+                if places is not None:
+                    places.append(piece)
                 if expanded is not None and not quoted:
                     expanded.append(cmd[i:end])
                 if unterminated is not None and not closed:
@@ -828,6 +879,9 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                 i = end
             continue
         out.append(c); last = c; i += 1
+    if places:
+        starts = [0, *itertools.accumulate(map(len, out))]
+        places[:] = [starts[p] for p in places]
     return ''.join(out)
 
 
@@ -1000,7 +1054,8 @@ def _scan_dollar_paren_steps(text, start, brace=False):
     cmd_pos = True        # bash reads a command just past the `$(`
     clauses = []          # one entry per open `case`: 'in' | 'pat' | 'body'
     pending = []          # heredoc delimiters armed, awaiting their bodies
-    parens = []           # one per open `(`: True for a `$(`, `<(` or `>(`
+    parens = []           # one per open `(`: what `pending` held outside a
+                          # `$(`, `<(` or `>(`, or None for a plain `(`
     brk = True            # a `#` here would start a word, so a comment
     dollar = -2           # index of the last unquoted, unescaped `$`
     frames = []           # the state around each open double-quoted `$(`
@@ -1135,7 +1190,9 @@ def _scan_dollar_paren_steps(text, start, brace=False):
                 cmd_pos = False
                 continue
         if c == '(':
-            parens.append(dollar == i - 1 or text[i-1:i] in ('<', '>'))
+            opens = dollar == i - 1 or text[i-1:i] in ('<', '>')
+            parens.append(pending if opens else None)
+            pending = [] if opens else pending
             cmd_pos = True
             i += 1
             continue
@@ -1150,7 +1207,9 @@ def _scan_dollar_paren_steps(text, start, brace=False):
                 if braces is not None:
                     return (None, start)          # `${ echo ); }`
                 return (text[start:i], i + 1)
-            brk = not parens.pop()                # `$(a)#b` is one word too
+            outer = parens.pop()
+            brk = outer is None                   # `$(a)#b` is one word too
+            pending = pending if brk else outer
             cmd_pos = True
             i += 1
             continue
@@ -1224,6 +1283,23 @@ def _funsub_body_start(text, i):
     ``${|``, which substitutes ``$REPLY`` rather than the output."""
     return i + 3 if text[i+2:i+3] == '|' else i + 2
 
+def _substitution_end(text, i, in_double):
+    """The index just past the command or process substitution opening at
+    ``text[i]``, 0 when it never closes, or -1 when none opens there."""
+    if text[i] == '`':
+        body, end = _scan_backticks(text, i + 1)
+        return 0 if body is None else end
+    if _funsub_at(text, i):
+        return max(_brace_end(text, i), 0)
+    if text[i+1:i+2] != '(' or not (
+            text[i] == '$' or text[i] in '<>' and not in_double
+            and text[i-1:i] not in ('<', '>', '&')):
+        return -1
+    if text.startswith('$((', i) and _arith_end(text, i + 1, in_double) > 0:
+        return -1
+    body, end = _scan_dollar_paren(text, i + 2)
+    return 0 if body is None else end
+
 def _brace_end_steps(text, i, squote=True):
     if _funsub_at(text, i):
         start = _funsub_body_start(text, i)
@@ -1259,6 +1335,8 @@ def _brace_end_steps(text, i, squote=True):
         elif c == '`':
             end = _scan_backticks(text, i + 1)[1]
             end = -1 if end == i + 1 else end
+        elif c in '<>' and text[i+1:i+2] == '(' and squote and not in_double:
+            end = (yield ('p', i + 2), _scan_dollar_paren_steps(text, i + 2))[1]
         elif c == '}' and not in_double:
             return i + 1
         else:
@@ -1764,11 +1842,12 @@ def process_substitutions(text, spans=None):
 
     A ``<`` or ``>`` led by another ``<``, ``>`` or ``&`` is a redirect operator
     (`>>`, `&>`), and bash rejects the ``(`` after one, so it opens nothing. Only
-    the OUTERMOST bodies are returned: a ``$(…)`` or backtick substitution is
-    stepped over whole, and a process substitution inside one is found when the
-    caller recurses into that body. ``spans`` behaves as it does there.
+    the OUTERMOST bodies are returned: a ``$(…)``, a funsub or a backtick
+    substitution is stepped over whole, and a process substitution inside one is
+    found when the caller recurses into that body. ``spans`` behaves as it does
+    there.
     """
-    bodies = []
+    bodies, ends = [], {}
     i, n = 0, len(text)
     in_single = in_double = False
     while i < n:
@@ -1807,6 +1886,10 @@ def process_substitutions(text, spans=None):
             body, end = _scan_backticks(text, i + 1)
             if body is None:
                 break
+            i = end
+            continue
+        end = _brace_end(text, i, ends) if _funsub_at(text, i) else -1
+        if end > 0:
             i = end
             continue
         if (c in '<>' and not in_double and i + 1 < n and text[i + 1] == '('
