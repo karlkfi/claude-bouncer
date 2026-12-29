@@ -318,8 +318,24 @@ PROD_GUARD_OVERRIDE=incident-4711-approved kubectl --context prod-us delete pod 
 The deny message names this escape hatch, so the agent can propose the override — with its reason on the record in the command itself — and the human approves or rejects the prompt.
 The override never turns a deny into a silent allow, and it has no effect on plain asks.
 
+If prod-guard [could not read the command](#when-prod-guard-cannot-read-a-command), the override counts only at the very start.
+
 It must be an inline prefix on the command itself, or an `env` or `sudo` operand (`env PROD_GUARD_OVERRIDE=<reason> kubectl …`).
 Exporting `PROD_GUARD_OVERRIDE` into the session environment does nothing — a deny stays a deny — so it cannot be armed once and left set for every command after it.
+
+### When prod-guard cannot read a command
+
+A bug in prod-guard can make it fail on a command it should judge.
+If the command names a covered tool, it is denied, because a hook that says nothing lets it run.
+The reason tells the agent to split or simplify the command.
+A command that names no covered tool runs as if prod-guard were not there.
+
+Start the command with `PROD_GUARD_OVERRIDE=<reason>;` to get a prompt instead.
+After a failure the override is not found anywhere else in the command, `cd x && PROD_GUARD_OVERRIDE=…` included.
+
+If prod-guard fails on everything, set `PROD_GUARD_DISABLE=1` where you start Claude Code, or in the `env` block of `settings.json`.
+In `bypassPermissions` mode that is the only way past it, since nobody can answer a prompt.
+Please [report the failure](https://github.com/karlkfi/claude-bouncer/issues) with the reason's text, which names the line that failed.
 
 ### Session-scoped override
 

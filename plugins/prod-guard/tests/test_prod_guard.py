@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1929,15 +1930,19 @@ class DefaultValueTests(unittest.TestCase):
         self.assertIn("in time", findings[0][1])
         self.assertEqual((guard._operators, guard._deadline), (False, None))
 
-    def test_a_crash_in_the_second_reading_keeps_the_first(self):
+    def test_a_crash_in_the_second_reading(self):
+        """It is a failure to judge where the command names a covered tool,
+        which `FailedJudgingTests` shows is a deny, and asks elsewhere. A deny
+        the first reading earned needs no second."""
         evaluate = guard.evaluate_command_string
 
         def crash(*args, **kwargs):
             if guard._operators:
                 raise TypeError("forced")
             return evaluate(*args, **kwargs)
-        rows = (("K ${C:-kind-ci}", [guard.ASK]),
-                ("K ${C:-gke_acme}", [guard.ASK] * 2),
+        rows = (("K ${C:-kind-ci}", None),
+                ("K ${C:-gke_acme}", None),
+                ("ls ${C:-kind-ci}", [guard.ASK]),
                 ("K ${C:-PROD}", [guard.DENY]))
         for command, want in rows:
             command = command.replace(
@@ -1945,8 +1950,12 @@ class DefaultValueTests(unittest.TestCase):
             ctx = {"cwd": "/", "command": command}
             with self.subTest(command=command), unittest.mock.patch.object(
                     guard, "evaluate_command_string", crash):
-                findings = guard.judge(command, ctx)[0]
-                self.assertEqual([f[0] for f in findings], want)
+                if want is None:
+                    with self.assertRaisesRegex(TypeError, "forced"):
+                        guard.judge(command, ctx)
+                else:
+                    findings = guard.judge(command, ctx)[0]
+                    self.assertEqual([f[0] for f in findings], want)
                 self.assertEqual(guard._operators, False)
         loop = "for i in 1 2 3; do export A=${A=${A=${A?$A}}}; done; "
         self.check([(loop + "K PROD", "deny"),
@@ -4834,6 +4843,112 @@ class DamagedConfigTests(unittest.TestCase):
             f.write("ref: refs/heads/a\n")
         self.assertEqual(run_hook("gh repo delete", home=home, cwd=home)[0],
                          "deny")
+
+
+class FailedJudgingTests(unittest.TestCase):
+    """A hook that says nothing lets the command run, so a guard that fails
+    while judging one denies. Each test plants an error in a copy of the hook."""
+
+    PROD = "kubectl --context gke_acme_prod-us delete ns x"
+
+    def run_faulty(self, command, fault, **kwargs):
+        plugin = Path(tempfile.mkdtemp()) / "prod-guard"
+        self.addCleanup(shutil.rmtree, plugin.parent)
+        for part in ("scripts", "lib"):
+            shutil.copytree(REPO / part, plugin / part)
+        script = plugin / "scripts" / SCRIPT.name
+        main = "\nif __name__ == '__main__':"
+        text = script.read_text(encoding="utf-8")
+        self.assertEqual(text.count(main), 1)
+        script.write_text(text.replace(main, "\n" + fault + main),
+                          encoding="utf-8")
+        kwargs.setdefault("env_extra", {"PROD_GUARD_DEBUG": "0"})
+        with unittest.mock.patch.dict(globals(), SCRIPT=script):
+            return run_hook(command, **kwargs)
+
+    @staticmethod
+    def broken(name, error="IndexError"):
+        return "def %s(*args, **kwargs):\n    raise %s\n" % (name, error)
+
+    def test_it_denies_wherever_it_fails(self):
+        for name in ("_tokenize", "segment_layout", "evaluate_command_string",
+                     "classify", "judge", "decide", "note_discarded_writes"):
+            for error in ("IndexError", "RecursionError", "MemoryError",
+                          "OutOfTime"):
+                with self.subTest(name=name, error=error):
+                    decision, reason = self.run_faulty(
+                        self.PROD, self.broken(name, error))
+                    self.assertEqual(decision, "deny")
+                    self.assertRegex(
+                        reason, r"^prod-guard: could not read this command, "
+                        r"which names `kubectl`.*\(%s at .*PROD_GUARD_OVERRIDE="
+                        % error)
+
+    def test_the_override_gives_a_prompt(self):
+        fault = self.broken("_tokenize")
+        for head, want in (
+                ("PROD_GUARD_OVERRIDE=why ", "ask"),
+                ("PROD_GUARD_OVERRIDE=why; ", "ask"),
+                ("PROD_GUARD_SESSION_OVERRIDE=why ", "ask"),
+                ("PROD_GUARD_OVERRIDE= ", "deny"),
+                ("# PROD_GUARD_OVERRIDE=why\n", "deny"),
+                ("echo PROD_GUARD_OVERRIDE=why; ", "deny"),
+                ("cd x && PROD_GUARD_OVERRIDE=why ", "deny")):
+            with self.subTest(head=head):
+                self.assertEqual(
+                    self.run_faulty(head + self.PROD, fault)[0], want)
+        decision, reason = self.run_faulty(
+            "PROD_GUARD_OVERRIDE=why " + self.PROD, fault,
+            permission_mode="bypassPermissions")
+        self.assertEqual(decision, "deny")
+        self.assertNotIn("PROD_GUARD_OVERRIDE", reason)
+
+    def test_a_deny_says_which_writes_did_not_happen(self):
+        self.assertIn("`> out.txt`", self.run_faulty(
+            self.PROD + " > out.txt", self.broken("segment_layout"))[1])
+
+    def test_a_failed_grant_lookup_does_not_lift_a_deny(self):
+        self.assertEqual(self.run_faulty(
+            "PROD_GUARD_SESSION_OVERRIDE=why " + self.PROD,
+            self.broken("load_session_grants"))[0], "ask")
+
+    def test_only_a_command_that_names_a_covered_tool(self):
+        fault = self.broken("_tokenize")
+        for command, want in (
+                ("ls -la", None), ("npm test", None),
+                ("cat docs/kubectl-notes.md", None), ("mykubectl x", None),
+                ("k\\ubectl delete ns x", "deny"),
+                ("kube\\\nctl delete ns x", "deny"),
+                ("/usr/bin/'kubectl' delete ns x", "deny"),
+                ('bash -c "helm uninstall x"', "deny"),
+                ("kubectl get pods", "deny")):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_faulty(command, fault)[0], want)
+
+    def test_an_error_in_the_second_reading(self):
+        fault = ("first = evaluate_command_string\n"
+                 "def evaluate_command_string(*args):\n"
+                 "    if _operators:\n        raise IndexError\n"
+                 "    return first(*args)\n")
+        self.assertEqual(self.run_faulty(
+            "kubectl --context ${C:-kind-ci} get pods", fault)[0], "deny")
+        self.assertEqual(self.run_faulty("ls ${C:-x}", fault)[0], "ask")
+
+    def test_what_stays_silent(self):
+        payload = {"tool_name": "Bash", "hook_event_name": "PostToolUse",
+                   "tool_input": {"command":
+                                  "PROD_GUARD_SESSION_OVERRIDE=a " + self.PROD}}
+        fault = self.broken("_tokenize")
+        self.assertIsNone(self.run_faulty(None, fault, payload=payload)[0])
+        self.assertIsNone(self.run_faulty(None, fault, payload="not json")[0])
+        self.assertIsNone(self.run_faulty(
+            self.PROD, fault, env_extra={"PROD_GUARD_DEBUG": "0",
+                                         "PROD_GUARD_DISABLE": "1"})[0])
+
+    def test_debug_shows_the_error(self):
+        with self.assertRaisesRegex(AssertionError, "IndexError"):
+            self.run_faulty(self.PROD, self.broken("_tokenize"),
+                            env_extra={"PROD_GUARD_DEBUG": "1"})
 
 
 class BypassBatteryTests(unittest.TestCase):
