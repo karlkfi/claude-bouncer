@@ -721,6 +721,7 @@ _OP_UNITS = ('&>>', '<<<', '&&', '||', '|&', ';;', '>>', '<<', '>&', '<&',
              '&>', '>|', '(', ')', '|', '&', ';', '\n', '>', '<')
 _LIST_OPS = frozenset({';', '\n', ';;', '&&', '||', '&', '|', '|&'})
 _PIPE_OPS = frozenset({'|', '|&'})
+_REDIRECTS = frozenset(_OP_UNITS) - _LIST_OPS - {'(', ')'}
 
 
 def _op_units(tok):
@@ -826,6 +827,9 @@ def segment_layout(tokens):
     stripped, opens, closes, nest = [], {}, {}, []
     stack, case_parens, shut = [], [], {}
     parens = [(-1, k) for k, u in enumerate(ops) if u == '(']
+    # Whether each lists plain words: an array's does, and so does a pattern
+    # group in it. A `<( … )` in it runs commands.
+    listing = [False] * len(parens)
     # The segments that list plain words, whether a `[[` is still open, and
     # whether each open `case` stands at a pattern.
     elements, testing, patterns = set(), False, []
@@ -833,23 +837,28 @@ def segment_layout(tokens):
         words, body = strip_keywords(group)
         tests = [k for k, w in enumerate(words, 1) if w in ('[[', 'case')
                  and words[max(k - 2, 0):k - 1] != ['function']]
-        # An array and a `case` pattern list plain words, and what `case` or
-        # `[[` tests is no command. None has a word that opens or closes a
-        # block.
-        if parens and parens[-1][1] == 0 and parens[-1][0] >= 0 \
-                and is_assignment(segs[parens[-1][0]][0][-1]) \
+        # An array and a `case` pattern list plain words, a redirect names a
+        # file, and what `case` or `[[` tests is no command. None has a word
+        # that opens or closes a block.
+        before = (segs[i - 1][1] if i else ops)[-1:]
+        if _REDIRECTS.intersection(before) \
+                or listing[-1:] == [True] \
                 or patterns and patterns[-1] and stack[-1][1] == 'case' \
-                and (words[:1] != ['esac']
-                     or segs[i - 1][1][-1:] in (['('], ['|'])):
+                and (words[:1] != ['esac'] or before in (['('], ['|'])):
             elements.add(i)
             words = []
         elif testing and _TEST_WORDS.intersection(
                 [w for w in group if w != '!'][1:2]):
             words, body = [], ['[[', *group]
+        elif testing:
+            elements.add(i)
+            words = []
         elif tests:
             at = tests[0]
             words, body = group[:at], group[at:] and ['[[', *group[at:]]
             testing = words[-1] == '[['
+            if words[-1] == 'case' and group[-1] == 'esac':
+                words = words[:-1]
         testing = testing and ']]' not in group
         stripped.append((words, body))
         nest.append(tuple(parens))
@@ -866,7 +875,7 @@ def segment_layout(tokens):
                 opens.setdefault(i, []).append(str(w))
                 if w == 'case':
                     case_parens.append(len(parens))
-                    patterns.append(group[-1] != 'esac')
+                    patterns.append(True)
         if body and body[0] in BLOCK_HEADS and i not in elements \
                 and getattr(body[0], 'quoted_from', None) is None:
             stack.append((i, 'for'))
@@ -874,11 +883,14 @@ def segment_layout(tokens):
         for k, u in enumerate(units):
             if u == '(':
                 parens.append((i, k))
+                listing.append(k == 0 and (listing[-1:] == [True]
+                                           or is_assignment(group[-1])))
             elif u == ')':
                 # A `case` pattern's `)` opened nothing, so it closes nothing.
                 if parens and not (case_parens
                                    and len(parens) <= case_parens[-1]):
                     shut[parens.pop()] = i, k
+                    listing.pop()
         if stack and stack[-1][1] == 'case':
             patterns[-1] = ';;' in units or ';&' in ''.join(units) \
                 or patterns[-1] and ')' not in units

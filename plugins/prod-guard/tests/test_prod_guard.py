@@ -2287,12 +2287,29 @@ class HelperArgumentTests(unittest.TestCase):
         places = ("case $1 in x|%s) :;; esac",
                   "case $1 in x) :;; (%s) :;; esac", "case %s in x) :;; esac",
                   "a=(%s)", "a=(\n%s\nx\n)", "[[ %s == x ]]",
-                  "[[ -n x && %s == x ]]", "echo %s")
+                  "[[ -n x && %s == x ]]", "[[ $1 =~ ^(on|%s)$ ]]",
+                  "[[ a && ( %s ) ]]", "[[ a && ! %s && b ]]",
+                  "[[ $1 =~ x|%s|y ]]", "a=(@(a|%s))", "a=(x+(%s)y)",
+                  "echo a > %s", "> %s echo a", "echo %s")
         calls = (("K ${1:-kind-ci}; }; f PROD", "deny"),
                  ('"$@"; }; f kubectl --context kind-b get ns', None))
         self.check([("f() { %s; %s" % (place % word, call), want)
                     for place in places for word in words
                     for call, want in calls])
+
+    def test_what_is_a_command_beside_a_plain_word(self):
+        self.check([
+            ("[[ a && ( $(K PROD) ) ]]", "deny"), (">done K PROD", "deny"),
+            ("echo a > done; K PROD", "deny"),
+            ("a=(<(if true; then K PROD; fi) done)", "deny"),
+            ("a=(x <(C=PROD; K $C))", "deny"),
+            ("a=1; (f() { K ${1:-kind-ci}; }; f PROD)", "deny")])
+
+    def test_a_case_with_no_arm(self):
+        self.check([
+            ("f() { case x in esac; K ${1:-kind-ci}; }; f PROD", "deny"),
+            ("f() { return; C=kind-b; case x in esac; }; f kind-b; K kind-b",
+             None)])
 
     def test_a_keyword_that_hid_a_later_delete(self):
         last = "kubectl delete ns x --context ${C:-kind-ci}"
