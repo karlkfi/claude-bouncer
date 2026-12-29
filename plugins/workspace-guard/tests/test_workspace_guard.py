@@ -6341,6 +6341,25 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual("deny", self._decision(
                     cmd.replace("%s", sh(self.workspace))))
 
+    def test_a_group_after_a_loop_whose_do_was_read_as_a_word(self):
+        """Q471: the hook crashed here, which left the string unjudged. bash
+        runs all but the first, which it rejects after running line one."""
+        for cmd in ("cat ../x\nfor i in 1 2 do cat x; done; { cat in.txt; }",
+                    "for i do true; done; { cat ../x; }",
+                    "select i do true; done; { cat ../x; }",
+                    "for i do true; done | { cat ../x; }",
+                    "for i do true; done; f() { cat ../x; }; f",
+                    "f() for i do true; done; { cat ../x; }",
+                    "(for i do true; done; { cat ../x; })",
+                    "for i do for j do true; done; done; { cat ../x; }"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("ask", self._decision(cmd))
+            with self.subTest(cmd=cmd, inside=True):
+                self.assertEqual("allow", self._decision(
+                    cmd.replace("../x", "in.txt")))
+        self.assertEqual("ask", self._decision(
+            "bash -c 'for i do true; done; { cat ../x; }'"))
+
     def test_a_loop_closed_beside_another_compound(self):
         # Only the outermost compound a group closes is the piped subshell.
         for cmd in ("for i in 1 2; { cat x; cd ..; } | cat",
