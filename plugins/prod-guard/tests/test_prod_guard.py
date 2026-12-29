@@ -6161,11 +6161,13 @@ class SpecialCaseTests(unittest.TestCase):
 
     def test_an_empty_subshell_behind_a_list_operator(self):
         """`a && ( ) x` is a syntax error to bash, which has run the lines
-        above it by then. zsh runs `a && () { …; }` (Q541)."""
+        above it by then, and `a && (( )) >f` is not. zsh runs
+        `a && () { …; }` (Q541)."""
         home = make_home(kubeconfig=KUBECONFIG_KIND)
         k = "kubectl --context gke_acme_prod-us delete ns x"
         for cmd in (k + "\na && ( ) x", k + "\na || ( ) x",
-                    "cd x && () { %s; }" % k, k + "\na && ( ( ) b )"):
+                    "cd x && () { %s; }" % k, k + "\na && ( ( ) b )",
+                    "true && (( )) >/dev/null; " + k, k + "\na && ) x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(run_hook(cmd, home=home)[0], "deny")
         for cmd in ("a && ( ) x", "cd x && () { ls; }"):
