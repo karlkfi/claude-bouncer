@@ -145,21 +145,44 @@ def _config_paths():
     return paths
 
 
+def _open_text(path):
+    """`path` open for reading, or OSError. A byte that is not text loses
+    itself and not the file, and a byte order mark is dropped."""
+    try:
+        return open(path, encoding='utf-8-sig', errors='replace')
+    except ValueError as error:  # a NUL in the path
+        raise OSError(str(error)) from None
+
+
+def _read_json(path):
+    """The object a JSON file holds, or {} when it is missing, does not parse
+    or holds something else."""
+    try:
+        with _open_text(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _pattern_list(value):
+    """The patterns a config key holds. One string is one pattern."""
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, list):
+        return []
+    return [p for p in value if isinstance(p, str)]
+
+
 def _load_config_file(path):
     """Read {"prod": [...], "nonprod": [...]} from a JSON config file.
 
-    Any error (missing file, bad JSON, wrong shape) loses only that source:
-    fail-open on config infrastructure, but the built-in patterns still apply
-    so the boundary never disappears because of a typo.
+    A bad file loses only that source and a bad key only that key: fail-open
+    on config infrastructure, but the built-in patterns still apply so the
+    boundary never disappears because of a typo.
     """
-    try:
-        with open(path, encoding='utf-8') as f:
-            data = json.load(f)
-        prod = [p for p in data.get('prod', []) if isinstance(p, str)]
-        nonprod = [p for p in data.get('nonprod', []) if isinstance(p, str)]
-        return prod, nonprod
-    except (OSError, ValueError, AttributeError):
-        return [], []
+    data = _read_json(path)
+    return _pattern_list(data.get('prod')), _pattern_list(data.get('nonprod'))
 
 
 def _split_pattern_list(raw):
@@ -173,7 +196,7 @@ def _compile(patterns):
     for p in patterns:
         try:
             out.append(re.compile(p, re.IGNORECASE))
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             continue  # a broken pattern loses itself, not the whole list
     return out
 
@@ -221,15 +244,9 @@ def gh_strict_enabled(seg_env):
     val = seg_env.get('PROD_GUARD_GH_STRICT') or os.environ.get('PROD_GUARD_GH_STRICT')
     if val and val.strip().lower() in _TRUTHY:
         return True
-    for path in _config_paths():
-        try:
-            with open(path, encoding='utf-8') as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            continue  # fail OPEN on a bad/missing config; the tier stays on
-        if isinstance(data, dict) and data.get('gh_strict') is True:
-            return True
-    return False
+    # A bad or missing config leaves the tier on.
+    return any(_read_json(path).get('gh_strict') is True
+               for path in _config_paths())
 
 
 # `echo` and one plain word, which is what it prints.
@@ -2805,7 +2822,7 @@ def kube_current_context(seg_env):
     if not paths:
         return None
     try:
-        with open(paths[0], encoding='utf-8') as f:
+        with _open_text(paths[0]) as f:
             for line in f:
                 m = re.match(r'^current-context:\s*["\']?([^"\'\n#]+)', line)
                 if m:
@@ -2838,7 +2855,7 @@ def _parse_kubeconfig(path):
     to classify, never removes one."""
     ctx_to_cluster, cluster_to_server = {}, {}
     try:
-        with open(path, encoding='utf-8') as f:
+        with _open_text(path) as f:
             lines = f.readlines()
     except OSError:
         return ctx_to_cluster, cluster_to_server
@@ -2927,13 +2944,12 @@ def gcloud_active_project():
     name = os.environ.get('CLOUDSDK_ACTIVE_CONFIG_NAME')
     if not name:
         try:
-            with open(os.path.join(cfg_dir, 'active_config'), encoding='utf-8') as f:
+            with _open_text(os.path.join(cfg_dir, 'active_config')) as f:
                 name = f.read().strip()
         except OSError:
             name = 'default'
     try:
-        with open(os.path.join(cfg_dir, 'configurations', 'config_' + name),
-                  encoding='utf-8') as f:
+        with _open_text(os.path.join(cfg_dir, 'configurations', 'config_' + name)) as f:
             for line in f:
                 m = re.match(r'^\s*project\s*=\s*(\S+)', line)
                 if m:
@@ -2951,11 +2967,8 @@ def docker_current_context():
         if not home:
             return None
         cfg_dir = os.path.join(home, '.docker')
-    try:
-        with open(os.path.join(cfg_dir, 'config.json'), encoding='utf-8') as f:
-            return json.load(f).get('currentContext')
-    except (OSError, ValueError):
-        return None
+    name = _read_json(os.path.join(cfg_dir, 'config.json')).get('currentContext')
+    return name if isinstance(name, str) else None
 
 
 def argocd_current_context():
@@ -2965,7 +2978,7 @@ def argocd_current_context():
         return None
     path = os.path.join(home, '.config', 'argocd', 'config')
     try:
-        with open(path, encoding='utf-8') as f:
+        with _open_text(path) as f:
             for line in f:
                 m = re.match(r'^current-context:\s*["\']?([^"\'\n#]+)', line)
                 if m:
@@ -2976,20 +2989,17 @@ def argocd_current_context():
 
 
 def az_default_subscription():
-    """Name of the default subscription in ~/.azure/azureProfile.json.
-    Azure CLI writes the file with a UTF-8 BOM, hence utf-8-sig."""
+    """Name of the default subscription in ~/.azure/azureProfile.json, which
+    the Azure CLI writes with a UTF-8 byte order mark."""
     home = os.environ.get('HOME')
     if not home:
         return None
     path = os.path.join(home, '.azure', 'azureProfile.json')
-    try:
-        with open(path, encoding='utf-8-sig') as f:
-            data = json.load(f)
-        for sub in data.get('subscriptions', []):
-            if sub.get('isDefault'):
-                return sub.get('name') or sub.get('id')
-    except (OSError, ValueError, AttributeError):
-        return None
+    subs = _read_json(path).get('subscriptions')
+    for sub in subs if isinstance(subs, list) else ():
+        if isinstance(sub, dict) and sub.get('isDefault'):
+            name = sub.get('name') or sub.get('id')
+            return name if isinstance(name, str) else None
     return None
 
 
@@ -3008,7 +3018,7 @@ def _parse_ini_sections(path):
     value (AWS does not strip them). Unreadable/missing -> {} (fail OPEN)."""
     sections = {}
     try:
-        with open(path, encoding='utf-8') as f:
+        with _open_text(path) as f:
             cur = None
             for line in f:
                 s = line.strip()
@@ -3095,7 +3105,8 @@ def git_remote_url(cwd):
     try:
         r = subprocess.run(
             ['git', '-C', cwd or '.', 'config', '--get', 'remote.origin.url'],
-            capture_output=True, text=True, timeout=3, check=False)
+            capture_output=True, text=True, errors='replace', timeout=3,
+            check=False)
         url = r.stdout.strip()
         return url or None
     except (OSError, subprocess.SubprocessError):
@@ -3106,8 +3117,7 @@ def terraform_workspace(cwd):
     """Workspace pinned by the working directory's .terraform/environment
     file (what `terraform workspace select` writes). Absent -> None."""
     try:
-        with open(os.path.join(cwd or '.', '.terraform', 'environment'),
-                  encoding='utf-8') as f:
+        with _open_text(os.path.join(cwd or '.', '.terraform', 'environment')) as f:
             ws = f.read().strip()
             return ws or None
     except OSError:
@@ -3138,14 +3148,7 @@ def terraform_backend(cwd):
     None when there is no initialized remote backend: missing/unreadable file,
     malformed JSON, no `backend` object, or a `local` backend. Fail OPEN."""
     path = os.path.join(cwd or '.', '.terraform', 'terraform.tfstate')
-    try:
-        with open(path, encoding='utf-8') as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    be = data.get('backend')
+    be = _read_json(path).get('backend')
     if not isinstance(be, dict):
         return None
     btype = be.get('type')
@@ -3221,13 +3224,9 @@ def _pulumi_project_name(path, ext):
     stripped, block maps skipped). None if unreadable or unnamed — fail OPEN."""
     try:
         if ext == '.json':
-            with open(path, encoding='utf-8') as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                name = data.get('name')
-                return name if isinstance(name, str) and name else None
-            return None
-        with open(path, encoding='utf-8') as f:
+            name = _read_json(path).get('name')
+            return name if isinstance(name, str) and name else None
+        with _open_text(path) as f:
             for line in f:
                 m = re.match(r'^name:\s*["\']?([^"\'\n#]+)', line)
                 if m:
@@ -3272,14 +3271,7 @@ def pulumi_selected_stack(seg_env, cwd):
     digest = hashlib.sha1(path.encode('utf-8')).hexdigest()  # noqa: S324
     wfile = os.path.join(phome, 'workspaces',
                          '%s-%s-workspace.json' % (name, digest))
-    try:
-        with open(wfile, encoding='utf-8') as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    stack = data.get('stack')
+    stack = _read_json(wfile).get('stack')
     return stack if isinstance(stack, str) and stack else None
 
 
@@ -4432,7 +4424,7 @@ def _ini_inventory(path):
     """`inventory = <value>` under `[defaults]` in an ansible.cfg (INI). None
     if absent/unreadable — fail OPEN."""
     try:
-        with open(path, encoding='utf-8') as f:
+        with _open_text(path) as f:
             section = None
             for line in f:
                 s = line.strip()

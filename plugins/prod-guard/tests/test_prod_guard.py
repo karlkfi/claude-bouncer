@@ -4686,6 +4686,143 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual(decision, "deny")
 
 
+class DamagedConfigTests(unittest.TestCase):
+    """A file the guard reads for a target may hold anything. What is wrong in
+    it is lost, and the command is still judged: `run_hook` fails on a crash."""
+
+    PROD = "kubectl --context gke_acme_prod-us delete ns x"
+
+    def home(self, path, content):
+        home = make_home()
+        path = os.path.join(home, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+        return home
+
+    def test_a_bad_key_loses_only_itself(self):
+        clears = "kubectl --context acme-prod-sandbox delete ns x"
+        adds = "kubectl --context bluefin delete ns x"
+        for bad in (b"null", b"3", b"true", b"{}", b"[null, 3]",
+                    b'["a{99999999999}"]', b'["("]',
+                    b'["' + b"(" * 5000 + b")" * 5000 + b'"]'):
+            with self.subTest(bad=bad[:20]):
+                home = self.home(".claude/prod-guard.json",
+                                 b'{"prod": %s, "nonprod": ["sandbox"]}' % bad)
+                self.assertEqual(run_hook(self.PROD, home=home)[0], "deny")
+                self.assertIsNone(run_hook(clears, home=home)[0])
+                home = self.home(".claude/prod-guard.json",
+                                 b'{"nonprod": %s, "prod": ["bluefin"]}' % bad)
+                self.assertEqual(run_hook(self.PROD, home=home)[0], "deny")
+                self.assertEqual(run_hook(clears, home=home)[0], "deny")
+                self.assertEqual(run_hook(adds, home=home)[0], "deny")
+
+    def test_every_source_of_config_survives_a_bad_key(self):
+        path = "x/.claude/prod-guard.json"
+        for bad in (b'{"prod": null}', b'{"prod": 3}', b"[1]", b"null",
+                    b'{"prod": ["\xe9"]}', b"[" * 100000):
+            for env in ({}, {"CLAUDE_PROJECT_DIR": "x"},
+                        {"PROD_GUARD_CONFIG": path}):
+                with self.subTest(bad=bad[:20], env=env):
+                    home = self.home(path if env else path[2:], bad)
+                    env = {k: os.path.join(home, v) for k, v in env.items()}
+                    self.assertEqual(run_hook(
+                        self.PROD, home=home, env_extra=env)[0], "deny")
+
+    def test_a_byte_order_mark_does_not_lose_the_file(self):
+        home = self.home(".claude/prod-guard.json",
+                         b'\xef\xbb\xbf{"prod": ["bluefin"]}')
+        self.assertEqual(run_hook("kubectl --context bluefin delete ns x",
+                                  home=home)[0], "deny")
+
+    def test_one_string_is_one_pattern(self):
+        # Read a letter at a time, `"nonprod": "kind"` cleared every name with
+        # a `k`, `i`, `n` or `d` in it.
+        home = self.home(".claude/prod-guard.json",
+                         b'{"prod": "bluefin", "nonprod": "kind"}')
+        self.assertEqual(run_hook(self.PROD, home=home)[0], "deny")
+        for context, want in (("bluefin", "deny"), ("kind-prod", None),
+                              ("mule", "ask")):
+            with self.subTest(context=context):
+                self.assertEqual(run_hook(
+                    "kubectl --context %s delete ns x" % context,
+                    home=home)[0], want)
+
+    def test_a_byte_that_is_not_text_loses_only_itself(self):
+        junk = b"# caf\xe9\n"
+        for path, content, command in (
+                (".kube/config", b"current-context: gke_acme_prod-us\n",
+                 "kubectl delete ns x"),
+                (".config/gcloud/configurations/config_default",
+                 b"[core]\nproject = acme-prod\n",
+                 "gcloud compute instances delete a"),
+                (".config/argocd/config", b"current-context: argocd.prod.x\n",
+                 "argocd app delete a"),
+                (".aws/config", b"[default]\nrole_arn = acme-prod\n",
+                 "aws s3 rm s3://a/b"),
+                ("ansible.cfg", b"[defaults]\ninventory = acme-prod\n",
+                 "ansible-playbook a.yml")):
+            with self.subTest(path=path):
+                home = self.home(path, junk + content)
+                decision, reason = run_hook(command, home=home, cwd=home)
+                self.assertEqual(decision, "deny")
+                self.assertIn(content.split()[-1].decode(), reason)
+
+    def test_a_kubeconfig_server_is_read_past_a_bad_byte(self):
+        home = self.home(".kube/config", b"# caf\xe9\nclusters:\n"
+                         b"- cluster:\n    server: https://acme-prod.x\n"
+                         b"  name: c\ncontexts:\n- context:\n    cluster: c\n"
+                         b"  name: blue\n")
+        self.assertEqual(run_hook("kubectl --context blue delete ns x",
+                                  home=home)[0], "deny")
+
+    def test_a_target_file_that_holds_nothing_usable(self):
+        """Judged as though the file were not there."""
+        for path, bad, command in (
+                (".docker/config.json", b"null", "docker rm a"),
+                (".docker/config.json", b'{"currentContext": [1]}',
+                 "docker rm a"),
+                (".azure/azureProfile.json", b'{"subscriptions": 3}',
+                 "az vm delete -n a"),
+                (".azure/azureProfile.json",
+                 b'{"subscriptions": [null, {"isDefault": true, "id": 3}]}',
+                 "az vm delete -n a"),
+                (".config/gcloud/active_config", b"\0\xff",
+                 "gcloud compute instances delete a"),
+                (".terraform/environment", b"\xff\xfe", "terraform apply"),
+                (".terraform/terraform.tfstate", b'{"backend": {"type": 3}}',
+                 "terraform apply"),
+                ("Pulumi.json", b"[1]", "pulumi up"),
+                ("Pulumi.yaml", b"\xff\xfe", "pulumi up")):
+            with self.subTest(path=path, bad=bad):
+                none = make_home()
+                home = self.home(path, bad)
+                self.assertEqual(run_hook(command, home=home, cwd=home)[0],
+                                 run_hook(command, home=none, cwd=none)[0])
+
+    def test_a_pulumi_workspace_file_that_holds_no_object(self):
+        home = make_home()
+        path = pulumi_workspace_path(home, home, "acme")
+        self.assertEqual(run_hook("pulumi up", home=home, cwd=home)[0], "deny")
+        for bad in (b"null", b"[1]", b"\xff", b"[" * 100000):
+            with self.subTest(bad=bad[:9]):
+                with open(path, "wb") as f:
+                    f.write(bad)
+                self.assertEqual(run_hook("pulumi up", home=home,
+                                          cwd=home)[0], "deny")
+
+    def test_a_remote_url_that_is_not_text(self):
+        home = self.home(".git/config", b'[remote "origin"]\n'
+                         b"\turl = https://github.com/acme/prod-\xe9.git\n")
+        for d in ("objects", "refs"):
+            os.makedirs(os.path.join(home, ".git", d))
+        with open(os.path.join(home, ".git", "HEAD"), "w",
+                  encoding="utf-8") as f:
+            f.write("ref: refs/heads/a\n")
+        self.assertEqual(run_hook("gh repo delete", home=home, cwd=home)[0],
+                         "deny")
+
+
 class BypassBatteryTests(unittest.TestCase):
     """Adversarial command shapes: every case here is a form an agent (or a
     prompt-injected agent) could plausibly emit to slip a prod mutation past

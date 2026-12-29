@@ -302,7 +302,7 @@ Config file schema:
 It can also be set with `PROD_GUARD_GH_STRICT=1`.
 Like the pattern lists it is strengthening-only: any source can turn it on and none can turn it off (loosening the boundary is a code change, not config drift).
 
-A malformed config file loses only itself — the built-in patterns still apply, so a typo never removes the boundary (fail-open on infrastructure, fail-closed on the decision).
+A malformed config file loses only itself, and a bad value only its key — the built-in patterns still apply, so a typo never removes the boundary (fail-open on infrastructure, fail-closed on the decision).
 
 `PROD_GUARD_DISABLE=1` in the session environment disables the hook entirely (for CI runs that manage their own credentials scoping, for example).
 
