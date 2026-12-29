@@ -6042,6 +6042,55 @@ class SpecialCaseTests(unittest.TestCase):
             with self.subTest(mid=mid):
                 self.assertIsNone(run_hook(pre + mid + use, home=home)[0])
 
+    def test_a_pipe_joins_two_commands_and_not_the_list(self):
+        """`A && B | C` pipes B alone, so A runs in the shell. In `A && B &`
+        both run in one background shell (Q493)."""
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        k = "kubectl --context $C delete ns x"
+        prod, kind = "C=gke_acme_prod-us", "C=kind-ci"
+        held = 'X="kubectl --context gke_acme_prod-us delete ns x"'
+        for cmd in (
+                "%s && $X | cat" % held, "%s && %s | cat" % (prod, k),
+                "%s && %s | cat && %s" % (prod, "true", k),
+                "false || %s && %s | cat" % (prod, k),
+                "%s && { %s | cat; }" % (prod, k),
+                "{ %s; } && %s | cat" % (prod, k),
+                "%s; %s && true | cat; %s" % (kind, prod, k),
+                "%s; %s && ( true ) | cat; %s" % (kind, prod, k),
+                "%s; f() { %s; }; f && true | cat; %s" % (kind, prod, k),
+                # The list in the background holds what it assigns,
+                "%s && %s &" % (prod, k), "{ %s; } && %s &" % (prod, k),
+                "true | true && %s && %s &" % (prod, k),
+                "%s && %s | cat &" % (prod, k),
+                "( %s && %s & )" % (prod, k),
+                "case x in x) %s && %s & ;; esac" % (prod, k),
+                # and the shell after it sees none of that.
+                "%s; %s && true & %s" % (prod, kind, k),
+                "%s; %s && { true; } & %s" % (prod, kind, k),
+                "%s; %s && true | cat & %s" % (prod, kind, k),
+                "%s; %s && ( true ) & %s" % (prod, kind, k),
+                "%s; { %s; } && true & %s" % (prod, kind, k),
+                "%s; true | { %s; } && true & %s" % (prod, kind, k),
+                "%s; true | { %s; } && %s &" % (prod, kind, k),
+                "%s; %s | true && true; %s" % (prod, kind, k)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], "deny")
+        for cmd in (
+                "%s; %s && %s | cat" % (prod, kind, k),
+                "%s; %s && true | cat; %s" % (prod, kind, k),
+                "%s; %s && ( true | cat ); %s" % (prod, kind, k),
+                "%s; %s && %s &" % (prod, kind, k),
+                "%s; %s && true & %s" % (kind, prod, k),
+                "%s && true & %s && %s &" % (prod, kind, k)):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_hook(cmd, home=home)[0])
+
+    def test_a_long_list_is_walked_once(self):
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        self.assertEqual(run_hook(
+            "true && " * 12000 + "\nkubectl --context gke_acme_prod-us "
+            "delete ns x", home=home)[0], "deny")
+
     def test_a_subshell_assignment_reaches_the_rest_of_the_subshell(self):
         # And stops at its `)`, which the test above holds (Q323). bash 5.3.15
         # prints the assigned value for `$C` inside each of these.

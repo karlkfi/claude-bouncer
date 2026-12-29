@@ -816,10 +816,37 @@ def segment_layout(tokens):
         before = segs[first - 1][1] if first else ops
         if not opened and any(u in _PIPE_OPS for u in before[-1:]):
             return True
-        op, k = list_op(last, after)
-        while op in ('&&', '||') and k + 1 < len(segs):
-            op, k = list_op(k + 1)
+        op, _ = list_op(last, after)
         return op in _PIPE_OPS or op == '&'
+
+    ends_at = {}
+
+    def background(last, after=0):
+        """Where the background shell ends that the list from the command
+        ending at segment `last` runs in, or None. A `|` joins two commands of
+        the list and no more (Q493)."""
+        passed, end = [], None
+        while (last, after) not in ends_at:
+            passed.append((last, after))
+            op, k = list_op(last, after)
+            if op == '&':
+                end = k + 1
+            if op not in ('&&', '||', '|', '|&') or k + 1 >= len(segs):
+                break
+            units = segs[k][1]
+            at = units.index(op, after if k == last else 0) + 1
+            # The command behind it may be a block or a `( … )`.
+            if units[at:at + 1] == ['(']:
+                if (k, at) not in shut:
+                    break
+                last, after = shut[k, at]
+                after += 1
+            else:
+                last, after = span.get(k + 1, [k + 1])[-1], 0
+        else:
+            end = ends_at[last, after]
+        ends_at.update(dict.fromkeys(passed, end))
+        return end
 
     # Pair openers with closers and track parentheses, in one walk.
     # Each open `(` is named by where it stands, so two sibling subshells at
@@ -905,7 +932,15 @@ def segment_layout(tokens):
     # of it one may be closed where the walk above did not see it.
     last_brace = max((i for i, t in enumerate(tokens) if t == '}'), default=-1)
 
+    def gather(first, last):
+        """Open the shell of the list ending in `&` that starts here."""
+        end = background(last)
+        if list_op(last)[0] != '&' and end is not None \
+                and all(f[0] != end for f in forks):
+            forks.append((end, len(nest[first]), first))
+
     def fork(first, last, opened):
+        gather(first, last)
         if apart(first, last, opened):
             end = last if first in closes.get(last, ()) else len(segs)
             forks.append((end, len(nest[first]), first))
@@ -984,6 +1019,8 @@ def segment_layout(tokens):
             last = ends.pop() if ends else len(segs) - 1
             blocks.append(('push', loop(i, last, body[0])))
             fork(i, last, len(forks) > held)
+        opened = len(forks) > held
+        gather(i, i)
         # The list operator ahead of the segment, and how many subshells open
         # after it: an operator ahead of a subshell joins it to the list
         # outside (Q301).
@@ -1004,7 +1041,7 @@ def segment_layout(tokens):
         for n, (_, depth, start) in enumerate(forks):
             subshells.insert(depth + n, ('block', start, n))
         layout.append((group, words, body, blocks,
-                       apart(i, i, len(forks) > held),
+                       apart(i, i, opened),
                        tuple(subshells), (lead, up)))
     return layout
 
