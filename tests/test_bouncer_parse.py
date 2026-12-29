@@ -192,18 +192,33 @@ class StripCommentsTests(unittest.TestCase):
         self.assertEqual("[[ a =~ ${x:-$(\necho a)} ]]; id", bp.strip_comments(
             "[[ a =~ ${x:-$(# it's\necho a)} ]]; id"))
 
-    def test_dollar_arithmetic_holds_no_comment(self):
+    def test_arithmetic_in_a_brace_expansion_holds_no_comment(self):
         # A `#` there is an error that ends only the subshell it is in, so
         # bash 5.3.15 runs `id` after each.
-        for cmd in ("(echo $((1 #2))); id", "echo ${x:-$( (echo $((1 #2))); id)}",
-                    "echo ${x:-<(echo $((1 #2)))}; id"):
+        for cmd in ("echo ${x:-$( (echo $((1 #2))); id)}",
+                    "echo ${x:-<(echo $((1 #2)))}; id",
+                    "echo ${x:-$(echo $((1))#b)}; id"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(cmd, bp.strip_comments(cmd))
+        self.assertEqual("echo ${x:-\\$((} \nid",
+                         bp.strip_comments("echo ${x:-\\$((} # it's\nid"))
         # Neither a subshell nor an unclosed one is arithmetic.
         self.assertEqual("echo $((echo a \n) ); id",
                          bp.strip_comments("echo $((echo a # b\n) ); id"))
         self.assertEqual("echo $((echo a \n) ); id",
                          bp.strip_comments("echo $((echo a # it's\n) ); id"))
+
+    def test_a_list_in_arithmetic_loses_its_comments(self):
+        # Left in, the `'` opens a quote that hides `id`.
+        for cmd in ("echo $(( $(echo 1 %s\n) + 1 )); id",
+                    "x=$(( $(wc -l < in.txt %s\n) + 1 ))\nid",
+                    "echo $(( $(cat <<E %s\n1\nE\n) )); id",
+                    "echo ${x:-$(( $(echo 1 %s\n) ))}; id",
+                    "echo ${x:-$(echo $(( $(echo 1 %s\n) )))}; id",
+                    "echo ${x:-<(echo $(( $(( $(echo 1 %s\n) )) )))}; id",
+                    "echo ${ echo $(( $(echo 1 %s\n) )); }; id"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(cmd % '', bp.strip_comments(cmd % "# it's"))
 
     def test_text_beside_a_list_in_a_brace_expansion_stays(self):
         for cmd in ("echo ${x:-$(true) #}; id", "echo ${x:-<(true) # it}; id",
@@ -237,6 +252,21 @@ class StripCommentsTests(unittest.TestCase):
                 start = time.process_time()
                 self.assertNotIn('#', bp.strip_comments(cmd))
                 self.assertLess(time.process_time() - start, 1.5)
+
+    def test_arithmetic_stays_quick(self):
+        # A `#` in one ends no scan for its close, so each must be scanned
+        # once and not to the end of the command.
+        for before, unit, after in (
+                ('(', '$((1 #2)) ' * 8000, ')'), ('', '${A:-$((1 #2))} ' * 5000, ''),
+                ('${A:-$( (', '$((1 #2)) ' * 8000, ') )}'),
+                ('${A:-$(', '$((1 ' * 8000, ')}'), ('${A:-$(', '$((1+' * 8000, ''),
+                ('${A:-$(', '$((1+' * 8000 + '1' + '))' * 8000, ')}'),
+                ('${A:-$(', '$(( $( ' * 6000 + '1' + ') ))' * 6000, ')}'),
+                ('', '${A:-$(echo $((1+' * 4000 + '1' + '))) }' * 4000, '')):
+            with self.subTest(before=before, unit=unit[:20]):
+                start = time.process_time()
+                bp.strip_comments('echo ' + before + unit + after)
+                self.assertLess(time.process_time() - start, 2)
 
 
 class NewlinesToSemicolonsTests(unittest.TestCase):
@@ -281,6 +311,8 @@ class StripHeredocBodiesTests(unittest.TestCase):
     def test_arithmetic_shift_is_not_a_heredoc(self):
         self.assertEqual('echo $((1<<3))', bp.strip_heredoc_bodies('echo $((1<<3))'))
         self.assertEqual('((a<<b)); echo hi', bp.strip_heredoc_bodies('((a<<b)); echo hi'))
+        cmd = 'echo $((1<<2\n+1)); id'
+        self.assertEqual(cmd, bp.strip_heredoc_bodies(cmd))
 
     # Each runs `id` on bash 5.3.15, which reads the `<<` as text (Q486).
     BRACE_TEXT = (

@@ -434,8 +434,9 @@ def strip_comments(cmd):
     then hides the lines after it. A `(( … ))` arithmetic command holds no
     comment either: `(( 1 #2 )); id` fails its arithmetic and runs `id`. bash
     reads `((` as one only when its two closes are adjacent; `((cmd) #c` is
-    two subshells, and the `#` there starts a comment. A `$((…))` is text the
-    same way: `(echo $((1 #2))); id` runs `id`.
+    two subshells, and the `#` there starts a comment. A `$((…))` in one of
+    those lists is a word as a `${…}` is; elsewhere the `#` in `$((1 #2))` is
+    still read as a comment (Q482).
     """
     out = []
     in_single = in_double = False
@@ -446,7 +447,8 @@ def strip_comments(cmd):
     dbracket = False      # inside `[[ … ]]`
     regex = None          # a `=~` operand: None, 'op', 'next', paren depth
     arith_ends, ends = {}, {}
-    word = False          # directly in the word of a `${…}`
+    word = None           # True directly in a `${…}`, the `quoted` its close
+                          # was found with in a `$((…))`, None in a list
     spans = []            # (end, state to restore) of each span walked into
     while i < n:
         while spans and i >= spans[-1][0]:
@@ -480,9 +482,9 @@ def strip_comments(cmd):
             end = _scan_backticks(cmd, i + 1)[1]
         elif cmd.startswith('${', i):
             end = _brace_end(cmd, i, ends)
-            if end > 0 and (word or i >= quiet):
+            if end > 0 and (word is not None or i >= quiet):
                 spans.append((end, (quiet, word, dbracket, regex)))
-                word = not _funsub_at(cmd, i)
+                word = None if _funsub_at(cmd, i) else True
                 quiet, dbracket, regex = end if word else 0, False, None
                 end = -1
         else:
@@ -496,24 +498,32 @@ def strip_comments(cmd):
             in_double = not in_double
             out.append(c); i += 1
             continue
-        if c == '(' and not in_double and i and cmd[i-1] in '$<>':
-            body, end = _trampoline(                   # `$((` nests in it
-                _scan_dollar_paren_steps(cmd, i + 1), ends)
+        end = -1
+        if spans and (word is not None or i >= quiet) and not in_double \
+                and cmd.startswith('$((', i - 1):
+            quoted = bool(word)
+            end = _memoized(ends, ('a', i, quoted),
+                            _arith_end_steps(cmd, i, quoted))
+        if end > 0 and cmd.startswith('))', end - 2):
+            closes.add(end - 1)
+            spans.append((end, (quiet, word, dbracket, regex)))
+            quiet, word = end, quoted
+        elif c == '(' and not in_double and i and cmd[i-1] in '$<>':
+            body, end = _memoized(ends, ('p', i + 1),  # `$((` nests in it
+                                  _scan_dollar_paren_steps(cmd, i + 1))
             if body is not None:
                 closes.add(end - 1)
-                if word:
+                if word is not None:
                     spans.append((end, (quiet, word, dbracket, regex)))
-                    quiet, word = 0, False
+                    quiet, word = 0, None
         at_word = (not out or out[-1] in COMMENT_PRECEDERS) and len(out) != glued
         if not in_double and i >= quiet:
             if c == '(' and i and cmd[i-1] in '?*+@!' and not (
                     cmd[i-1] == '!' and _at_command_start(out[:-1])):
                 quiet = _skip_balanced_parens(cmd, i)       # extglob group
                 closes.add(quiet - 1)
-            elif cmd.startswith('((', i) and (at_word or cmd[i-1:i] == '$'):
-                end = _arith_end(cmd, i)           # `(( … ))` or `$((…))`
-                if at_word or cmd.startswith('))', end - 2):
-                    quiet = end
+            elif at_word and cmd.startswith('((', i) and _arith_end(cmd, i) > 0:
+                quiet = _arith_end(cmd, i)                  # `(( … ))`
             if at_word and cmd[i+2:i+3] in ('', ' ', '\t', '\n'):
                 if cmd.startswith('[[', i):
                     dbracket = dbracket or _command_position(cmd, i, closes)
@@ -971,6 +981,14 @@ def _trampoline(steps, memo=None):
                 continue
         stack.append((nested, key))
         result = None
+
+
+def _memoized(memo, key, steps):
+    """`_trampoline`'s answer for ``steps``, kept in ``memo`` under ``key`` as
+    it keeps a nested scan's."""
+    if key not in memo:
+        memo[key] = _trampoline(steps, memo)
+    return memo[key]
 
 
 def _scan_dollar_paren(text, start):
