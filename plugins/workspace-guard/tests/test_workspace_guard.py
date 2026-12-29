@@ -6359,6 +6359,10 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
                     cmd.replace("../x", "in.txt")))
         self.assertEqual("ask", self._decision(
             "bash -c 'for i do true; done; { cat ../x; }'"))
+        # The group is not the outer loop's body, so its `}` ends no loop.
+        self.assertEqual("deny", self._decision(
+            "for i do true; for j do true; done; { true; }; cat x; cd ..; "
+            "done"))
 
     def test_a_loop_closed_beside_another_compound(self):
         # Only the outermost compound a group closes is the piped subshell.

@@ -6551,7 +6551,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 if fn is not None:
                     note((fn,))
                 note('for' if t == 'select' else t)
-                body_of = headers.pop() if t == '{' and headers \
+                # A loop whose `do` was read as a word is in `headers` for good.
+                body_of = headers.pop() if t == '{' and headers and frames \
                     and headers[-1] is frames[-1] else None
                 frames.append([COMPOUND_CLOSERS[t], None, len(groups),
                                len(shells), 0])
@@ -6578,8 +6579,6 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 if brace_bodies and brace_bodies[-1][0] is ends[0]:
                     ends.append(frames.pop())     # the loop under its `{ … }`
                     brace_bodies.pop()
-                if headers and headers[-1] is ends[-1]:
-                    headers.pop()                 # its `do` was read as a word
                 if loops is not None and ends[-1][0] == 'done':
                     loops.append((ends[-1][2], len(groups), ends[-1][4]))
                 for closer, scope, *_ in ends:
