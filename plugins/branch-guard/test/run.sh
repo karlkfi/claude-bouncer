@@ -4565,11 +4565,13 @@ for c in $'echo ${x:-<(cat <<E # it\'s\ngit commit -m x\nE\n)}' $'echo ${x:-$(tr
   check "[brace #] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
 #     Each `#` is read from the start of its own list. Read from the start of
-#     the line this takes over a minute, not a second.
+#     the line this takes over a minute, not a second. The command goes to jq
+#     on stdin: Windows refuses an argument this long.
 printf -v c '${x:-<(cat <<E # b\na\nE\n)} %.0s' {1..2800}
 SECONDS=0
 check "[brace #] main: 70 KB of commented heredocs -> ask" ask \
-  "$(decision_for "$(bash_payload "echo $c"$'\ngit commit -m x')" "$SUB")"
+  "$(decision_for "$(printf '%s' "echo $c"$'\ngit commit -m x' \
+     | jq -Rsc '{tool_name: "Bash", tool_input: {command: .}}')" "$SUB")"
 check "[brace #] and in time" yes "$( (( SECONDS < 25 )) && echo yes || echo "no, ${SECONDS}s")"
 rm -rf "$SUB" "$SUB.feat"
 
