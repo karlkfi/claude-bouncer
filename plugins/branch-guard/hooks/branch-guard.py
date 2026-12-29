@@ -1091,6 +1091,7 @@ def strip_heredocs(cmd):
     quiet = 0             # inside a `${…}`, where `#` is text, before this
     square = 0            # inside a `[…]` before this
     spans = []            # `opens_heredoc`'s
+    lists = {}            # where in `out` each substitution in a `${…}` starts
     pending = []          # queued (delim, strip_tabs, quoted) awaiting bodies
     operators = []        # where in `out` each queued operator is
     arith_ends = {}       # `_dq_expansion_end`'s memo
@@ -1115,19 +1116,25 @@ def strip_heredocs(cmd):
             quote = c; out.append(c); i += 1; continue
         if c == '`' and i > tick:
             tick = _scan_backticks(cmd, i + 1)[1] - 1
-        if c == '#' and i >= quiet and (len(out) == line or out[-1][-1:] in COMMENT_PRECEDERS):
+        if i in lists:
+            lists[i] = len(out)
+        inner = None if c != '#' else lists.get(
+            next((a for a, b, _ in reversed(spans) if a <= i < b), None))
+        if c == '#' and (i >= quiet or inner is not None) \
+                and (len(out) == line or out[-1][-1:] in COMMENT_PRECEDERS):
             end = cmd.find('\n', i)
             end = min(n if end == -1 else end, tick if tick > i else n)
-            if starts_comment(''.join(out[line:]), cmd[i:end]):
+            if starts_comment(''.join(out[inner or line:]), cmd[i:end]):
                 out.append(cmd[i:end]); i = end     # no quote or `<<` in it
                 continue
         if cmd.startswith('${', i) and not FUNSUB_RE.match(cmd, i):
             end = _comment_free_end(cmd, i, False)
-            if end < n and '<<' in cmd[i:end] and opens_heredoc(spans, i):
+            if end < n and re.search('<<|#', cmd[i:end]) and opens_heredoc(spans, i):
                 found = []
                 command_substitutions(cmd[i:end], spans=found)
                 process_substitutions(cmd[i:end], spans=found)
                 spans += [(i, end, False), *((i + a, i + b, True) for a, b in found)]
+                lists.update((i + a, None) for a, b in found)
             quiet, end = quiet if end >= n else max(quiet, end), i
         elif cmd.startswith(("$'", '((', '$['), i):  # no `<<` in these is one
             end = max(_ansi_c_end(cmd, i), _comment_free_end(cmd, i, False),
