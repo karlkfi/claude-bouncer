@@ -54,6 +54,39 @@ Two rules the store cannot enforce on its own:
 
 Invoke the `session-backlog` skill for any change to the store.
 
+## Isolate a shell before it runs generated snippets
+
+This covers any script that runs generated, mutated or minimized shell text in a real shell, including a throwaway in a session's scratchpad.
+A minimizer deletes characters, so `# say "` becomes a running `say`, and the same deletion can leave a destructive command or a redirect to a real path.
+Dropping a word from the vocabulary is not a fix, because deletions build other commands from what is left.
+
+Give the shell a `PATH` naming only a directory of the few harmless commands the snippets need, and call everything else by absolute path.
+`PATH` does not stop absolute paths, redirects or builtins, so also run it in an OS sandbox that denies network, writes outside a temp directory, and signals to other processes.
+On macOS:
+
+```bash
+root=$(cd "$(mktemp -d)" && pwd -P)   # sandbox-exec matches resolved paths only
+mkdir "$root/bin" "$root/work"
+ln -s /bin/cat "$root/bin/"           # the allowed commands
+profile='(version 1) (allow default)
+(deny network*)
+(deny signal) (allow signal (target same-sandbox))
+(deny file-write*)
+(allow file-write* (subpath (param "WORK")) (literal "/dev/null"))'
+run() {
+  (cd "$root/work" && /usr/bin/env -i PATH="$root/bin" HOME=/var/empty TMPDIR="$root/work" \
+    /opt/homebrew/bin/timeout 5 /usr/bin/sandbox-exec -D WORK="$root/work" -p "$profile" \
+    /opt/homebrew/bin/bash -c "$1")
+}
+
+# Stop unless the isolation holds.
+run 'echo ok > in && cat in' || exit 1           # allowed: the harness works
+run 'uname' && exit 1                            # not on the list: not found
+run "echo x > '$root/outside'" && exit 1         # outside work/: denied
+```
+
+The sandbox still lets a snippet read files and run a program by absolute path, so keep absolute paths to real programs out of the vocabulary.
+
 ## Checks
 
 ```
