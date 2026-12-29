@@ -753,13 +753,12 @@ _TEST_WORDS = frozenset((
 def segment_layout(tokens):
     """One entry per segment `split_simple_commands` makes, in its order:
     (the segment, its reserved words, the command behind them, the blocks
-    those words open or close, whether the command runs apart from the shell
-    -- a pipeline stage or a backgrounded list -- so nothing it assigns
-    reaches the commands after it (Q300), and the subshells it sits in,
-    outermost first, each named by where it opens.
+    those words open or close, whether the command is a pipeline stage, so
+    nothing it assigns reaches the commands after it (Q300), and the
+    subshells it sits in, outermost first, each named by where it opens.
     A subshell's assignments reach the commands inside it and stop at its
     end, so the caller scopes them by that depth (Q323). A `( … )` is one,
-    and so is a block that runs apart, piped or backgrounded (Q444).
+    and so are a piped block (Q444) and a list that ends in `&` (Q493).
 
     Each block is `('pop',)` or `('push', kind)`, in word order. A `{ …; }`
     pushes 'runs', an `if` or `case` 'maybe', a loop ('loop', its tokens up
@@ -773,7 +772,7 @@ def segment_layout(tokens):
     it): `'hoisted'` for the `;` a hoisted substitution body ends with, which
     bash never wrote (Q301), and `;;` for each of the operators that end a
     `case` arm."""
-    segs, cur, ops, hoisted = [], [], [], set()
+    segs, cur, ops, hoisted, inner = [], [], [], set(), set()
     # Where each unit of a segment stands: a token, and an offset in it.
     places = {}
     for n, t in enumerate(tokens):
@@ -791,6 +790,7 @@ def segment_layout(tokens):
                     offset += len(unit)
                 if t is _HOISTED:
                     hoisted.add(len(segs) - 1)
+                    inner.add((len(segs) - 1, len(segs[-1][1]) - 1))
             else:
                 ops.extend(_op_units(str(t)))
         else:
@@ -798,28 +798,65 @@ def segment_layout(tokens):
     if cur:
         segs.append([cur, []])
 
-    def list_op(j, after=0):
-        """(the list operator ending the command at segment j, the segment it
-        follows): a redirect's target is a segment of its own, so step past.
-        `after` is how many of that segment's operators to pass over."""
-        while j < len(segs):
-            units, after = segs[j][1][after:], 0
-            hit = next((u for u in units if u in _LIST_OPS or u == ')'), None)
-            if hit is not None or not units:
-                return hit, j
-            j += 1
-        return None, j
-
     def apart(first, last, opened=False, after=0):
-        """Whether segments first..last run apart. `opened` says a block
-        opening at `first` already does, so a `|` ahead is that block's."""
-        before = segs[first - 1][1] if first else ops
-        if not opened and any(u in _PIPE_OPS for u in before[-1:]):
+        """Whether segments first..last are one stage of a pipeline. `opened`
+        says a block opening at `first` already is, so a `|` ahead is that
+        block's. A list that ends in `&` is a subshell (see `gather`)."""
+        if not opened and starting(first) in _PIPE_OPS:
             return True
-        op, _ = list_op(last, after)
-        return op in _PIPE_OPS or op == '&'
+        return ending(last, after)[0] in _PIPE_OPS
 
-    ends_at = {}
+    ends_at, ended, started, begun = {}, {}, {}, {}
+
+    def starting(i):
+        """The operator ahead of the command segment `i` is in, past any
+        redirect or `( … )` in that command."""
+        path, found = [], None
+        while i not in started:
+            path.append(i)
+            j = i - 1
+            at = len(segs[j][1] if i else ops)
+            while at:
+                u = (segs[j][1] if j >= 0 else ops)[at - 1]
+                if (j, at - 1) in begun:
+                    j, at = begun[j, at - 1]
+                elif u in _REDIRECTS or (j, at - 1) in inner:
+                    at -= 1
+                else:
+                    found = u
+                    break
+            if at or j < 0:
+                break
+            i = j
+        else:
+            found = started[i]
+        started.update(dict.fromkeys(path, found))
+        return found
+
+    def ending(j, at):
+        """The list operator that ends the command at unit `at` of segment j,
+        and where it stands, past any `( … )` or body in that command."""
+        starts, found = [], (None, len(segs), 0)
+        while j < len(segs):
+            if (j, at) in ended:
+                found = ended[j, at]
+                break
+            starts.append((j, at))
+            units = segs[j][1]
+            while at < len(units):
+                u = units[at]
+                if u == '(' and (j, at) in shut:
+                    j, at = shut[j, at]
+                    units = segs[j][1]
+                elif (u in _LIST_OPS or u == ')') and (j, at) not in inner:
+                    found = u, j, at
+                    break
+                at += 1
+            if found[0] is not None or not units:
+                break
+            j, at = span.get(j + 1, [j + 1])[-1], 0
+        ended.update(dict.fromkeys(starts, found))
+        return found
 
     def background(last, after=0):
         """Where the background shell ends that the list from the command
@@ -828,19 +865,13 @@ def segment_layout(tokens):
         passed, end = [], None
         while (last, after) not in ends_at:
             passed.append((last, after))
-            op, k = list_op(last, after)
+            op, k, at = ending(last, after)
             if op == '&':
                 end = k + 1
             if op not in ('&&', '||', '|', '|&') or k + 1 >= len(segs):
                 break
-            units = segs[k][1]
-            at = units.index(op, after if k == last else 0) + 1
-            # The command behind it may be a block or a `( … )`.
-            if units[at:at + 1] == ['(']:
-                if (k, at) not in shut:
-                    break
-                last, after = shut[k, at]
-                after += 1
+            if segs[k][1][at + 1:at + 2] == ['(']:
+                last, after = k, at + 1
             else:
                 last, after = span.get(k + 1, [k + 1])[-1], 0
         else:
@@ -884,7 +915,7 @@ def segment_layout(tokens):
             at = tests[0]
             words, body = group[:at], group[at:] and ['[[', *group[at:]]
             testing = words[-1] == '[['
-            if words[-1] == 'case' and group[-1] == 'esac':
+            if words[-1] == 'case' and group[-2:] == ['in', 'esac']:
                 words = words[:-1]
         testing = testing and ']]' not in group
         stripped.append((words, body))
@@ -916,7 +947,8 @@ def segment_layout(tokens):
                 # A `case` pattern's `)` opened nothing, so it closes nothing.
                 if parens and not (case_parens
                                    and len(parens) <= case_parens[-1]):
-                    shut[parens.pop()] = i, k
+                    shut[parens[-1]] = i, k
+                    begun[i, k] = parens.pop()
                     listing.pop()
         if stack and stack[-1][1] == 'case':
             patterns[-1] = ';;' in units or ';&' in ''.join(units) \
@@ -935,8 +967,7 @@ def segment_layout(tokens):
     def gather(first, last):
         """Open the shell of the list ending in `&` that starts here."""
         end = background(last)
-        if list_op(last)[0] != '&' and end is not None \
-                and all(f[0] != end for f in forks):
+        if end is not None and all(f[0] != end for f in forks):
             forks.append((end, len(nest[first]), first))
 
     def fork(first, last, opened):
@@ -1007,7 +1038,8 @@ def segment_layout(tokens):
                     end, at = closed_at(i, last, ends.count(last)), \
                         index[id(w)]
                     kind = ('fn', str(name), [] if at > last_brace
-                            else tokens[at + 1:end], apart(start, last))
+                            else tokens[at + 1:end], apart(start, last)
+                            or background(last) is not None)
                 else:
                     kind = 'runs' if w == '{' else 'maybe'
                     if w in LOOP_OPENERS:

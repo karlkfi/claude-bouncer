@@ -2308,6 +2308,8 @@ class HelperArgumentTests(unittest.TestCase):
     def test_a_case_with_no_arm(self):
         self.check([
             ("f() { case x in esac; K ${1:-kind-ci}; }; f PROD", "deny"),
+            ("f() { case esac\nin x) :;; esac; K ${1:-kind-ci}; }; f PROD",
+             "deny"),
             ("f() { return; C=kind-b; case x in esac; }; f kind-b; K kind-b",
              None)])
 
@@ -6085,11 +6087,73 @@ class SpecialCaseTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(run_hook(cmd, home=home)[0])
 
+    def test_a_background_list_keeps_what_it_assigns_and_defines(self):
+        """The `|`, `&` and `)` inside a command's own `( … )` do not end the
+        list it is in, and a function defined in the background is not the
+        shell's."""
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        c, one = (" kubectl --context %s delete ns x" % x
+                  for x in ("$C", "${1:-kind-ci}"))
+        prod, kind = "C=gke_acme_prod-us", "C=kind-ci"
+        inner = ("[[ a =~ ^(on|done)$ ]]", "[[ $1 == @(a|b) ]]",
+                 "echo $(date | cut -c1-10) | cat", "cat <(true | cat)",
+                 "a=(x y)", "echo $(true; true)", 'echo "$(true & )" && true',
+                 "x=$(true && true) true",
+                 "for i in $(true | cat); do true; done",
+                 "case x in x) true | cat;; esac")
+        for mid in inner:
+            with self.subTest(mid=mid):
+                cmd = "%s; %s && %s%%s%s" % (prod, kind, mid, c)
+                self.assertEqual(run_hook(cmd % " &", home=home)[0], "deny")
+                self.assertIsNone(run_hook(cmd % ";", home=home)[0])
+        for new in ("f() { true; } && true", "f() { true; } || true",
+                    "f() { true; } && true | cat", "f() ( true ) && true",
+                    "function f { true; } && true"):
+            with self.subTest(new=new):
+                cmd = "f() {%s; }; %s%%s f gke_acme_prod-us" % (one, new)
+                self.assertEqual(run_hook(cmd % " &", home=home)[0], "deny")
+        self.assertIsNone(run_hook(cmd % ";", home=home)[0])
+        for cmd, want in (
+                ("f() { %s; }; %s || f &&%s &" % (kind, prod, c), "deny"),
+                ("%s; x=$(false) %s || (%s ) &" % (kind, prod, c), "deny"),
+                ("%s; ( true ) | %s && {%s; } | cat &" % (kind, prod, c),
+                 None),
+                ("%s; ( true ) | %s && {%s; } | cat &" % (prod, kind, c),
+                 "deny")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], want)
+        for one in ("%s a=(x y)", "export %s a=(x y)",
+                    "%s > >(cat)", "{ %s; } > >(cat)"):
+            for end, want in ((" | cat;", ("deny", None)),
+                              (" &", ("deny", None)), (";", (None, "deny"))):
+                for (old, new), v in zip(((prod, kind), (kind, prod)), want):
+                    cmd = "%s; %s%s%s" % (old, one % new, end, c)
+                    with self.subTest(cmd=cmd):
+                        self.assertEqual(run_hook(cmd, home=home)[0], v)
+        for head in ("a=(x) ", "x=$(true) ", "x=$(a | b; c) ", "export a=(x) ",
+                     "a=(x $(b)) b=(y) ", "a=(x) >f "):
+            cmd = "%s; %%s%s%s%%s" % (prod, head, kind)
+            for ahead, end, want in (
+                    ("true | ", ";" + c, "deny"),
+                    ("true |\n", " &&" + c + " &", "deny"),
+                    ("true | true; ", ";" + c, None)):
+                if head.endswith(">f ") and want is None:
+                    continue    # words behind a redirect are not read
+                with self.subTest(head=head, ahead=ahead):
+                    self.assertEqual(
+                        run_hook(cmd % (ahead, end), home=home)[0], want)
+        # A list cut short is still read (bash runs the first line).
+        self.assertEqual(run_hook(
+            "kubectl --context gke_acme_prod-us delete ns x\ntrue && ( a",
+            home=home)[0], "deny")
+
     def test_a_long_list_is_walked_once(self):
         home = make_home(kubeconfig=KUBECONFIG_KIND)
-        self.assertEqual(run_hook(
-            "true && " * 12000 + "\nkubectl --context gke_acme_prod-us "
-            "delete ns x", home=home)[0], "deny")
+        for long in ("true && " * 12000, "a " + ">x " * 30000):
+            with self.subTest(long=long[:8]):
+                self.assertEqual(run_hook(
+                    long + "\nkubectl --context gke_acme_prod-us delete ns x",
+                    home=home)[0], "deny")
 
     def test_a_subshell_assignment_reaches_the_rest_of_the_subshell(self):
         # And stops at its `)`, which the test above holds (Q323). bash 5.3.15
