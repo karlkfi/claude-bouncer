@@ -825,7 +825,8 @@ def segment_layout(tokens):
                 else:
                     found = u
                     break
-            if at or j < 0:
+            # The `|` ahead of an opener is the block's.
+            if at or j < 0 or j in opens:
                 break
             i = j
         else:

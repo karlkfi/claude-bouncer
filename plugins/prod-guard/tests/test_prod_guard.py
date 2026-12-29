@@ -6142,6 +6142,18 @@ class SpecialCaseTests(unittest.TestCase):
                 with self.subTest(head=head, ahead=ahead):
                     self.assertEqual(
                         run_hook(cmd % (ahead, end), home=home)[0], want)
+        # A `|` ahead of a block is not the first command's in it.
+        for block in ("case x in (x) %s;%s;; esac", "{ %s;%s; }",
+                      "if %s; then%s; fi", "while %s; do%s; break; done"):
+            for head in ("", "a=(x) ", "n=$(cat) "):
+                for (old, new), want in (((kind, prod), "deny"),
+                                         ((prod, kind), None)):
+                    cmd = "%s; echo y | %s" % (old, block % (head + new, c))
+                    with self.subTest(cmd=cmd):
+                        self.assertEqual(run_hook(cmd, home=home)[0], want)
+        self.assertEqual(run_hook(
+            "%s; true | cat <(true) %s;%s" % (prod, kind, c),
+            home=home)[0], "deny")
         # A list cut short is still read (bash runs the first line).
         self.assertEqual(run_hook(
             "kubectl --context gke_acme_prod-us delete ns x\ntrue && ( a",
