@@ -721,6 +721,7 @@ _OP_UNITS = ('&>>', '<<<', '&&', '||', '|&', ';;', '>>', '<<', '>&', '<&',
              '&>', '>|', '(', ')', '|', '&', ';', '\n', '>', '<')
 _LIST_OPS = frozenset({';', '\n', ';;', '&&', '||', '&', '|', '|&'})
 _PIPE_OPS = frozenset({'|', '|&'})
+_REDIRECTS = frozenset(_OP_UNITS) - _LIST_OPS - {'(', ')'}
 
 
 def _op_units(tok):
@@ -752,13 +753,12 @@ _TEST_WORDS = frozenset((
 def segment_layout(tokens):
     """One entry per segment `split_simple_commands` makes, in its order:
     (the segment, its reserved words, the command behind them, the blocks
-    those words open or close, whether the command runs apart from the shell
-    -- a pipeline stage or a backgrounded list -- so nothing it assigns
-    reaches the commands after it (Q300), and the subshells it sits in,
-    outermost first, each named by where it opens.
+    those words open or close, whether the command is a pipeline stage, so
+    nothing it assigns reaches the commands after it (Q300), and the
+    subshells it sits in, outermost first, each named by where it opens.
     A subshell's assignments reach the commands inside it and stop at its
     end, so the caller scopes them by that depth (Q323). A `( … )` is one,
-    and so is a block that runs apart, piped or backgrounded (Q444).
+    and so are a piped block (Q444) and a list that ends in `&` (Q493).
 
     Each block is `('pop',)` or `('push', kind)`, in word order. A `{ …; }`
     pushes 'runs', an `if` or `case` 'maybe', a loop ('loop', its tokens up
@@ -772,7 +772,7 @@ def segment_layout(tokens):
     it): `'hoisted'` for the `;` a hoisted substitution body ends with, which
     bash never wrote (Q301), and `;;` for each of the operators that end a
     `case` arm."""
-    segs, cur, ops, hoisted = [], [], [], set()
+    segs, cur, ops, hoisted, inner = [], [], [], set(), set()
     # Where each unit of a segment stands: a token, and an offset in it.
     places = {}
     for n, t in enumerate(tokens):
@@ -790,6 +790,7 @@ def segment_layout(tokens):
                     offset += len(unit)
                 if t is _HOISTED:
                     hoisted.add(len(segs) - 1)
+                    inner.add((len(segs) - 1, len(segs[-1][1]) - 1))
             else:
                 ops.extend(_op_units(str(t)))
         else:
@@ -797,28 +798,87 @@ def segment_layout(tokens):
     if cur:
         segs.append([cur, []])
 
-    def list_op(j, after=0):
-        """(the list operator ending the command at segment j, the segment it
-        follows): a redirect's target is a segment of its own, so step past.
-        `after` is how many of that segment's operators to pass over."""
-        while j < len(segs):
-            units, after = segs[j][1][after:], 0
-            hit = next((u for u in units if u in _LIST_OPS or u == ')'), None)
-            if hit is not None or not units:
-                return hit, j
-            j += 1
-        return None, j
-
     def apart(first, last, opened=False, after=0):
-        """Whether segments first..last run apart. `opened` says a block
-        opening at `first` already does, so a `|` ahead is that block's."""
-        before = segs[first - 1][1] if first else ops
-        if not opened and any(u in _PIPE_OPS for u in before[-1:]):
+        """Whether segments first..last are one stage of a pipeline. `opened`
+        says a block opening at `first` already is, so a `|` ahead is that
+        block's. A list that ends in `&` is a subshell (see `gather`)."""
+        if not opened and starting(first) in _PIPE_OPS:
             return True
-        op, k = list_op(last, after)
-        while op in ('&&', '||') and k + 1 < len(segs):
-            op, k = list_op(k + 1)
-        return op in _PIPE_OPS or op == '&'
+        return ending(last, after)[0] in _PIPE_OPS
+
+    ends_at, ended, started, begun = {}, {}, {}, {}
+
+    def starting(i):
+        """The operator ahead of the command segment `i` is in, past any
+        redirect or `( … )` in that command."""
+        path, found = [], None
+        while i not in started:
+            path.append(i)
+            j = i - 1
+            at = len(segs[j][1] if i else ops)
+            while at:
+                u = (segs[j][1] if j >= 0 else ops)[at - 1]
+                if (j, at - 1) in begun:
+                    j, at = begun[j, at - 1]
+                elif u in _REDIRECTS or (j, at - 1) in inner:
+                    at -= 1
+                else:
+                    found = u
+                    break
+            # The `|` ahead of an opener is the block's.
+            if at or j < 0 or j in opens:
+                break
+            i = j
+        else:
+            found = started[i]
+        started.update(dict.fromkeys(path, found))
+        return found
+
+    def ending(j, at):
+        """The list operator that ends the command at unit `at` of segment j,
+        and where it stands, past any `( … )` or body in that command."""
+        starts, found = [], (None, len(segs), 0)
+        while j < len(segs):
+            if (j, at) in ended:
+                found = ended[j, at]
+                break
+            starts.append((j, at))
+            units = segs[j][1]
+            while at < len(units):
+                u = units[at]
+                if u == '(' and (j, at) in shut:
+                    j, at = shut[j, at]
+                    units = segs[j][1]
+                elif (u in _LIST_OPS or u == ')') and (j, at) not in inner:
+                    found = u, j, at
+                    break
+                at += 1
+            if found[0] is not None or not units:
+                break
+            j, at = span.get(j + 1, [j + 1])[-1], 0
+        ended.update(dict.fromkeys(starts, found))
+        return found
+
+    def background(last, after=0):
+        """Where the background shell ends that the list from the command
+        ending at segment `last` runs in, or None. A `|` joins two commands of
+        the list and no more (Q493)."""
+        passed, end = [], None
+        while (last, after) not in ends_at:
+            passed.append((last, after))
+            op, k, at = ending(last, after)
+            if op == '&':
+                end = k + 1
+            if op not in ('&&', '||', '|', '|&') or k + 1 >= len(segs):
+                break
+            if segs[k][1][at + 1:at + 2] == ['(']:
+                last, after = k, at + 1
+            else:
+                last, after = span.get(k + 1, [k + 1])[-1], 0
+        else:
+            end = ends_at[last, after]
+        ends_at.update(dict.fromkeys(passed, end))
+        return end
 
     # Pair openers with closers and track parentheses, in one walk.
     # Each open `(` is named by where it stands, so two sibling subshells at
@@ -826,6 +886,9 @@ def segment_layout(tokens):
     stripped, opens, closes, nest = [], {}, {}, []
     stack, case_parens, shut = [], [], {}
     parens = [(-1, k) for k, u in enumerate(ops) if u == '(']
+    # Whether each lists plain words: an array's does, and so does a pattern
+    # group in it. A `<( … )` in it runs commands.
+    listing = [False] * len(parens)
     # The segments that list plain words, whether a `[[` is still open, and
     # whether each open `case` stands at a pattern.
     elements, testing, patterns = set(), False, []
@@ -833,23 +896,28 @@ def segment_layout(tokens):
         words, body = strip_keywords(group)
         tests = [k for k, w in enumerate(words, 1) if w in ('[[', 'case')
                  and words[max(k - 2, 0):k - 1] != ['function']]
-        # An array and a `case` pattern list plain words, and what `case` or
-        # `[[` tests is no command. None has a word that opens or closes a
-        # block.
-        if parens and parens[-1][1] == 0 and parens[-1][0] >= 0 \
-                and is_assignment(segs[parens[-1][0]][0][-1]) \
+        # An array and a `case` pattern list plain words, a redirect names a
+        # file, and what `case` or `[[` tests is no command. None has a word
+        # that opens or closes a block.
+        before = (segs[i - 1][1] if i else ops)[-1:]
+        if _REDIRECTS.intersection(before) \
+                or listing[-1:] == [True] \
                 or patterns and patterns[-1] and stack[-1][1] == 'case' \
-                and (words[:1] != ['esac']
-                     or segs[i - 1][1][-1:] in (['('], ['|'])):
+                and (words[:1] != ['esac'] or before in (['('], ['|'])):
             elements.add(i)
             words = []
         elif testing and _TEST_WORDS.intersection(
                 [w for w in group if w != '!'][1:2]):
             words, body = [], ['[[', *group]
+        elif testing:
+            elements.add(i)
+            words = []
         elif tests:
             at = tests[0]
             words, body = group[:at], group[at:] and ['[[', *group[at:]]
             testing = words[-1] == '[['
+            if words[-1] == 'case' and group[-2:] == ['in', 'esac']:
+                words = words[:-1]
         testing = testing and ']]' not in group
         stripped.append((words, body))
         nest.append(tuple(parens))
@@ -866,7 +934,7 @@ def segment_layout(tokens):
                 opens.setdefault(i, []).append(str(w))
                 if w == 'case':
                     case_parens.append(len(parens))
-                    patterns.append(group[-1] != 'esac')
+                    patterns.append(True)
         if body and body[0] in BLOCK_HEADS and i not in elements \
                 and getattr(body[0], 'quoted_from', None) is None:
             stack.append((i, 'for'))
@@ -874,11 +942,15 @@ def segment_layout(tokens):
         for k, u in enumerate(units):
             if u == '(':
                 parens.append((i, k))
+                listing.append(k == 0 and (listing[-1:] == [True]
+                                           or is_assignment(group[-1])))
             elif u == ')':
                 # A `case` pattern's `)` opened nothing, so it closes nothing.
                 if parens and not (case_parens
                                    and len(parens) <= case_parens[-1]):
-                    shut[parens.pop()] = i, k
+                    shut[parens[-1]] = i, k
+                    begun[i, k] = parens.pop()
+                    listing.pop()
         if stack and stack[-1][1] == 'case':
             patterns[-1] = ';;' in units or ';&' in ''.join(units) \
                 or patterns[-1] and ')' not in units
@@ -893,7 +965,14 @@ def segment_layout(tokens):
     # of it one may be closed where the walk above did not see it.
     last_brace = max((i for i, t in enumerate(tokens) if t == '}'), default=-1)
 
+    def gather(first, last):
+        """Open the shell of the list ending in `&` that starts here."""
+        end = background(last)
+        if end is not None and all(f[0] != end for f in forks):
+            forks.append((end, len(nest[first]), first))
+
     def fork(first, last, opened):
+        gather(first, last)
         if apart(first, last, opened):
             end = last if first in closes.get(last, ()) else len(segs)
             forks.append((end, len(nest[first]), first))
@@ -960,7 +1039,8 @@ def segment_layout(tokens):
                     end, at = closed_at(i, last, ends.count(last)), \
                         index[id(w)]
                     kind = ('fn', str(name), [] if at > last_brace
-                            else tokens[at + 1:end], apart(start, last))
+                            else tokens[at + 1:end], apart(start, last)
+                            or background(last) is not None)
                 else:
                     kind = 'runs' if w == '{' else 'maybe'
                     if w in LOOP_OPENERS:
@@ -972,6 +1052,8 @@ def segment_layout(tokens):
             last = ends.pop() if ends else len(segs) - 1
             blocks.append(('push', loop(i, last, body[0])))
             fork(i, last, len(forks) > held)
+        opened = len(forks) > held
+        gather(i, i)
         # The list operator ahead of the segment, and how many subshells open
         # after it: an operator ahead of a subshell joins it to the list
         # outside (Q301).
@@ -992,7 +1074,7 @@ def segment_layout(tokens):
         for n, (_, depth, start) in enumerate(forks):
             subshells.insert(depth + n, ('block', start, n))
         layout.append((group, words, body, blocks,
-                       apart(i, i, len(forks) > held),
+                       apart(i, i, opened),
                        tuple(subshells), (lead, up)))
     return layout
 
