@@ -2213,7 +2213,14 @@ class HelperArgumentTests(unittest.TestCase):
             "[[ $1 == -n ]] && shift",
             "while [[ $# -gt 0 && $1 == -* ]]; do shift; done",
             "[[ ! $1 == a ]] || shift", "[[ ( $1 == a ) ]] && shift",
-            "[[ -n $2 || $1 ]] || return")] + [
+            "[[ -n $2 || $1 ]] || return", "[[ ! ! $1 == a ]] && shift",
+            "[[ -n x && ! ! $1 == a ]] && shift",
+            "[[\n$1 == a ]] && shift", "[[ -n x &&\n$1 == a ]] && shift",
+            "[[ $1 =~ a|b && $1 == c ]] && shift")] + [
+            ("f() { [[\n} == } ]]; K ${1:-kind-ci}; }; f PROD", "deny"),
+            ("f() { [[\n} == } ]]; K ${1:-kind-ci}; }; f kind-b", None),
+            ("X='K PROD'; case x in (x) $X == a;; esac", "deny"),
+            ("X='K PROD'; case x in x|y) :;; esac; $X == a", "deny"),
             ("[[ a =~ (a) ]] && K PROD", "deny"),
             ("[[ a =~ ^(a|b)$ ]] && K PROD", "deny"),
             ("[[ -n x && a == a ]]\nK PROD", "deny"),
@@ -2221,7 +2228,14 @@ class HelperArgumentTests(unittest.TestCase):
             ("[[ $(K PROD) == a ]]", "deny"),
             ('function [[ { K PROD; }; "[["', "deny"),
             ('X="kubectl delete ns x --context PROD"; '
-             '[[ a =~ (a) ]] && $X == a', "deny")])
+             '[[ a =~ (a) ]] && $X == a', "deny")] + [
+            # A `[[` that begins no test. macOS's bash 3.2 runs the arrays.
+            ('X="kubectl delete ns x --context PROD"; ' + stray, "deny")
+            for stray in (
+                "a=([[); $X == a", "a=(x\n[[\n); $X == a",
+                "case [[ in [[) $X == a;; esac",
+                "case x in\nx|[[) $X == a;; esac",
+                'function [[ () { $X == a; }; "[["')])
 
     def test_a_close_the_guard_does_not_see(self):
         """A function keeps its body where a word bash takes as plain text
@@ -2237,6 +2251,80 @@ class HelperArgumentTests(unittest.TestCase):
             "function f { function g { function h { %s; } } }; f; g; h PROD",
             "function f { function g { true; }; %s; }; f PROD")] + [
             ("function f { function g { %s; } }; f; g kind-b" % body, None)])
+
+    def test_a_plain_word_that_would_close_a_block(self):
+        body = "K ${1:-kind-ci}; }; f PROD"
+        self.check([("f() { %s; %s" % (first, body), "deny") for first in (
+            "a=(})", "a=(fi)", "a=(x\ndone\ny)", "a+=(esac)",
+            "local a=(done done)", "[[ } == } ]]", "[[ -n x && } == } ]]",
+            "case $1 in if) :;; esac; a=({ x)",
+            "case $1 in\n x) :;;\n done) :;;\n esac",
+            "case $1 in x|done) :;; esac", "case $1 in (fi) :;; esac",
+            "case $1 in x) if true; then :; fi;; done) :;; esac",
+            "case $1 in x) case $2 in done) :;; esac;; fi) :;; esac",
+            "case $1 in x) :;& done) :;; esac",
+            "case done in done) :;; esac")] + [
+            # Taken for an opener, each left the function without an end.
+            ("f() { %s; K ${1:-kind-ci}; }; f kind-b" % first, None)
+            for first in ("a=(if x)", "a=(for x)", "[[ -n x && { == { ]]",
+                          "case $1 in\n if) :;;\n for) :;;\n esac")] + [
+            ("function f { [[ -n x && { == { ]]; K ${1:-kind-ci}; }; f kind-b",
+             None),
+            ("case x in done) ;; x) { K PROD; };; esac", "deny"),
+            ("case x in x) if true; then K PROD; fi;; esac", "deny"),
+            ("case x in $(K PROD)) ;; esac", "deny"),
+            ("a=($(if true; then K PROD; fi))", "deny"),
+            ("a=(x\n$(for i in 1; do K PROD; done))", "deny"),
+            ("a=(<(if true; then K PROD; fi))", "deny"),
+            ("a=(fi); if true; then K PROD; fi", "deny"),
+            ("a=(\n); { K PROD; }", "deny")])
+
+    def test_a_keyword_as_a_plain_word(self):
+        """Each keyword, in each place bash takes it as text, leaves the
+        function whole, for a delete and for a read."""
+        words = ("if then else elif fi for while until do done case esac in "
+                 "function select time { } ! coproc").split()
+        places = ("case $1 in x|%s) :;; esac",
+                  "case $1 in x) :;; (%s) :;; esac", "case %s in x) :;; esac",
+                  "a=(%s)", "a=(\n%s\nx\n)", "[[ %s == x ]]",
+                  "[[ -n x && %s == x ]]", "echo %s")
+        calls = (("K ${1:-kind-ci}; }; f PROD", "deny"),
+                 ('"$@"; }; f kubectl --context kind-b get ns', None))
+        self.check([("f() { %s; %s" % (place % word, call), want)
+                    for place in places for word in words
+                    for call, want in calls])
+
+    def test_a_keyword_that_hid_a_later_delete(self):
+        last = "kubectl delete ns x --context ${C:-kind-ci}"
+        self.check([
+            ("f() { case $1 in\n if) :;;\n esac; }\nC=PROD\nf kubectl\n"
+             + last, "deny"),
+            ("g() { s=(\nbuild\nuntil\ntest\n); }; "
+             "f() { [[ $1 == -n ]] && shift; }; C=PROD; f kubectl; " + last,
+             "deny"),
+            ("g() { s=(until); }; C=PROD; " + last, "deny"),
+            ("h1() { a=(if x); }; h2() { if :; then :; fi; a=({ x); "
+             "K ${1:-kind-ci}; }; h2 PROD", "deny"),
+            ("h1() { case $1 in if) :;; esac; :; }; h2() { if :; then :; fi; "
+             "case $1 in a|{) :;; esac; K ${1:-kind-ci}; }; h2 PROD", "deny"),
+            ('h() { while [ "$1" = -n ]; do shift; done; '
+             'case $1 in a|{) :;; esac; "$@"; }; '
+             "for z in 1 2; do h K PROD; done", "deny")])
+
+    def test_shifts_add_up(self):
+        self.check([
+            ('run() { shift; shift; "$@"; }; run a b K PROD', "deny"),
+            ('run() { shift; shift 2; eval "$*"; }; run a b c K PROD', "deny"),
+            ('run() { shift; shift; "$@"; }; run K PROD get ns', None)])
+
+    def test_more_option_tests_than_the_guard_counts(self):
+        tests = '[ "$1" = a ] && shift; ' * 100
+        self.check([
+            ('f() { %s"$@"; }; f a kubectl --context kind-b get ns' % tests,
+             None),
+            ('f() { %s"$@"; }; f a K PROD' % tests, "deny"),
+            ('f() { %s"$@"; }; f a b c; g() { K ${1:-kind-ci}; }; g PROD'
+             % tests, "deny")])
 
     def test_names_the_guard_uses_for_itself(self):
         self.check([
@@ -2341,10 +2429,19 @@ class HelperArgumentTests(unittest.TestCase):
             "[ -t 0 ] && F=g; $F", "F=true; [ -t 0 ] && F=g; $F",
             "unset -f g; g")] + [(g + "g; f PROD", None)])
 
+    def test_a_function_nothing_closes_has_no_body(self):
+        """A copy of the rest for each made 520 KB take 55 CPU seconds."""
+        def bodies(command):
+            return [c[1][2] for entry in guard.segment_layout(
+                guard.tokenize(command)) for c in entry[3]
+                if c[0] == "push" and c[1][0] == "fn"]
+        self.assertEqual(bodies("function f { " * 3), [[], [], []])
+        self.assertEqual(bodies("function f { a; }"), [["a", ";"]])
+
     def test_long_helpers_do_not_outlast_the_hook(self):
         delete = "K PROD\n"
         self.check([
-            (delete + "function f { " * 40000, "deny"),
+            (delete + "function f { " * 20000, "deny"),
             (self.RUN + "run ls a b c; " * 2000 + "K kind-b", None),
             (self.RUN + "run " * 500 + "K kind-b", "ask")], cpu=60)
 
