@@ -6551,7 +6551,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 if fn is not None:
                     note((fn,))
                 note('for' if t == 'select' else t)
-                body_of = headers.pop() if t == '{' and headers \
+                # A loop whose `do` was read as a word is in `headers` for good.
+                body_of = headers.pop() if t == '{' and headers and frames \
                     and headers[-1] is frames[-1] else None
                 frames.append([COMPOUND_CLOSERS[t], None, len(groups),
                                len(shells), 0])
