@@ -1065,7 +1065,10 @@ def segment_layout(tokens):
             lead = 'hoisted'
         elif ';;' in before or ';&' in ''.join(before):
             lead = ';;'
-        up = 0 if at is None else before[at + 1:].count('(')
+        up = 0
+        for u in before[at + 1:] if at is not None else ():
+            # A `)` here closes a `(` that held nothing (Q541).
+            up = up + 1 if u == '(' else max(up - (u == ')'), 0)
         up += len(forks) - held
         if units[:2] == ['(', ')'] and len(body) == 1 \
                 and not is_assignment(body[0]):
