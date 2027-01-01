@@ -4748,6 +4748,19 @@ class DamagedConfigTests(unittest.TestCase):
                     "kubectl --context %s delete ns x" % context,
                     home=home)[0], want)
 
+    def test_a_blank_pattern_clears_nothing(self):
+        mule = "kubectl --context mule delete ns x"
+        for config, want in ((b'{"nonprod": ""}', "ask"),
+                             (b'{"nonprod": " "}', "ask"),
+                             (b'{"nonprod": [""]}', "ask"),
+                             (b'{"nonprod": ["", "mule"]}', None),
+                             (b'{"prod": ""}', "ask"),
+                             (b'{"prod": [""]}', "deny")):
+            with self.subTest(config=config):
+                home = self.home(".claude/prod-guard.json", config)
+                self.assertEqual(run_hook(self.PROD, home=home)[0], "deny")
+                self.assertEqual(run_hook(mule, home=home)[0], want)
+
     def test_a_byte_that_is_not_text_loses_only_itself(self):
         junk = b"# caf\xe9\n"
         for path, content, command in (

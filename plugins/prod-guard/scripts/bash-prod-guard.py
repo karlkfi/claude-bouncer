@@ -166,9 +166,10 @@ def _read_json(path):
 
 
 def _pattern_list(value):
-    """The patterns a config key holds. One string is one pattern."""
+    """The patterns a config key holds. One string is one pattern, unless it
+    is blank."""
     if isinstance(value, str):
-        return [value]
+        return [value] if value.strip() else []
     if not isinstance(value, list):
         return []
     return [p for p in value if isinstance(p, str)]
@@ -182,7 +183,9 @@ def _load_config_file(path):
     boundary never disappears because of a typo.
     """
     data = _read_json(path)
-    return _pattern_list(data.get('prod')), _pattern_list(data.get('nonprod'))
+    # An empty pattern matches every name, so one here would clear them all.
+    nonprod = [p for p in _pattern_list(data.get('nonprod')) if p.strip()]
+    return _pattern_list(data.get('prod')), nonprod
 
 
 def _split_pattern_list(raw):
