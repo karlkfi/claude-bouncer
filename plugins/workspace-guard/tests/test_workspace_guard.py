@@ -10667,6 +10667,27 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
             self._run("cat in.txt; timeout 5 bash -c 'grep -q DONE in.txt'",
                       "auto"))
 
+    def test_hidden_operands_outrank_interpreter_code_in_any_order(self):
+        for cmd in ("cat in.txt; bash -c 'ls sub | xargs rm'",
+                    "cat in.txt; bash -c 'ls sub | xargs grep foo'",
+                    "cat in.txt; find . -exec sh -c 'ls sub | xargs rm' \\;",
+                    "cat in.txt; bash -c true; ls sub | xargs rm",
+                    "cat in.txt; python3 -c pass; ls sub | xargs rm",
+                    'cat in.txt; python3 -c pass; echo "$(ls sub | xargs rm)"',
+                    "cat in.txt; ls sub | xargs rm; python3 -c pass"):
+            for mode in ("auto", "acceptEdits", "bypassPermissions"):
+                out = self._run(cmd, mode)
+                self.assertIsNotNone(out, (cmd, mode))
+                out = out["hookSpecificOutput"]
+                self.assertEqual("deny", out["permissionDecision"], cmd)
+                self.assertIn("an `xargs`, or a wrapper flag",
+                              out["permissionDecisionReason"], cmd)
+            self.assertIsNone(self._run(cmd, "default"), cmd)
+
+    def test_an_xargs_of_an_unjudged_command_in_a_body_stays_silent(self):
+        self.assertIsNone(
+            self._run("cat in.txt; bash -c 'ls sub | xargs echo'", "auto"))
+
 
 class AllowDefersInAutoTests(unittest.TestCase):
     """A clean string defers in `auto` and `bypassPermissions` (Q407).
@@ -10776,6 +10797,17 @@ class PowerShellSuppressionEscalationTests(unittest.TestCase):
         self._decision(self.INTERPRETED, "defer", permission_mode="auto")
         self._decision(self.INTERPRETED, "ask", permission_mode="auto",
                        scope="all")
+
+    def test_a_kill_outranks_interpreter_code_in_any_order(self):
+        for cmd, kill in (
+                (self.INTERPRETED + "; Stop-Process -Id 1234", "Stop-Process"),
+                (self.INTERPRETED + "; taskkill /PID 1234", "taskkill"),
+                (self.INTERPRETED + "; $(Stop-Process -Id 1234)", "Stop-Process"),
+                (self.KILL + "; python3 -c 'import os'", "Stop-Process")):
+            for mode in ("auto", "acceptEdits", "bypassPermissions"):
+                reason = self._decision(cmd, "deny", permission_mode=mode)
+                self.assertIn("a `%s`, which signals" % kill, reason)
+            self._decision(cmd, "defer", permission_mode="default")
 
     def test_the_kill_reason_names_the_powershell_rewrite(self):
         # The bash rewrite (`pgrep -fl`) is not runnable here, so a shared
