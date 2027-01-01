@@ -4868,22 +4868,21 @@ INTERPRETER_SIGNAL = 'interpreter'
 # scope escalates about three times as often as before. It yields to their
 # labels when they co-occur.
 WRAPPER_SIGNAL = 'wrapper'
-_LOW_SIGNALS = (None, INTERPRETER_SIGNAL, WRAPPER_SIGNAL)
+_LOW_SIGNALS = (None, INTERPRETER_SIGNAL, WRAPPER_SIGNAL)  # weakest first
 
 
 def merge_nested_signal(signal, nested):
-    """Fold a nested body's suppression signal into the enclosing string's.
+    """Fold another suppression signal into the one a string has so far.
 
-    First non-None wins, with one exception: `interpreter` and `wrapper` yield
-    to anything else. A shell word carrying a readable `-c` body labels its own group
-    `interpreter`, so a `kill` the recursion finds INSIDE that body would
-    otherwise never be seen -- and `interpreter` sits outside the default
-    `scoped` escalation scope, which turned `sh -c 'kill -9 -1'` into a defer
-    that `bypassPermissions` runs unexamined (Q212).
+    `interpreter` yields to `wrapper`, and both yield to anything else; between
+    two others the first wins. `interpreter` is outside the default `scoped`
+    escalation scope, and a shell word labels its own group with it, so it would
+    hide a `kill` or an `xargs rm` after it, or inside that word's `-c` body.
     """
-    if signal in _LOW_SIGNALS and nested not in _LOW_SIGNALS:
-        return nested
-    return signal or nested
+    def rank(s):
+        return (_LOW_SIGNALS.index(s) if s in _LOW_SIGNALS
+                else len(_LOW_SIGNALS))
+    return nested if rank(nested) > rank(signal) else signal
 
 
 def escalation_scope():
@@ -9273,7 +9272,7 @@ def _ps_analyze_command(cmd, ctx, base_cwd, depth=0, base_cwd_unknown=False):
                                                         base_cwd_unknown)
                 offenders.extend(off)
                 guarded = guarded or g
-                signal = signal or sig
+                signal = merge_nested_signal(signal, sig)
                 stmt.append(seg)
             seg = []
             # A kill never sets `guarded` itself, and clears anyone else's: an
@@ -9283,7 +9282,7 @@ def _ps_analyze_command(cmd, ctx, base_cwd, depth=0, base_cwd_unknown=False):
             if tok[1] in PS_STATEMENT_OPS:
                 off, sig = ps_statement_kills(stmt, ctx)
                 offenders.extend(off)
-                signal = signal or sig
+                signal = merge_nested_signal(signal, sig)
                 stmt = []
         else:
             seg.append(tok)
@@ -9305,7 +9304,7 @@ def _ps_analyze_command(cmd, ctx, base_cwd, depth=0, base_cwd_unknown=False):
             sub_off, _, sub_sig = _ps_analyze_command(body, ctx, b_cwd,
                                                       depth + 1, b_unknown)
             offenders.extend(sub_off)
-            signal = signal or sub_sig
+            signal = merge_nested_signal(signal, sub_sig)
     return offenders, guarded, signal
 
 
