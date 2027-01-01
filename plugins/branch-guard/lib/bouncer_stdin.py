@@ -26,8 +26,8 @@ from bouncer_parse import (
     DUP, MAX_SUBST_DEPTH, PIPE_OPS, REDIR, SEPARATORS, _ansi_c_decode,
     _arith_end, _consume_heredoc_body_ex, _funsub_body_start,
     _scan_dollar_paren, _scan_heredoc_delim, _skip_balanced_parens,
-    _skip_quoted, command_substitutions, lex, process_substitutions,
-    strip_env_prefix, strip_sh_keywords,
+    _skip_quoted, command_substitutions, lex, missing_separators,
+    process_substitutions, strip_env_prefix, strip_sh_keywords,
 )
 from bouncer_wrappers import WRAPPER_VALUE_OPTS, wrapper_option
 
@@ -169,7 +169,8 @@ def _scan(text):
         if text.startswith('((', i):
             end = _arith_end(text, i)
             if end > 0:
-                cur.words.append((i, end))
+                commands.append(cur)
+                cur = _Command(')', cur)
                 i = end
                 continue
         op = next((o for o in _OPS if text.startswith(o, i)), None)
@@ -222,7 +223,21 @@ def _scan(text):
             r.target, i = (i, end), end
         r.end = i
     commands.append(cur)
+    _drop_headers(text, commands)
     return commands
+
+
+def _drop_headers(text, commands):
+    """Start each command at the last reserved word in it that bash takes with
+    no separator in front."""
+    toks, at = [], []
+    for c in commands:
+        toks.append(c.before or ';')
+        toks += [text[start:end] for start, end in c.words]
+        at += [(c, c.words, k) for k in range(len(c.words) + 1)]
+    for i in missing_separators(toks):
+        c, words, k = at[i - 1]
+        c.words = words[k:]
 
 
 # ------------------------------------------------------------------- reading

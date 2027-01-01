@@ -238,6 +238,26 @@ git -C "$WORK" checkout -q main
 check "commit on main -> ask" ask \
   "$(decision_for '{"tool_name":"Bash","tool_input":{"command":"git commit -m x"}}' "$WORK")"
 
+# A commit behind a reserved word bash takes with no `;` in front (Q470).
+while IFS= read -r row; do
+  check "[no-separator] ${row%% => *} -> ${row##* => }" "${row##* => }" \
+    "$(decision_for "$(bash_payload "${row%% => *}")" "$WORK")"
+done <<'ROWS'
+for i do git commit -m x; done => ask
+! for i do git commit -m x; done => ask
+f() { for i do git commit -m x; done; }; f a => ask
+bash -c 'for i do git commit -m x; done' x a => ask
+if [[ a ]] then git commit -m x; fi => ask
+while [[ a && b ]] do git commit -m x; break; done => ask
+if a; then [[ b ]] else git commit -m x; fi => ask
+if a; then b; elif [[ c ]] then git commit -m x; fi => ask
+for i do bash <<< 'git commit -m x'; done => ask
+echo for i do git commit -m x => none
+echo ]] then git commit -m x => none
+[ a ]] then git commit -m x => none
+echo '[[ a ]] then git commit -m x' => none
+ROWS
+
 # 3. read-only git auto-approves; non-git defers.
 check "git status -> allow" allow \
   "$(decision_for '{"tool_name":"Bash","tool_input":{"command":"git status"}}' "$WORK")"

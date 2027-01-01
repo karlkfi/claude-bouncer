@@ -133,7 +133,7 @@ from bouncer_parse import (                                   # noqa: E402
     ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
     _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks, _subscript_end,
     command_substitutions, is_assignment, is_operator, lex, note_discarded_writes,
-    process_substitutions, split_assignment, split_operator_runs, strip_comments,
+    process_substitutions, separate_keywords, split_assignment, split_operator_runs, strip_comments,
     strip_sh_keywords,
 )
 from bouncer_grants import load_grants, record_grants         # noqa: E402
@@ -1194,7 +1194,7 @@ def tokenize(cmd):
     grouping) with every separator run split into its operators. Quotes are
     respected and shell operators (`|`, `&&`, `>`, `;`, …) become their own
     tokens. Raises ValueError on unbalanced quotes."""
-    return split_separator_runs(lex(cmd))
+    return separate_keywords(split_separator_runs(lex(cmd)))
 
 
 def extract_command_substitutions(token):

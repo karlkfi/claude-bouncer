@@ -1774,6 +1774,39 @@ class TestDecide(unittest.TestCase):
                     self.assertIn(substr, got, 'reason missing %r' % substr)
 
 
+class TestMissingSeparator(unittest.TestCase):
+    """A command behind a reserved word bash takes with no `;` (Q470)."""
+
+    LOOSE = ('for i |do @; done', 'f() { for i |do @; done; }; f a',
+             'if [[ a ]] |then @; fi', 'while [[ a && b ]] |do @; break; done',
+             'if a; then [[ b ]] |else @; fi')
+
+    def test_both_spellings_get_one_verdict(self):
+        reg = shipped_registry()
+        for row in self.LOOSE:
+            for cmd, bg, want in (
+                    ('make check | tail', False, True),
+                    ('make check; git push', False, True),
+                    ('make check && git push', False, False),
+                    ('make check > c.log 2>&1', False, False),
+                    ('make check > c.log; echo "EXIT=$?"', True, None),
+                    ('make check > c.log; rc=$?; exit $rc', True, None)):
+                head, tail = row.replace('@', cmd).split(' |', 1)
+                with self.subTest(row=row, cmd=cmd, bg=bg):
+                    loose = pg.decide(head + ' ' + tail, bg, reg)
+                    self.assertEqual(
+                        pg.decide(head + '; ' + tail, bg, reg), loose)
+                    if want is not None:
+                        self.assertEqual(want, bool(loose))
+
+    def test_a_word_that_only_looks_reserved_splits_nothing(self):
+        for row in ("echo for i do @", "echo ]] then @", "[ a ]] then @",
+                    "echo '[[ a ]] then @'", "cat <<'E'\nfor i do @\nE"):
+            with self.subTest(row=row):
+                self.assertFalse(pg.decide(
+                    row.replace('@', 'make check'), False, shipped_registry()))
+
+
 class TestPositiveControl(unittest.TestCase):
     """The case that must fire, so an all-clear cannot be a broken harness.
 

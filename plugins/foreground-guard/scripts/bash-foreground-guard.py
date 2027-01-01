@@ -103,7 +103,7 @@ from bouncer_parse import (                                    # noqa: E402
     ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, QuoteTrackingLexer,
     _consume_heredoc_body, _skip_balanced_parens, command_substitutions,
     is_assignment, newlines_to_semicolons, note_discarded_writes,
-    split_assignment, strip_comments, split_operator_runs, strip_heredoc_bodies,
+    separate_keywords, split_assignment, strip_comments, split_operator_runs, strip_heredoc_bodies,
 )
 from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
 from bouncer_wrappers import (                                 # noqa: E402
@@ -312,7 +312,7 @@ def tokenize(raw):
     lex.commenters = ''
     lex.whitespace_split = True
     try:
-        tokens = split_operator_runs(list(lex))
+        tokens = separate_keywords(split_operator_runs(list(lex)))
     except ValueError:
         return None
     while tokens and tokens[-1] == ';' \

@@ -87,7 +87,7 @@ from bouncer_parse import (                                    # noqa: E402
     QuotedStr,
     QuoteTrackingLexer, assignment_end, command_substitutions, is_assignment,
     is_reserved_word,
-    newlines_to_semicolons, split_assignment, strip_comments,
+    newlines_to_semicolons, separate_keywords, split_assignment, strip_comments,
     strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_grants import grants_path, load_grants, record_grants  # noqa: E402
@@ -684,7 +684,7 @@ def _lex_semicolons(raw):
     lex = QuoteTrackingLexer(raw, posix=True, punctuation_chars=';()<>|&\n')
     lex.whitespace_split = True
     lex.commenters = ''  # stripped already, by bash's rule
-    return list(lex)
+    return separate_keywords(list(lex))
 
 
 def _is_operator_token(t):

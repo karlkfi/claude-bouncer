@@ -52,6 +52,12 @@ REWRITTEN = [
      "A=1 env -u Z nice -n 1 bash -c 'echo a' "),
     ("if true; then bash <<< 'echo a'; fi",
      "if true; then bash -c 'echo a' ; fi"),
+    ("set -- p; for i do bash <<< 'echo a'; done",
+     "set -- p; for i do bash -c 'echo a' ; done"),
+    ("set -- p; for i do echo 'echo a' | bash; done",
+     "set -- p; for i do echo 'echo a' | bash -c 'echo a'; done"),
+    ("for ((i=0;i<1;i++)) do bash <<< 'echo a'; done",
+     "for ((i=0;i<1;i++)) do bash -c 'echo a' ; done"),
     ("( bash <<< 'echo a' )", "( bash -c 'echo a'  )"),
     ("x=$(bash <<< 'echo a'); echo $x", "x=$(bash -c 'echo a' ); echo $x"),
     ("x=`bash <<< 'echo a'`; echo $x", "x=$(bash -c 'echo a' ); echo $x"),
@@ -129,6 +135,19 @@ class ShellStdinTests(unittest.TestCase):
         for cmd, expected in REWRITTEN:
             with self.subTest(cmd=cmd):
                 self.assertEqual(shell_stdin_as_c(cmd), expected)
+
+    def test_a_script_behind_a_test_with_no_separator(self):
+        # bash 3.2 takes none of these, so they are not run.
+        for head in ('if [[ a ]] then', 'if [[ a && b ]] then',
+                     'while [[ a ]] do', 'if [[ a ]] 2>f; then',
+                     'if false; then [[ a ]] else', 'if ((1)) then'):
+            with self.subTest(head=head):
+                self.assertEqual(shell_stdin_as_c(head + " bash <<< 'echo a'"),
+                                 head + " bash -c 'echo a' ")
+        for head in ('echo for i do', 'echo [[ a ]] then'):
+            with self.subTest(head=head):
+                cmd = head + " bash <<< 'echo a'"
+                self.assertEqual(shell_stdin_as_c(cmd), cmd)
 
     def test_bash_does_the_same_with_both(self):
         for cmd, expected in REWRITTEN:

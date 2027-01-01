@@ -2485,6 +2485,56 @@ def glue_dollar_paren(tokens):
     return out
 
 
+def missing_separators(tokens):
+    """Indexes of the reserved words bash takes with no separator in front.
+
+    Bash takes `do` straight after `for NAME` or `select NAME`, and any
+    reserved word straight after the `]]` that closes a test. A guard looks for
+    a command after a separator, so it would read the one behind such a word as
+    an operand of the loop header or the test.
+
+    The state is what the next word can be: `head` is the start of a command,
+    `words` its operands.
+    """
+    found, state = [], 'head'
+    for i, t in enumerate(tokens):
+        plain = getattr(t, 'quoted_from', None) is None
+        if state == 'test':
+            if plain and t == ']]':
+                state = 'tested'
+        elif plain and t and all(c in PUNCT_CHARS for c in t):
+            state = 'words' if t in REDIR or t in DUP else 'head'
+        elif state == 'name':
+            state = 'do'
+        elif state == 'function':
+            state = 'head'
+        elif state == 'do' and plain and t == 'do' \
+                or state == 'tested' and is_reserved_word(t):
+            found.append(i)
+            state = 'head'
+        elif state != 'head' or not plain:
+            state = 'words'
+        elif t in ('for', 'select'):
+            state = 'name'
+        elif t == '[[':
+            state = 'test'
+        elif t == 'function':
+            state = 'function'
+        elif t in ('case', 'in') or not (
+                is_reserved_word(t) or t == 'coproc'
+                or t in ('-p', '--') and tokens[i-1:i] in (['time'], ['-p'])):
+            state = 'words'
+    return found
+
+
+def separate_keywords(tokens):
+    """``tokens`` with a `;` in front of each of :func:`missing_separators`."""
+    out = list(tokens)
+    for i in reversed(missing_separators(tokens)):
+        out.insert(i, ';')
+    return out
+
+
 # -------------------------------------------------- command-head normalising
 
 def split_assignment(token, append_is_operator=True):

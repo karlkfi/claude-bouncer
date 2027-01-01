@@ -1824,6 +1824,74 @@ class ReservedWordTests(unittest.TestCase):
         self.assertFalse(bp.is_reserved_word(bp.lex('i"f"')[0]))
 
 
+class MissingSeparatorTests(unittest.TestCase):
+    """Reserved words bash takes with no separator in front (Q470).
+
+    `;` marks each place one is missing. bash 5.3.15 runs every row of
+    `MISSING`; 3.2.57 rejects those with a `]]`. In each row of `NONE` the word
+    is an operand, a pattern or data, or has its separator.
+    """
+
+    MISSING = (
+        "for i | do x; done", "select i | do x; done", "for do | do x; done",
+        "for i | do for j | do x; done; done", "! for i | do x; done",
+        "time -p -- for i | do x; done", "coproc for i | do x; done",
+        "a && for i | do x; done", "f() { for i | do x; done; }",
+        "function f for i | do x; done", "(for i | do x; done)",
+        "case a in b) for i | do x; done;; esac",
+        "if [[ a ]] | then x; fi", "while [[ a ]] | do x; done",
+        "if a; then [[ b ]] | else x; fi",
+        "if a; then b; elif [[ c ]] | then x; fi",
+        "if a; then [[ b ]] | elif c; then x; fi",
+        "if a; then [[ b ]] | fi; x", "while a; do [[ b ]] | done",
+        "{ [[ a ]] | }; x", "case a in b) [[ c ]] | esac; x",
+        "if ! [[ a && ( b || c ) ]] | then x; fi",
+        "if [[ a == ']]' || b < c ]] | then x; fi",
+        "if [[ do == then ]] | then x; fi", "if [[ for == do ]] | then x; fi",
+        "if [[ a\n]] | then x; fi",
+        "if [[ a ]] | then for i | do x; done; fi",
+    )
+    NONE = (
+        "for i in a b do; do x; done", "for do in a; do x; done",
+        "for i; do x; done", "for i\ndo x; done", "for i in do; do x; done",
+        "if [[ a ]]; then x; fi", "if ((1)) then x; fi", "if (a) then x; fi",
+        "if { a; } then x; fi", "echo ]] then x", "[ a ]] then x",
+        "echo [[ a ]] then x", "echo for i do x", "x=1 for i do x",
+        "a 'for' i do x", "for i 'do' x", "'for' i do x", "for i \\do x",
+        "'[[' a ]] then x", "[[ a ']]' then x ]]", "[[ a ]] 'then' x",
+        "[[ $x == do ]]", "[[ a ]] && then", "echo '[[ a ]] then' \"for i do\"",
+        "case for in do) x;; esac", "case a in ]]) x;; esac", "[[ a then x",
+        "cat > for i do", "time x -p for i do", "-p for i do",
+    )
+
+    def _mark(self, command):
+        tokens = bp.split_operator_runs(bp.lex(command))
+        found = bp.missing_separators(tokens)
+        out = bp.separate_keywords(tokens)
+        for n, i in enumerate(found):
+            self.assertEqual(';', out[i + n])
+        self.assertEqual(len(tokens) + len(found), len(out))
+        return ' '.join(('| ' if i in found else '') + t
+                        for i, t in enumerate(tokens))
+
+    def test_each_missing_separator_is_found(self):
+        for row in self.MISSING:
+            with self.subTest(row=row):
+                want = ' '.join(bp.split_operator_runs(bp.lex(
+                    row.replace(' | ', " '|' "))))
+                self.assertEqual(want, self._mark(row.replace(' | ', ' ')))
+
+    def test_nothing_else_is_split(self):
+        for row in self.NONE:
+            with self.subTest(row=row):
+                self.assertNotIn('|', self._mark(row))
+
+    def test_the_time_is_linear(self):
+        tokens = bp.lex('if [[ a ]] then for i do x; done; fi; ' * 20000)
+        self.assertEqual(40000, len(bp.missing_separators(
+            bp.split_operator_runs(tokens))))
+
+
 class OperatorTests(unittest.TestCase):
     """The operator half of the same quoting rule.
 

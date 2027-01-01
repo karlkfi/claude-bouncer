@@ -1937,6 +1937,36 @@ class AndOrListBackgroundTests(unittest.TestCase):
                 self.assertIsNone(d)
 
 
+class MissingSeparatorTests(unittest.TestCase):
+    """A command behind a reserved word bash takes with no `;` (Q470)."""
+
+    def test_the_command_is_judged(self):
+        for row in ("for i do @; done", "! for i do @; done",
+                    "f() { for i do @; done; }; f a", "{ for i do @; done; }",
+                    "bash -c 'for i do @; done' x a", "if [[ a ]] then @; fi",
+                    "while [[ a && b ]] do @; break; done",
+                    "if a; then [[ b ]] else @; fi",
+                    "if a; then b; elif [[ c ]] then @; fi",
+                    "for i do bash <<< '@'; done"):
+            with self.subTest(row=row):
+                self.assertEqual(run_hook(row.replace("@", "sleep 600"))[0],
+                                 "deny")
+
+    def test_what_bash_backgrounds_still_defers(self):
+        for cmd in ("for i do sleep 600 & done", "for i do sleep 600; done &",
+                    "if [[ a ]] then sleep 600 & fi",
+                    "if [[ a ]] then sleep 600; fi &",
+                    "[[ a ]] && sleep 600 &"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_hook(cmd)[0])
+
+    def test_a_word_that_only_looks_reserved_splits_nothing(self):
+        for row in ("echo for i do @", "echo ]] then @", "[ a ]] then @",
+                    "echo '[[ a ]] then @'", "cat <<'E'\nfor i do @\nE"):
+            with self.subTest(row=row):
+                self.assertIsNone(run_hook(row.replace("@", "sleep 600"))[0])
+
+
 class SubstitutionBackgroundTests(unittest.TestCase):
     """Q363: bash reads a substitution's stdout until every writer closes it,
     so a job backgrounded inside one still holds the command around it.
