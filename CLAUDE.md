@@ -9,7 +9,7 @@ The backlog is another — one store for all five, below.
 
 ## Never edit a vendored library copy
 
-`lib/` holds the shared modules: `bouncer_parse.py`, the shell parser, `bouncer_grants.py`, the session-grant store, `bouncer_wrappers.py`, each command wrapper's option grammar, `bouncer_stdin.py`, which turns a script a shell reads from stdin into its `-c` form, `bouncer_session.py`, which decides what is in the running session's scratch, and `bouncer_friction.py`, the transcript reader behind a friction report.
+`lib/` holds the shared modules: `bouncer_parse.py`, the shell parser, `bouncer_grants.py`, the session-grant store, `bouncer_wrappers.py`, each command wrapper's option grammar, `bouncer_stdin.py`, which turns a script a shell reads from stdin into its `-c` form, `bouncer_session.py`, which decides what is in the running session's scratch, `bouncer_friction.py`, the transcript reader behind a friction report, and `bouncer_crash.py`, what a guard says when judging a command fails.
 Every plugin carries a copy of each at `plugins/<name>/lib/`, written by `scripts/sync-lib.py`, which syncs every module named in its `MODULES` tuple.
 Adding a module there is what makes it shared — a file dropped in `lib/` and not named is vendored nowhere.
 
@@ -39,6 +39,16 @@ Extend additively when a guard needs more: `strip_heredoc_bodies` grew an `unter
 Three guards now keep session-scoped grants and they agree on the *mechanics* — a session-keyed file, a first-grant timestamp that never slides, an atomic replace, every error failing toward more prompts — and on nothing else.
 What a grant *means* stays in each guard: prod-guard grants an exact target string, workspace-guard a decision shape, and the worktree grant a path prefix.
 Migrating those semantics into `lib/` would produce an abstraction wrong for all three.
+
+## When a guard fails while judging
+
+Claude Code runs a command its hooks say nothing about, so an error in a guard is an approval unless the guard catches it.
+
+- **prod-guard, workspace-guard and branch-guard deny** when judging a command they have a stake in raises an error.
+  The reason gives the rewrite, and the override turns the deny into a prompt. prod-guard does this today, and Q547 is the other two.
+- **exit-status-guard and foreground-guard stay silent.** What they miss costs time and not data.
+- **Bad hook input, unreadable config and a guard that cannot start stay silent in all five.** No rewrite of the command fixes those.
+  Damaged contents in a config file count as unreadable: skip what is wrong and read the rest.
 
 ## One backlog, five plugins
 
