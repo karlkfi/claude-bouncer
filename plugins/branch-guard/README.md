@@ -485,6 +485,11 @@ Release branches are skipped by name — `release/*`, `hotfix-*`, `v2.1` and the
 One is cut from the base and left diverged on purpose, so telling it to rebase would publish everything merged since the tag: a wrong answer rather than a noisy one.
 Nothing in the commit graph tells a release branch from a stale topic branch — both sit behind the base and ahead of the fork point — so the name is the only signal there is.
 
+A branch cut from a release branch is measured against that release branch, not the default base.
+It carries every commit the release has taken since it left the base, so against the base those read as its own edits, and the rebase the denial advised would have moved a release fix onto `main`.
+The guard looks for this only once the default base reports an overlap: among the base remote's branches named like a release, it takes the one whose fork point with the pushed branch is deepest, and the denial then names that branch and rebases onto it.
+It reads the eight most recently committed of them, and a release branch with no commit of its own is not found, since it forks where the base does.
+
 Three settings tune it, all under [Configuration](#configuration): `BRANCH_GUARD_BASE_REF` (unset derives it from the clone's own `origin/HEAD`, so a `master`-default repo needs no config), `BRANCH_GUARD_OVERLAP_IGNORE` for paths a merge driver owns, and `BRANCH_GUARD_PUSH_OVERLAP_ENABLED=false` to switch the check off.
 
 This check came from [pipe-guard](https://github.com/karlkfi/claude-pipe-guard), which shipped it first. branch-guard parses `push` to destination-ref depth, so it lives here; pipe-guard keeps the matching `gh pr create` check.

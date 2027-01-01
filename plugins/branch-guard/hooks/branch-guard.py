@@ -797,6 +797,10 @@ DEFAULT_RELEASE_BRANCHES = (
 # `git push` flags that land nothing on the base, so there is no overlap to
 # have. Long spellings and the bundled short letters (`-n`, `-d`) both, since
 # force is read from the whole flag set everywhere else here too.
+# Remote release branches tried as a nearer base, newest first. Each costs a
+# `merge-base`, and a repository can keep one per minor version for years.
+MAX_RELEASE_BASES = 8
+
 PUSH_OVERLAP_SKIP_FLAGS = frozenset({'--dry-run', '--delete'})
 PUSH_OVERLAP_SKIP_LETTERS = frozenset({'n', 'd'})
 
@@ -2621,10 +2625,55 @@ def push_overlap(cwd, branch, ref='HEAD'):
     if is_release_branch(branch):
         return ('', [])
     base = base_ref(cwd)
+    fork_sha, hits = overlap_paths(cwd, ref, base)
+    # Looked for only once the default base reports an overlap, so a push that
+    # was going through pays for no extra probe and this can only move or
+    # withdraw a denial. The cost is a missed catch: a release branch that moved
+    # into this branch's lines while the default base did not.
+    nearer = hits and release_base(cwd, branch, ref, base, fork_sha)
+    if nearer:
+        base, hits = nearer, overlap_paths(cwd, ref, nearer)[1]
+    return (base, hits)
+
+
+def release_base(cwd, branch, ref, base, fork_sha):
+    """The release branch on <base>'s remote that <ref> was cut from, or None.
+
+    A fix for a release branch forks from that branch, so it carries every
+    commit the release has taken since it left the base, and measured against
+    the base those read as this branch's own edits. A remote release branch
+    whose fork point with <ref> descends from <fork_sha> shares more history
+    with <ref> than the base does; the deepest such fork wins. A release branch
+    with no commit of its own forks where the base does and is not found."""
+    remote = base.split('/')[0]
+    r = run_git(cwd, 'for-each-ref', '--sort=-committerdate',
+                '--format=%(refname:lstrip=3)', f'refs/remotes/{remote}/')
+    if r is None or r.returncode != 0:
+        return None
+    names = [n for n in r.stdout.split()
+             if n != branch and f'{remote}/{n}' != base and is_release_branch(n)]
+    best = None
+    for name in names[:MAX_RELEASE_BASES]:
+        cand = f'{remote}/{name}'
+        fork = run_git(cwd, 'merge-base', ref, cand)
+        if fork is None or fork.returncode != 0:
+            continue
+        sha = fork.stdout.strip()
+        if sha == fork_sha:
+            continue
+        nearer = run_git(cwd, 'merge-base', '--is-ancestor', fork_sha, sha)
+        if nearer is not None and nearer.returncode == 0:
+            best, fork_sha = cand, sha
+    return best
+
+
+def overlap_paths(cwd, ref, base):
+    """(fork point, paths) for <ref> against <base>; see `push_overlap`. The
+    fork point is '' where a probe could not answer."""
     fork = run_git(cwd, 'merge-base', ref, base)
     tip = run_git(cwd, 'rev-parse', '--verify', '--quiet', base + '^{commit}')
     if fork is None or fork.returncode != 0 or tip is None or tip.returncode != 0:
-        return (base, [])
+        return ('', [])
     fork_sha, tip_sha = fork.stdout.strip(), tip.stdout.strip()
     # A base sitting on the fork point has an empty diff, so it shares no path
     # and the loop below would find nothing anyway — this is a short-circuit
@@ -2632,11 +2681,11 @@ def push_overlap(cwd, branch, ref='HEAD'):
     # correctness guard. Removing it changes no verdict (measured: the mutant
     # survives the suite), so don't add a fixture pretending otherwise.
     if not fork_sha or fork_sha == tip_sha:
-        return (base, [])
+        return (fork_sha, [])
     mine = changed_ranges(cwd, fork_sha, ref)
     theirs = changed_ranges(cwd, fork_sha, base)
     if mine is None or theirs is None:
-        return (base, [])
+        return (fork_sha, [])
     shared = sorted(set(mine) & set(theirs))
     ignored = [p for p in shared if overlap_ignored(p)]
     # An ignored path is contended by construction — a merge driver owns it and
@@ -2653,7 +2702,7 @@ def push_overlap(cwd, branch, ref='HEAD'):
                 hits.append(path)
         elif ranges_meet(mine[path], theirs[path]):
             hits.append(path)
-    return (base, hits)
+    return (fork_sha, hits)
 
 
 def worktree_holding(cwd, branch):

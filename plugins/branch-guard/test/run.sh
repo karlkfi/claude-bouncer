@@ -2973,6 +2973,44 @@ make_overlap_repo release/1.2 file.txt 10 file.txt 10
 check "[overlap] a configured glob EXTENDS the defaults -> allow" allow \
   "$(decision_for "$(push 'git push')" "$OVL" 'BRANCH_GUARD_RELEASE_BRANCHES=ship/*')"
 
+# 27i-2. A fix for a release branch forks from that branch, so against the
+#        default base the release's own commits read as this branch's edits,
+#        and a rebase onto the default base is the wrong repair. The release
+#        here took a change the base also made, which is what a cherry-pick
+#        leaves. Deleting the remote release ref is the control: the same
+#        branch is then measured against origin/main and denied.
+make_overlap_repo claude/x file.txt 10 file.txt 10
+git -C "$OVL" switch -q -c release-1.2 main
+numbered "$OVL/file.txt" 10 "release edit"
+git -C "$OVL" commit -q -am "release takes the base's change"
+git -C "$OVL" update-ref refs/remotes/origin/release-1.2 HEAD
+git -C "$OVL" switch -q -c claude/fix-1.2
+numbered "$OVL/other.txt" 10 "fix"
+git -C "$OVL" commit -q -am "fix for the release"
+check "[overlap] cut from a remote release branch that has not moved -> allow" allow \
+  "$(decision_for "$(push 'git push')" "$OVL")"
+git -C "$OVL" switch -q claude/x
+check "[overlap] a branch cut from the base beside that release -> deny" deny \
+  "$(decision_for "$(push 'git push')" "$OVL")"
+check_text "[overlap] and it is still measured against the base" has \
+  "'origin/main' has moved" "$(reason_for "$(push 'git push')" "$OVL")"
+git -C "$OVL" switch -q release-1.2
+numbered "$OVL/other.txt" 10 "release moves"
+git -C "$OVL" commit -q -am "release moves into the fix's line"
+git -C "$OVL" update-ref refs/remotes/origin/release-1.2 HEAD
+git -C "$OVL" switch -q claude/fix-1.2
+check "[overlap] the release branch moved into the same line -> deny" deny \
+  "$(decision_for "$(push 'git push')" "$OVL")"
+ovl_reason="$(reason_for "$(push 'git push')" "$OVL")"
+check_text "[overlap] the deny names the release branch" has \
+  "'origin/release-1.2' has moved" "$ovl_reason"
+check_text "[overlap] and rebases onto it" has \
+  'git fetch && git rebase origin/release-1.2`' "$ovl_reason"
+check_text "[overlap] listing the fix's file alone" lacks "file.txt" "$ovl_reason"
+git -C "$OVL" update-ref -d refs/remotes/origin/release-1.2
+check_text "[overlap] with no remote release ref the base is the default" has \
+  "'origin/main' has moved" "$(reason_for "$(push 'git push')" "$OVL")"
+
 # 27j. base_ref. An unresolvable one fails silent rather than blocking, and a
 #      configured one is measured instead of origin/main — the pair pins that
 #      the env var is what moved the answer.
