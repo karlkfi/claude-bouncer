@@ -74,7 +74,7 @@ profile='(version 1) (allow default)
 (deny file-write*)
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))'
 run() {
-  (cd "$root/work" && /usr/bin/env -i PATH="$root/bin" HOME=/var/empty TMPDIR="$root/work" \
+  (cd "$root/work" && ulimit -t 5 && /usr/bin/env -i PATH="$root/bin" HOME=/var/empty TMPDIR="$root/work" \
     /opt/homebrew/bin/timeout 5 /usr/bin/sandbox-exec -D WORK="$root/work" -p "$profile" \
     /opt/homebrew/bin/bash -c "$1")
 }
@@ -83,7 +83,11 @@ run() {
 run 'echo ok > in && cat in' || exit 1           # allowed: the harness works
 run 'uname' && exit 1                            # not on the list: not found
 run "echo x > '$root/outside'" && exit 1         # outside work/: denied
+[ "$(run 'ulimit -Ht')" = 5 ] || exit 1          # the CPU limit reaches the snippet
 ```
+
+`timeout` stops watching when the snippet's main shell exits, so a loop left in the background would run on.
+The `ulimit` ends one that is busy after five seconds of CPU time, but not one that mostly sleeps.
 
 The sandbox still lets a snippet read files and run a program by absolute path, so keep absolute paths to real programs out of the vocabulary.
 
