@@ -1074,35 +1074,72 @@ def _seg_carries(seg, reg):
     return reg.is_gate(words)
 
 
+def ending_amp(segs):
+    """Index of the segment whose `&` ends ``segs``, or None.
+
+    A `}`, `fi`, `done` or `esac` after a `&` is no statement of its own.
+    """
+    end = len(segs) - 1
+    while end > 0 and next_op(segs[end].post_ops) != '&' \
+            and COMPOUND_CLOSERS.issuperset(segs[end].tokens):
+        end -= 1
+    return end if end >= 0 and next_op(segs[end].post_ops) == '&' else None
+
+
+def forked_segments(segs):
+    """The segments that a `&` backgrounds, in order.
+
+    A `&` covers the `&&`/`||` list it ends, inside the group it stands in.
+    ``lists`` holds where the list being read starts, one per open group.
+    """
+    lists, forked = [0] * (1 + segs[0].depth), set()
+
+    def leave():
+        if len(lists) > 1:
+            lists.pop()
+
+    for i, seg in enumerate(segs):
+        for t in seg.tokens:
+            if t in COMPOUND_OPENERS:
+                lists.append(i)
+            elif t in COMPOUND_CLOSERS:
+                leave()
+            elif t in ('then', 'do', 'else', 'elif'):
+                lists[-1] = i
+            elif t not in SH_KEYWORDS:
+                break
+        for op in seg.post_ops:
+            if op == '(':
+                lists.append(i + 1)
+            elif op == ')':
+                leave()
+            elif op in END_OPS:
+                if op == '&':
+                    forked.update(range(lists[-1], i + 1))
+                lists[-1] = i + 1
+    return [segs[i] for i in sorted(forked)]
+
+
 def last_statement(segs):
     """(chain, backgrounded) for the statement whose status the call reports.
 
     The statement is everything after the last `;`, newline, or `&` at any
     depth: a `;` inside a trailing subshell ends the sub-statement whose status
-    the subshell itself yields, which is the same question one level down. A
-    `}`, `fi`, `done` or `esac` after a `&` is no statement of its own.
+    the subshell itself yields, which is the same question one level down.
     """
-    end = len(segs)
-    while end > 1 and next_op(segs[end - 1].post_ops) != '&' \
-            and COMPOUND_CLOSERS.issuperset(segs[end - 1].tokens):
-        end -= 1
-    if segs and next_op(segs[end - 1].post_ops) == '&':
-        segs = segs[:end]
-    start, backgrounded = 0, False
-    for i, seg in enumerate(segs):
-        op = next_op(seg.post_ops)
-        if op not in END_OPS:
-            continue
-        if i + 1 < len(segs):
-            start, backgrounded = i + 1, False
-        else:
-            backgrounded = op == '&'              # trailing `&` forks the tail
+    amp = ending_amp(segs)                        # a trailing `&` forks the tail
+    if amp is not None:
+        segs = segs[:amp + 1]
+    start = 0
+    for i, seg in enumerate(segs[:-1]):
+        if next_op(seg.post_ops) in END_OPS:
+            start = i + 1
     chain = []
     for i in range(start, len(segs)):
         if chain:
             chain.append(next_op(segs[i - 1].post_ops))
         chain.append(segs[i])
-    return chain, backgrounded
+    return chain, amp is not None
 
 
 def first_gate(segs, reg):
@@ -1119,7 +1156,9 @@ def lost_background_status(segs, background, reg):
     A `;`-list yields its last statement's status, so a backgrounded
     `make check > log 2>&1; echo "EXIT=$?"` notifies exit 0 for a failed gate --
     the same false green as the pipe, arriving by a different route. A trailing
-    `&` is the other spelling and loses the status even in the foreground.
+    `&` is the other spelling and loses the status of what a `&` covers even in
+    the foreground. Any other gate runs in the foreground, so the rest of the
+    statement decides, as it does with no `&`.
 
     Foreground calls are otherwise silent by construction: there the trailing
     echo prints the real status where it can be read, which is the documented
@@ -1128,9 +1167,11 @@ def lost_background_status(segs, background, reg):
     if not segs:
         return ''
     chain, trailing_amp = last_statement(segs)
-    if not background and not trailing_amp:
-        return ''
-    if not trailing_amp and carries_status(chain, reg):
+    if trailing_amp:
+        gate = first_gate(forked_segments(segs), reg)
+        if gate:
+            return gate
+    if not background or carries_status(chain, reg):
         return ''
     return first_gate(segs, reg)
 
