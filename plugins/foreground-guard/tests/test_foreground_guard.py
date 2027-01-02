@@ -1962,6 +1962,7 @@ class MissingSeparatorTests(unittest.TestCase):
 
     def test_a_word_that_only_looks_reserved_splits_nothing(self):
         for row in ("echo for i do @", "echo ]] then @", "[ a ]] then @",
+                    "echo $(true) for i do @", "echo $((1)) for i do @",
                     "echo '[[ a ]] then @'", "cat <<'E'\nfor i do @\nE"):
             with self.subTest(row=row):
                 self.assertIsNone(run_hook(row.replace("@", "sleep 600"))[0])

@@ -254,6 +254,7 @@ if a; then b; elif [[ c ]] then git commit -m x; fi => ask
 for i do bash <<< 'git commit -m x'; done => ask
 echo for i do git commit -m x => none
 echo ]] then git commit -m x => none
+echo $(true) for i do git commit -m x => none
 [ a ]] then git commit -m x => none
 echo '[[ a ]] then git commit -m x' => none
 ROWS

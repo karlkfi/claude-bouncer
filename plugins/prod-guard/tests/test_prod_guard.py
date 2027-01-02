@@ -7636,6 +7636,7 @@ class MissingSeparatorTests(unittest.TestCase):
     def test_a_word_that_only_looks_reserved_splits_nothing(self):
         self.check([(row.replace("@", "K PROD"), None) for row in (
             "echo for i do @", "echo ]] then @", "[ a ]] then @",
+            "echo $(true) for i do @", "echo $((1)) for i do @",
             "echo '[[ a ]] then @'", "cat <<'E'\nfor i do @\nE")])
 
     def test_a_target_set_at_the_end_of_the_body(self):

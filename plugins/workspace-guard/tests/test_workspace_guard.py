@@ -10720,6 +10720,12 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(row=row):
                 self.assertIsNone(self._decision(row.replace("@", "cat ../x")))
 
+    def test_an_operand_after_a_substitution_is_still_checked(self):
+        for cmd in ("cat <(true) for i do ../x", "tee >(true) for i do ../x",
+                    "rm -f <(true) [[ a ]] then ../x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("ask", self._decision(cmd))
+
 
 class AllowDefersInAutoTests(unittest.TestCase):
     """A clean string defers in `auto` and `bypassPermissions` (Q407).

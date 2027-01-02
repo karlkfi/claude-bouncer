@@ -1850,6 +1850,11 @@ class MissingSeparatorTests(unittest.TestCase):
         "if [[ do == then ]] | then x; fi", "if [[ for == do ]] | then x; fi",
         "if [[ a\n]] | then x; fi",
         "if [[ a ]] | then for i | do x; done; fi",
+        "! (a) && for i | do x; done", "f() for i | do x; done",
+        "cat <(for i | do x; done) y", "a=($(for i | do x; done) b)",
+        "echo $(case a in b) for i | do x; done;; esac); for i | do x; done",
+        "case a in (b) for i | do x; done;; c) for i | do x; done;; esac",
+        "if [[ a ]] | then b; fi; (case a in b) c;; esac); for i | do x; done",
     )
     NONE = (
         "for i in a b do; do x; done", "for do in a; do x; done",
@@ -1862,6 +1867,12 @@ class MissingSeparatorTests(unittest.TestCase):
         "[[ $x == do ]]", "[[ a ]] && then", "echo '[[ a ]] then' \"for i do\"",
         "case for in do) x;; esac", "case a in ]]) x;; esac", "[[ a then x",
         "cat > for i do", "time x -p for i do", "-p for i do",
+        # The `)` ends part of a word, so what follows is an operand.
+        "cat <(a) for i do x", "tee >(a) [[ a ]] then x",
+        "echo $(a) for i do x", "echo $(a; b) for i do x",
+        "echo $((1)) [[ a ]] then x", "echo $(case a in b) c;; esac) for i do x",
+        "a=(b) for i do x", "a=(for i do x)", "a=(\nfor i do x\n)",
+        "a=($(b) for i do x)", "ls !(a) for i do x", "ls @(for) for i do x",
     )
 
     def _mark(self, command):
