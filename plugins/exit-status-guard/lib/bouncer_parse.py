@@ -274,15 +274,18 @@ def requote(text, commenters=''):
     Inside double quotes bash parses a `$(…)`, backtick or `${…}` on its own,
     so a `"` inside one does not close the outer string. POSIX quoting closes
     it there, and on `"$(echo '"')"` the real closing `"` is then unbalanced
-    and the lexer raises (Q257). Only then is each one copied with its `"` and
-    `\\` escaped. Where the flat reading lexes, it is kept: it spills a nested
-    body's commands into the outer words, which is what judges a body nested
-    past ``MAX_SUBST_DEPTH``.
+    and the lexer raises (Q257). On `"$(echo "it's")"` the `'` is left open and
+    pairs with any later one, which hides the commands between them (Q520).
+    Only then is each one copied with its `"` and `\\` escaped. Where the flat
+    reading holds, it is kept: it spills a nested body's commands into the
+    outer words, which is what judges a body nested past ``MAX_SUBST_DEPTH``.
     """
-    flat = _requote(text, commenters, False)
-    if _shlex_balanced(flat, commenters):
-        return flat
-    return _requote(text, commenters, True)
+    spilled = []
+    held = _requote(text, commenters, spilled)
+    if spilled:
+        return held
+    flat = _requote(text, commenters)
+    return flat if _shlex_balanced(flat, commenters) else held
 
 
 def _close_trailing_escape(text, commenters=''):
@@ -330,9 +333,30 @@ def _shlex_balanced(text, commenters):
     return True
 
 
-def _requote(text, commenters, hold):
+def _ends_in_double(text, i, end):
+    """Whether posix shlex, inside double quotes at ``i``, is inside them again
+    at ``end``."""
+    in_double = True
+    while i < end:
+        c = text[i]
+        if c == '\\':
+            i += 1
+        elif c == '"':
+            in_double = not in_double
+        elif c == "'" and not in_double:
+            i = text.find("'", i + 1)
+            if not 0 <= i < end:
+                return False
+        i += 1
+    return in_double
+
+
+def _requote(text, commenters, spilled=None):
+    """`requote`'s flat reading. With a list in ``spilled``, the one that holds
+    each substitution in double quotes as text, and the list gains the start of
+    each that the flat one ends outside them."""
     out, i, n = [], 0, len(text)
-    in_double, arith_ends = False, {}
+    in_double, arith_ends, hold = False, {}, spilled is not None
     while i < n:
         c = text[i]
         if c == '\\':
@@ -343,8 +367,15 @@ def _requote(text, commenters, hold):
             i += 2
             continue
         if in_double:
-            end = _dq_expansion_end(text, i, arith_ends) if hold else -1
+            end = -1
+            if hold and (c == '`' or c == '$' and text[i+1:i+2] in ('(', '{')):
+                end = _dq_expansion_end(text, i, arith_ends)
+                # One that never closes takes in the rest, so bash runs none
+                # of it, and a scan from each later one is a scan to the end.
+                hold = end > 0 or arith_ends.get(i + 1, (0, 0))[1] > 0
             if end > 0:                           # escaped to read as text (Q257)
+                if not _ends_in_double(text, i, end):
+                    spilled.append(i)
                 out.append(text[i:end].replace('\\', '\\\\').replace('"', '\\"'))
                 i = end
                 continue
@@ -2742,9 +2773,9 @@ def readable_lines(cmd):
     """
     if '\n' not in cmd or not any(c in cmd for c in '\'"`'):
         return cmd
-    tokens, whole = _tokens_read(cmd)
-    if whole:
+    if _tokens_read(cmd, requote)[1]:
         return cmd
+    tokens, _ = _tokens_read(cmd)
     end = _without_newlines(tokens[:max(0, _last_line_end(tokens))])
     if not end:
         return ''
@@ -2764,7 +2795,8 @@ def readable_lines(cmd):
         tokens, whole = _tokens_read(part)
         if whole and _without_newlines(tokens) == end:
             return part
-    return next((cmd + q for q in '"\'' if _tokens_read(cmd + q)[1]), part)
+    return next((cmd + q for q in '"\'' if _tokens_read(cmd + q, requote)[1]),
+                part)
 
 
 def _without_newlines(tokens):
@@ -2776,12 +2808,17 @@ def _without_newlines(tokens):
     return n
 
 
-def _tokens_read(cmd):
+def _tokens_read(cmd, quoting=lambda text: _requote(text, '', [])):
     """The tokens of ``cmd`` up to a quote that never closes, each operator its
-    own, and whether that is all of them."""
+    own, and whether that is all of them. `requote` picks a reading by where
+    the text ends, so a part of ``cmd`` could split into other tokens than the
+    whole does; ``quoting`` is the one that reads both alike."""
     tokens = []
+    text = quoting(strip_comments(strip_heredoc_bodies(cmd)))
+    lx = _lexer(_close_trailing_escape(text))
+    lx._requoted = True
     try:
-        for token in _lexer(strip_comments(strip_heredoc_bodies(cmd))):
+        for token in lx:
             tokens.append(token)
     except ValueError:
         return split_operator_runs(tokens), False

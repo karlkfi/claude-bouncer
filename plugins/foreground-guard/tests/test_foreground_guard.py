@@ -1975,6 +1975,9 @@ class UnclosedQuoteTests(unittest.TestCase):
         for cmd, want in (('sleep 600\necho "', "deny"),
                           ("bash -c 'sleep 600\necho \"'", "deny"),
                           ('echo `sleep 600\necho "`', "deny"),
+                          ('ls "$(echo "it\'s")"\nsleep 600\necho \'a', "deny"),
+                          ('ls "$(echo "it\'s")"\nsleep 600\nls "$(echo "it\'s")"',
+                           "deny"),
                           ('sleep 600; echo "', None),
                           ('{ sleep 600\necho "', None),
                           ('echo "\nsleep 600', None), ('ls\necho "', None)):

@@ -10791,6 +10791,9 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
                           ("bash -c 'cat ../x\necho \"'", "ask"),
                           ('cd ..\ncat x\necho "', "ask"),
                           ('echo `cat ../x\necho "`', "ask"),
+                          ('cat x\necho "$(echo "it\'s")"\ncat ../x\necho \'a', "ask"),
+                          ('cat x\necho "$(echo "it\'s")"\ncat ../x\n'
+                           'echo "$(echo "it\'s")"', "ask"),
                           ('cat ../x; echo "', None),
                           ('{ cat ../x\necho "', None),
                           ('echo "\ncat ../x', None),

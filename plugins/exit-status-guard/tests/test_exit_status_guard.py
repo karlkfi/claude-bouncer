@@ -1822,6 +1822,9 @@ class TestMissingSeparator(unittest.TestCase):
                     row.replace('@', 'make check'), False, shipped_registry()))
 
 
+NESTED_QUOTE = '"$(echo "it\'s")"'
+
+
 class TestUnclosedQuote(unittest.TestCase):
     """bash runs the lines before a quote that never closes (Q520)."""
 
@@ -1831,6 +1834,8 @@ class TestUnclosedQuote(unittest.TestCase):
                 ('make check | tail\necho "', True),
                 ('make check; git push\necho "', True),
                 ("bash -c 'make check | tail\necho \"'", True),
+                ("ls %s\nmake check | tail\necho 'a" % NESTED_QUOTE, True),
+                ("ls {0}\nmake check | tail\nls {0}".format(NESTED_QUOTE), True),
                 ('make check | tail; echo "', False),
                 ('{ make check | tail\necho "', False),
                 ('echo "\nmake check | tail', False),

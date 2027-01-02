@@ -2034,6 +2034,33 @@ class ReadableLinesTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(want, bp.readable_lines(cmd))
 
+    def test_a_quote_nested_in_a_substitution(self):
+        # Its `'` once paired with the next one, and hid what stood between.
+        for word in ('"$(echo "it\'s")"', '"${x:-"it\'s"}"', '"`echo "it\'s"`"',
+                     '"a $(echo "$(echo "it\'s")") b"'):
+            for last in ("echo 'a'", "echo " + word, "echo \\'"):
+                cmd = "m 1 %s\nm 2\n%s" % (word, last)
+                with self.subTest(cmd=cmd):
+                    self.assertIs(cmd, bp.readable_lines(cmd))
+                    self.assertIn(["\n", "m", "2", "\n"],
+                                  [bp.lex(cmd)[i:i + 4] for i in range(9)])
+            for tail in ("echo 'a", 'echo "'):
+                with self.subTest(word=word, tail=tail):
+                    self.assertEqual("m 1 %s\nm 2" % word, bp.readable_lines(
+                        "m 1 %s\nm 2\n%s" % (word, tail)))
+        # The part and the whole are cut by one reading of this pair.
+        part = "m 1 \"${x:-don't}\" && m 2 \"${x:-it's}\"\n" \
+               "m 3 \"$(echo \"a'b'c\")$(true)\""
+        self.assertEqual(part, bp.readable_lines(part + '\nm "a'))
+
+    def test_substitutions_that_never_close_are_scanned_once(self):
+        for opener in ("$( ", "${x ", "$(case a in a) ", "$(cat <<E\nx\n"):
+            with self.subTest(opener=opener), mock.patch.object(
+                    bp, "_dq_expansion_end",
+                    wraps=bp._dq_expansion_end) as scans:
+                bp.requote('echo "' + opener * 50 + '"')
+                self.assertEqual(1, scans.call_count)
+
     def test_a_command_that_can_be_read_is_left_alone(self):
         for cmd in ('m 1\necho "a\nb"', "cat <<E\nit's\nE\nm 1",
                     "m 1\n# it's", 'm 1; echo "', "m 1\n{ m 2"):

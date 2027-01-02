@@ -4687,7 +4687,9 @@ check "[brace #] and in time" yes "$( (( SECONDS < 25 )) && echo yes || echo "no
 # 39. bash runs the lines before a quote that never closes (Q520), and an allow
 #     would speak for the lines not read.
 for c in $'git commit -m x\necho "' $'ls\ngit commit -m x\necho \'a\nb' \
-         $'bash -c \'git commit -m x\necho "\'' $'echo `git commit -m x\necho "`'; do
+         $'bash -c \'git commit -m x\necho "\'' $'echo `git commit -m x\necho "`' \
+         $'git log "$(echo "it\'s")"\ngit commit -m x\necho \'a' \
+         $'git log "$(echo "it\'s")"\ngit commit -m x\ngit log "$(echo "it\'s")"'; do
   check "[open quote] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
 for c in 'git commit -m x; echo "' $'{ git commit -m x\necho "' $'echo "\ngit commit -m x' \
