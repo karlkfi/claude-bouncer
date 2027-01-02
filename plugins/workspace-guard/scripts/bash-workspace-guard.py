@@ -4936,7 +4936,9 @@ def escalate_suppression(signal, mode, override=None, prefixable=True):
                 "wrapper)")
         fix = ("Fix: run the command holding the `-c` body (the `docker exec`, "
                "`kubectl run`, `ssh`) as its own call, so the rest of the "
-               "string can be vouched for")
+               "string can be vouched for. Where the body is read from a file, "
+               "as in `sh -c \"$(cat f)\"`, give the shell the file instead: "
+               "`docker exec -i <container> sh < f`")
     elif signal == 'sh -c loop':
         what = ("a shell `-c` body that runs in a directory it cannot work out, "
                 "because a loop changes it from one pass to the next")

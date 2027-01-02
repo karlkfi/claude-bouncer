@@ -10708,6 +10708,12 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
                         "deny", out["hookSpecificOutput"]["permissionDecision"])
             self.assertIsNone(self._run(cmd, "default"), cmd)
 
+    def test_a_remote_body_read_from_a_file_gets_a_rewrite_that_runs(self):
+        out = self._run('docker exec c sh -c "$(cat in.txt)"', "auto")
+        self.assertIn("`docker exec -i <container> sh < f`",
+                      out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self._run("docker exec -i c sh < in.txt", "auto"))
+
     def test_a_body_with_half_of_it_stays_silent(self):
         for cmd in ("bash -c 'cat in.txt'", "bash -c 'kill 12'",
                     "bash -c 'ls sub | xargs echo'", 'echo "$(cat in.txt)"'):
