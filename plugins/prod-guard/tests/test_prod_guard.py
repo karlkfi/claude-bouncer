@@ -2613,6 +2613,85 @@ class HelperArgumentTests(unittest.TestCase):
             (self.RUN + "run " * 500 + "K kind-b", "ask")], cpu=60)
 
 
+
+class RedirectPositionTests(unittest.TestCase):
+    """A redirect may stand anywhere in a command (Q529). bash 5.3.15 reaches
+    production in each row that denies, with a stand-in for the tool."""
+
+    P = "gke_acme_prod-us"
+
+    def check(self, want, *commands):
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        for command in commands:
+            command = re.sub(r"\bK ([^\s;)\"]+)",
+                             r"kubectl --context \1 delete ns x",
+                             command).replace("PROD", self.P)
+            with self.subTest(command=command):
+                self.assertEqual(run_hook(command, home=home)[0], want)
+
+    def test_a_redirect_hides_no_word_behind_it(self):
+        for redirect in (
+                ">log", "> log", ">>log", ">|log", "&>log", ">&2", "2>&1",
+                "2>/dev/null", "{fd}>log", "<in", "<>log", "<<<'a b'", ">&-",
+                "> >(cat)", "> $(echo log)", "2>/dev/null >log"):
+            self.check("deny",
+                       "kubectl %s --context PROD delete ns x" % redirect,
+                       "%s kubectl --context PROD delete ns x" % redirect)
+        self.check("deny", "kubectl <<F --context PROD delete ns x\na\nF",
+                   "kubectl <<- F --context PROD delete ns x\na\nF",
+                   "kubectl --context PROD >log delete ns x",
+                   "helm >log uninstall x --kube-context PROD",
+                   'bash >log -c "K PROD"', 'eval >log "K PROD"',
+                   "a;>log K PROD", "a\n>log K PROD", "{ >log K PROD; }",
+                   "if >log K PROD; then a; fi", "echo $(>log K PROD)",
+                   "cat <(>log K PROD)", ">log C=PROD K $C",
+                   # Here the guard splits only the lines bash reads.
+                   ">log K PROD\necho \"${x:-it's}\" \"$(echo \"it's\")\" "
+                   "$(cat <<'E'\nok\nE\n)}\"")
+
+    def test_the_number_of_a_redirect_is_no_word(self):
+        get = "--context kind-ci get pods"
+        self.check(None, "kubectl 2>/dev/null " + get, "kubectl 2>&1 " + get,
+                   "C=PROD; C=kind-ci 2>/dev/null; K $C")
+        self.check("deny", "C=kind-ci; C=PROD 2>/dev/null; K $C",
+                   "C=kind-ci; 2>&1 C=PROD; K $C",
+                   "f() { K ${1:-kind-ci}; }; f 2>/dev/null PROD",
+                   "f() { K ${2:-kind-ci}; }; f 2 >log PROD",
+                   "f() { K ${2:-kind-ci}; }; f 2 >2>log PROD",
+                   "f() { K ${2:-kind-ci}; }; f a>log PROD",
+                   "f() { K ${1:-kind-ci}; }; f <<- F PROD\na\nF",
+                   "f() { K ${2:-kind-ci}; }; f >log <(echo) PROD")
+
+    def test_a_process_substitution_is_an_argument(self):
+        two = "f() { K ${2:-kind-ci}; }; "
+        self.check("deny", two + "f <(echo) PROD", two + "f a PROD <(echo)",
+                   two + "f a<(echo) PROD",
+                   "f() { K ${3:-kind-ci}; }; f a<(echo) <(echo) PROD",
+                   two + "f <(f <(a) b; (c)) PROD",
+                   two + "f <(case x in (x) a;; y) b;; esac) PROD",
+                   "cat <(case x in x) K PROD;; esac) y",
+                   "cat <(a) <(K PROD)", "cat <(a; K PROD")
+        self.check(None, two + "f PROD <(echo)")
+        self.assertEqual(
+            [str(t) for t in guard.tokenize("f <(a) b > >(c) d")],
+            "f /dev/fd/63 b d <( a ) > >( c )".split())
+
+    def test_a_comparison_is_no_redirect(self):
+        def words(command):
+            return [str(t) for t in guard.tokenize(command)]
+        for command in ("[[ a < b ]]", "[[ a < b && ( c > d ) ]]",
+                        "[[ ! a < b ]]",
+                        "if ! [[ a < b ]] ; then c ; fi"):
+            self.assertEqual(words(command), command.split())
+        self.assertEqual(words("echo [[ >log b"), ["echo", "[[", "b", ">", "log"])
+        self.check("deny", "[[ a < b ]] && >log K PROD",
+                   "[[ a < b\n>log K PROD")
+
+    def test_a_file_named_like_a_tool_is_no_command(self):
+        self.check(None, "echo x >kubectl --context PROD delete ns x",
+                   "K kind-ci >PROD")
+
+
 class KubectlDecisionTests(unittest.TestCase):
     def test_prod_mutating_denied(self):
         decision, reason = run_hook("kubectl --context gke_acme_prod-us delete ns x")
