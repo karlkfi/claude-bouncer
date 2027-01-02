@@ -9,7 +9,11 @@ Neither gap was visible from inside the repo that had it -- both suites were
 green. They are asserted here so a future edit cannot quietly reintroduce
 either one.
 """
+import glob
+import io
+import json
 import os
+import runpy
 import sys
 import time
 import unittest
@@ -225,6 +229,7 @@ class StripCommentsTests(unittest.TestCase):
                     "echo ${x:-$(a)#b}#c; id",
                     # bash reads no comment anywhere in an extglob group.
                     "shopt -s extglob\necho @(a|$(true # ${\n)); id",
+                    "shopt -s extglob\necho @(a|$(true # )); id",
                     "shopt -s extglob\necho @(a|${x:-$(true # ${\n)}); id",
                     "shopt -s extglob\necho ${x:-a} @(a|$(true # ${\n)); id",
                     "shopt -s extglob\necho ${x:-$(echo @(a|$(true # ${\n)))}; id",
@@ -2000,6 +2005,66 @@ class CoprocTests(unittest.TestCase):
                     count, bp.separate_keywords(tokens).count('&'))
 
 
+class StricterReadingTests(unittest.TestCase):
+    """A guard judges the whole of a text it cut as well (Q520)."""
+
+    CUT = "m 1\nm 'a"
+
+    def read(self, part, whole, cmd=CUT, event="PreToolUse"):
+        calls = []
+
+        def main():
+            text = bp.readable_lines(json.load(sys.stdin)["command"])
+            calls.append(text)
+            verdict = whole if text == cmd else part
+            if verdict == "raise":
+                raise ValueError
+            if verdict:
+                print(json.dumps({"hookSpecificOutput": {
+                    "permissionDecision": verdict}}))
+        given = json.dumps({"hook_event_name": event, "command": cmd})
+        with mock.patch("sys.stdin", io.StringIO(given)), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            bp.stricter_reading(main)
+        found = out.getvalue()
+        return found and json.loads(found)["hookSpecificOutput"][
+            "permissionDecision"], calls
+
+    def test_the_stricter_verdict_is_printed_once(self):
+        for part, whole, want in (
+                ("", "deny", "deny"), ("", "ask", "ask"), ("ask", "deny", "deny"),
+                ("deny", "ask", "deny"), ("ask", "", "ask"), ("", "allow", ""),
+                ("ask", "allow", "ask"), ("", "", ""), ("ask", "raise", "ask")):
+            with self.subTest(part=part, whole=whole):
+                self.assertEqual((want, ["m 1", self.CUT]), self.read(part, whole))
+
+    def test_one_reading_is_enough(self):
+        self.assertEqual(("allow", ["m 1"]), self.read("", "allow", "m 1"))
+        self.assertEqual(("", ["m 1"]), self.read("", "deny", event="PostToolUse"))
+
+    def test_every_guard_starts_through_it(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        scripts = glob.glob(os.path.join(root, "plugins/*/scripts/bash-*-guard.py")) \
+            + [os.path.join(root, "plugins/branch-guard/hooks/branch-guard.py")]
+        self.assertEqual(5, len(scripts))
+        for script in scripts:
+            with self.subTest(script=os.path.basename(script)), \
+                    mock.patch.object(sys, "path", list(sys.path)), \
+                    mock.patch.dict(sys.modules, {"bouncer_parse": bp}), \
+                    mock.patch.object(bp, "stricter_reading") as start:
+                runpy.run_path(script, run_name="__main__")
+                self.assertEqual("main", start.call_args[0][0].__name__)
+
+    def test_the_next_call_cuts_again(self):
+        self.read("", "deny")
+        self.assertEqual("m 1", bp.readable_lines(self.CUT))
+
+    def test_input_that_is_not_text_says_nothing(self):
+        stdin = io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")
+        with mock.patch("sys.stdin", stdin):
+            self.assertIsNone(bp.stricter_reading(self.fail))
+
+
 class ReadableLinesTests(unittest.TestCase):
     """Which lines bash runs ahead of a quote that never closes (Q520). Each
     row was run in bash 5.3.15 with a stand-in for the numbered command."""
@@ -2026,6 +2091,32 @@ class ReadableLinesTests(unittest.TestCase):
                     self.assertEqual(
                         before, bp.readable_lines(
                             "%s\n%s%s" % (before, after, tail)))
+
+    def test_a_list_held_in_arithmetic_has_its_own_heredocs_and_comments(self):
+        odd = ("$(m <<E\nit's\nE\n)", "$(m # it's\n)", '"$(m <<E\n\"\nE\n)"',
+               "${x:-$(m <<E\nit's\nE\n)}", '"$((m "it\'s"))"',
+               '${x:-"${x:-"it\'s"}"}', "$((1 << $(m <<E\nit's\nE\n)))")
+        for held in ("(( %s ))", "n=$((1<<%s))", "a[1<<%s]=2", "((%s, 1 <(2)))",
+                     "for ((i=%s;i<1;i++)); do m; done", 'm "$((%s))"',
+                     "m ${a:$((%s))}", "n=$((2*(%s)))", "m $[1<<%s]",
+                     'm "$[%s]"'):
+            for text in odd:
+                cmd = held % text + "\nm <<E\nit's\nE\nm 2"
+                with self.subTest(cmd=cmd):
+                    self.assertIs(cmd, bp.readable_lines(cmd))
+                    self.assertEqual(["m", "2"], bp.readable_tokens(cmd)[-2:])
+        self.assertEqual("(( 1<<E ))\nE\nm", bp.strip_heredoc_bodies("(( 1<<E ))\nE\nm"))
+        for cmd in ("a[1<<2]=3\nm", "m $[1<<2]\nm", 'm "$[1<<2]"\nm',
+                    "a=([1<<2]=3)\nm", "a[1<<2]+=3\nm"):
+            self.assertEqual(cmd, bp.strip_heredoc_bodies(cmd))
+
+    def test_deep_arithmetic_is_read_in_time(self):
+        for opener in ("$((", '"$((', "(( $(m "):
+            start = time.process_time()
+            bp.strip_heredoc_bodies("m <<E\nE\nn=" + opener * 3000)
+            bp.strip_heredoc_bodies(
+                "m <<E\nE\nn=" + "$((" * 3000 + "1" + "))" * 3000)
+            self.assertLess(time.process_time() - start, 5, opener)
 
     def test_nothing_ran(self):
         for cmd in ('m 1\n', 'echo "\nm 1', "{ m 1\necho '", '\necho "',
@@ -2073,8 +2164,8 @@ class ReadableLinesTests(unittest.TestCase):
                 self.assertIs(cmd, bp.readable_lines(cmd))
 
     def test_a_search_out_of_time_reads_more_not_less(self):
-        bp.readable_lines.cache_clear()
-        self.addCleanup(bp.readable_lines.cache_clear)
+        bp._readable_lines.cache_clear()
+        self.addCleanup(bp._readable_lines.cache_clear)
         with mock.patch.object(bp, "_CUT_SECONDS", -1):
             self.assertEqual('m 1\n{\nm 2 "a"', bp.readable_lines(
                 'm 1\n{\nm 2 "a'))

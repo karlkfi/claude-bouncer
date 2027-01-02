@@ -103,7 +103,7 @@ from bouncer_parse import (                                    # noqa: E402
     ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, QuoteTrackingLexer,
     _consume_heredoc_body, _skip_balanced_parens, command_substitutions,
     is_assignment, newlines_to_semicolons, note_discarded_writes,
-    note_open_quote, readable_lines, readable_tokens,
+    note_open_quote, readable_lines, readable_tokens, stricter_reading,
     separate_keywords, split_assignment, strip_comments, split_operator_runs, strip_heredoc_bodies,
 )
 from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
@@ -1331,7 +1331,7 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        stricter_reading(main)
     except Exception:  # noqa: BLE001 — fail-open on any infrastructure error
         if os.environ.get('FOREGROUND_GUARD_DEBUG') == '1':
             raise

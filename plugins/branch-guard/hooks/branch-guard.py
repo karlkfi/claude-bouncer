@@ -133,7 +133,7 @@ from bouncer_parse import (                                   # noqa: E402
     ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
     _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks, _subscript_end,
     command_substitutions, is_assignment, is_operator, lex, note_discarded_writes,
-    note_open_quote, process_substitutions, readable_lines, separate_keywords, split_assignment, split_operator_runs, strip_comments,
+    note_open_quote, process_substitutions, readable_lines, separate_keywords, split_assignment, split_operator_runs, stricter_reading, strip_comments,
     strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_grants import load_grants, record_grants         # noqa: E402
@@ -4621,4 +4621,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    stricter_reading(main)

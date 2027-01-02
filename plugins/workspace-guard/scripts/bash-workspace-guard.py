@@ -17,7 +17,7 @@ from bouncer_parse import (                                    # noqa: E402
     _DATA_PARENS, _OPERATORS, _WORD_PARENS, is_assignment, is_operator, is_reserved_word, split_assignment,
     _consume_heredoc_body, _scan_backticks, _scan_dollar_paren,
     _skip_balanced_parens, command_substitutions, glue_dollar_paren,
-    note_discarded_writes, note_open_quote, process_substitutions, readable_lines, separate_keywords, split_operator_runs, strip_comments,
+    note_discarded_writes, note_open_quote, process_substitutions, readable_lines, separate_keywords, split_operator_runs, stricter_reading, strip_comments,
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords, word_states,
 )
 from bouncer_grants import load_grants, record_grants  # noqa: E402
@@ -9496,4 +9496,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    stricter_reading(main)

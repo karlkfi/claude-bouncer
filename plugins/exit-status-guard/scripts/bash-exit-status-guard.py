@@ -46,11 +46,11 @@ from bouncer_parse import (                                    # noqa: E402
     MAX_SUBST_DEPTH, PIPE_OPS, PUNCT_CHARS, QuoteTrackingLexer, REDIR,
     SEPARATORS, SH_KEYWORDS, _OPERATORS, is_assignment, is_operator,
     is_reserved_word, split_assignment,
-    _consume_heredoc_body, _scan_backticks, _scan_dollar_paren, _skip_quoted,
+    _arith_end, _consume_heredoc_body, _scan_backticks, _skip_quoted,
     command_substitutions, glue_dollar_paren,
     process_substitutions, separate_keywords,
     note_discarded_writes, note_open_quote, readable_lines,
-    split_operator_runs, strip_comments,
+    split_operator_runs, stricter_reading, strip_comments,
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_stdin import shell_stdin_as_c  # noqa: E402
@@ -161,7 +161,7 @@ def mask_arithmetic(text):
     `$((` spelling is masked -- `$( (…) )` is a substitution around a subshell,
     and a gate piped inside one is still a lost status.
 
-    The close is found by `_scan_dollar_paren`, which tracks quotes and nested
+    The close is found by `_arith_end`, which tracks quotes and nested
     substitutions. Counted flat, the `"("` in `$(( $(echo "(") ))` left a paren
     open and the mask ran to end-of-string, hiding every command after it (Q339).
     """
@@ -190,10 +190,11 @@ def mask_arithmetic(text):
             out.append(c)
             i += 1
             continue
-        if text.startswith('$((', i):
+        end = _arith_end(text, i + 1, in_double) \
+            if text.startswith('$((', i) else -1
+        if end > 0:
             out.append(ARITHMETIC_WORD)
-            body, end = _scan_dollar_paren(text, i + 2)
-            i = n if body is None else end
+            i = end
             continue
         if in_double and text.startswith('$(', i):
             # Its quotes are its own, so a `$((` in single quotes there is
@@ -1926,4 +1927,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    stricter_reading(main)

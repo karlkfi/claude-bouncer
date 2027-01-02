@@ -7931,6 +7931,17 @@ class MissingSeparatorTests(unittest.TestCase):
                       run_hook(
             "kubectl delete ns x --context %s\necho \"" % self.P)[1])
 
+    def test_a_heredoc_or_comment_held_in_arithmetic(self):
+        # bash runs `@` in each.
+        self.check([(row.replace("@", "K PROD"), "deny") for row in (
+            "@; (( n = $(wc -l <<F\nit's\nF\n) ))",
+            "(( n = $(wc -l <<F\nit's\nF\n) )); @",
+            "(( n = $(wc -l <<F\nit's\nF\n) ))\n@",
+            "@; n=$(( $(wc -l <<F\nit's\nF\n) ))",
+            "@; for ((i=$(wc -l <<F\nit's\nF\n);i<1;i++)); do :; done",
+            "@; (( n = $(ls # it's\n) ))",
+            "@; n=$((2*($(ls # it's\n))))")])
+
     def test_a_target_set_at_the_end_of_the_body(self):
         for head in ("for i do", "while [[ -n $Q ]] do"):
             self.check([("C=kind-ci; %s K $C; C=PROD; done" % head, "deny"),
