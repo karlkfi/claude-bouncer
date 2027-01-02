@@ -1135,8 +1135,7 @@ def forked_segments(segs):
              if seg.tokens and seg.post_ops[:2] == ('(', ')')}
     named |= {b for seg in segs for a, b in zip(seg.tokens, seg.tokens[1:])
               if a == 'function'}
-    if any(t in named for i in forked
-           for t in strip_sh_keywords(segs[i].tokens)[:1]):
+    if any(t in named for i in forked for t in head_words(segs[i])[:1]):
         return segs
     return [segs[i] for i in sorted(forked)]
 
