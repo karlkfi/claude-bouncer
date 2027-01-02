@@ -2586,8 +2586,8 @@ class HelperArgumentTests(unittest.TestCase):
             (f + "w() { $(echo f); }; w; K $C", "ask"),
             (f + "run ls; K $C", None),
             (f + "for g in ls; do $g; done; K $C", None),
-            ("f() { set -- x; }; set -- kind-b; $(echo f); K ${1:-kind-ci}",
-             None),
+            ("f() { set -- x; }; set -- kind-b; for g in h f; do $g; done; "
+             "K ${1:-kind-ci}", None),
             (f + "G=ls; $G; K $C", None),
             (f + '"$HOME/bin/x"; K $C', None),
             (f + "B=$(pwd)/x; $B; K $C", None)])
@@ -6824,6 +6824,114 @@ class SpecialCaseTests(unittest.TestCase):
                     "C=kind-ci; %s; %s" % (mid, k), home=home)[0])
         self.assertIsNone(run_hook(
             "C=kind-ci bash -c '%s'" % k, home=home)[0])
+
+    def test_text_the_guard_cannot_read_may_set_any_name(self):
+        # With X='C=gke_acme_prod-us' and f holding the same, bash 5.3.15
+        # reaches production after each of the first rows (Q459, Q532). $E is
+        # `eval` and $R is `read`.
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        k = "kubectl --context %s delete ns x"
+        h = 'h() { [ "$1" = x ] && shift; c="$*"; eval "$c"; }; h x '
+        for mid in ('eval "$X"', "eval $X", 'eval "a; $X"', 'eval "a $X"',
+                    "eval 'eval \"$X\"'", "eval '. f'", 'eval "$(cat f)"',
+                    "eval `cat f`", 'Y=$(cat f); eval "$Y"',
+                    'command eval "$X"', '$E "$X"', 'command $E "$X"',
+                    'builtin "$E" "$X"', "$R C <<< gke_acme_prod-us",
+                    'g() { eval "$1"; }; g "$X"', 'if a; then eval "$X"; fi',
+                    "export $(cat f)", 'export "$X"', "declare $(cat f)",
+                    "export A=b $(cat f)", 'g() { export $1; }; g "$X"',
+                    'g() { "$@"; }; g eval "$X"', 'set -- "$X"; eval "$1"',
+                    'g() { eval "$X"; }; $(echo g)',
+                    'g() { shift $N; eval "$1"; }; g a "$X"',
+                    'for g in $(cat f); do export "$g"; done',
+                    "for g in $(cat f); do $g; done", "\"$E\"'' \"$X\"",
+                    'g() { eval "$X"; }; for i in a g; do $i; done',
+                    'set -- $(cat f); "$5"', h + '"$X"',
+                    'for g in a; do read g; $g; done'):
+            for ref in ("$C", "${C:-kind-ci}"):
+                with self.subTest(mid=mid, ref=ref):
+                    self.assertEqual(run_hook(
+                        "C=kind-ci; %s; %s" % (mid, k % ref), home=home)[0],
+                        "ask")
+        for cmd, want in (
+                # The text may leave the name alone.
+                ('C=gke_acme_prod-us; eval "$X"; ' + k % "$C", "deny"),
+                # It may define `f`, where an `export` defines nothing.
+                ('eval "$X"; C=kind-ci; f; ' + k % "$C", "ask"),
+                ("g() { . f; }; g; C=kind-ci; f; " + k % "$C", "ask"),
+                ("g() { . f; }; $(echo g); C=kind-ci; f; " + k % "$C", "ask"),
+                ("g() { . f; }; C=kind-ci; f; " + k % "$C", "ask"),
+                ('eval ". f"; C=kind-ci; f; ' + k % "$C", "ask"),
+                ('g() { . f; }; trap g DEBUG; C=kind-ci; ' + k % "$C", "ask"),
+                ('g() { eval "$X"; }; trap g DEBUG; C=kind-ci; ' + k % "$C",
+                 "ask"),
+                ('g() { eval "$X"; }; g; C=kind-ci; f; ' + k % "$C", "ask"),
+                ("export $(cat f); C=kind-ci; f; " + k % "$C", None),
+                (". f | cat; C=kind-ci; f; " + k % "$C", None),
+                ('eval "$X"; C=kind-ci; ' + k % "$C", None),
+                ('eval "$X"; ' + k % "kind-ci", None)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd, home=home)[0], want)
+        # What had a value before keeps it beside an unknown one.
+        prod = "C=gke_acme_prod-us; "
+        for mid in ('eval "$(ssh-agent)"', 'eval <f "$X"', "eval '. f'",
+                    "eval 'export $(cat f)'", "eval 'export $(cat f)' <f",
+                    'g() { eval "$X"; }; C=kind-b g'):
+            for ref in ("$C", "${C:-kind-ci}"):
+                with self.subTest(mid=mid, ref=ref):
+                    self.assertEqual(run_hook(
+                        prod + mid + "; " + k % ref, home=home)[0], "deny")
+        # So `${C:-x}` is not read as `x` alone, however the text got at C.
+        for mid in ("eval 'declare -n r=C; r=gke_acme_prod-us' <f",
+                    "g() { declare -n r=C; r=gke_acme_prod-us; }; eval g",
+                    "g() { trap '. f' DEBUG; a; }; eval g"):
+            for ref in ("$C", "${C:-kind-ci}", "${C-kind-ci}"):
+                with self.subTest(mid=mid, ref=ref):
+                    self.assertEqual(run_hook(
+                        "C=kind-ci; %s; %s" % (mid, k % ref), home=home)[0],
+                        "ask")
+        self.assertIsNone(run_hook(
+            "C=kind-ci; g() { for i in a b; do eval 'export $(cat f)'; done; "
+            "}; " + k % "$C", home=home)[0])
+        # A helper that sources a file, called out of the guard's sight.
+        for mid in ("for i in a g; do $i; done", "trap g DEBUG; a"):
+            for helpers in ("l() { . f; }; g() { l; }; ",
+                            "g() { l; }; l() { . f; }; ",
+                            'r() { "$@"; }; l() { . f; }; g() { r l; }; '):
+                with self.subTest(mid=mid, helpers=helpers):
+                    self.assertEqual(run_hook(
+                        helpers + "C=kind-ci; %s; %s" % (mid, k % "$C"),
+                        home=home)[0], "ask")
+        for mid in ('l() { eval "$X"; }; g() { l; }; for i in a g; do $i; done',
+                    "eval 'false && C=kind-b' <f", "$(cat f)",
+                    "$(cat f /x)", 'B="$(b c) /x"; $B', 'a >"$L"; $Y', '>"$L" $Y', 'a >"$(b)"; $Y', "a > b; $Y",
+                    'a >"$(b $(c))$(d)"; $Y',
+                    "case a in a) b;; c) $Y;; esac",
+                    "case a in a) b;; esac; $Y"):
+            with self.subTest(mid=mid):
+                self.assertEqual(run_hook(
+                    "C=kind-ci; %s; %s" % (mid, k % "$C"), home=home)[0],
+                    "ask")
+        # Text the guard can read, text run apart, and text that is no command.
+        for mid in ("eval 'echo $X'", "eval 'a'\"b\"", 'Y=a; eval "$Y"',
+                    'Y=; eval "$Y"', 'eval "echo $? $$"', '(eval "$X")',
+                    'eval "$X" | cat', '"$D/x.sh"', "sudo $X", 'echo "$X"',
+                    "B=$(pwd)/x; $B", '"$(b "$0")/x.sh"', "$(b $(c d))/x",
+                    "`b c`/x", 'B="$(b c)/x"; $B', 'export P="$X"', "export -p", "export A",
+                    'for g in a b; do $g; eval "$g"; done',
+                    'g() { "$@"; }; g a', 'g() { eval "$1"; }; g a',
+                    'g() { local c="a $1"; eval "$c"; }; g b',
+                    'g() { for x; do eval "$x"; done; }; g a',
+                    'g() { shift; c="$*"; eval "$c"; }; g a b',
+                    'set -- a; eval "$1"', 'D=a; command $D', h + "a b",
+                    'h() { [ "$1" = x ] && shift; c="$1"; $c; }; h x a',
+                    "D=a; ${D:-$X}", 'a >"$L"', '>"$L" a', 'a 2>"$E" >>"$L"',
+                    '{ a; } >"$L"', 'a <<<"$X"', 'a >"$(b)"', 'a <<<"$(b)"',
+                    'a >"$(b $(c) >"$(d)").log"',
+                    "case a in a) b;; $X) c;; esac"):
+            with self.subTest(mid=mid):
+                self.assertIsNone(run_hook(
+                    "C=kind-ci; %s; %s" % (mid, k % "$C"), home=home)[0])
 
     def test_a_command_after_source_may_be_a_function_that_sets_any_name(self):
         # With x.sh defining `f`, `echo` and `kubectl` to set C, bash 5.3.15
