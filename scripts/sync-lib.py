@@ -22,7 +22,8 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODULES = ('bouncer_parse.py', 'bouncer_grants.py', 'bouncer_wrappers.py',
-           'bouncer_stdin.py', 'bouncer_session.py', 'bouncer_friction.py')
+           'bouncer_stdin.py', 'bouncer_session.py', 'bouncer_friction.py',
+           'bouncer_crash.py')
 PLUGINS = os.path.join(ROOT, 'plugins')
 
 BANNER = (

@@ -52,10 +52,10 @@ Decision semantics (per simple command; worst verdict wins across a chain):
     edits), and the namespace switches (`kubens`, `oc project`) whose clobber
     blast radius stays inside an already-guarded cluster.
 
-Fail modes: fail OPEN on infrastructure errors (unparseable input, missing
-config, unexpected exceptions — the hook stays silent and never breaks the
-session), fail CLOSED on the security decision (unknown target + mutating
-verb prompts). When unsure whether a verb mutates, it is treated as mutating:
+Fail modes: fail OPEN on infrastructure errors (unparseable input, missing or
+damaged config — the hook never breaks the session), fail CLOSED on the
+security decision (unknown target + mutating verb prompts; an exception while
+judging a command that names a covered tool denies). When unsure whether a verb mutates, it is treated as mutating:
 false negatives (an unrecognized destructive form) are the failure mode to
 fear; a false positive costs one keystroke.
 
@@ -90,6 +90,7 @@ from bouncer_parse import (                                    # noqa: E402
     newlines_to_semicolons, separate_keywords, split_assignment, strip_comments,
     strip_heredoc_bodies, strip_sh_keywords,
 )
+from bouncer_crash import leading_override, unread_reason  # noqa: E402
 from bouncer_grants import grants_path, load_grants, record_grants  # noqa: E402
 from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
 from bouncer_wrappers import (                                 # noqa: E402
@@ -5408,7 +5409,8 @@ def judge(command, ctx):
     except Exception as error:  # noqa: BLE001 — what the text earned stands
         # Left to run on, the hook times out and the command goes through.
         late = isinstance(error, OutOfTime)
-        if not late and os.environ.get('PROD_GUARD_DEBUG') == '1':
+        if not late and (os.environ.get('PROD_GUARD_DEBUG') == '1'
+                         or named_tool(command)):
             raise
         return findings + [(
             ASK, 'prod-guard: could not work out the `${NAME:-default}` values '
@@ -5418,6 +5420,54 @@ def judge(command, ctx):
         _operators, _deadline = False, None
     return (more + findings, override and also,
             session_reason if reason is not None else None)
+
+
+# A backslash and what it takes: an octal, hex or Unicode number, `\cX`, or the
+# one character after it. Inside double quotes the backslash is doubled.
+_ESCAPE = re.compile(
+    r'\\+(?:[0-7]{1,4}|x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}'
+    r'|c.|.)', re.S)
+
+
+def named_tool(command):
+    """The first covered tool the text of `command` names, or None. Read
+    without the lexer, for when judging it failed. An escape is read twice: as
+    nothing, for `k\\ubectl`, and as the end of a word, for the `\\n` in
+    `$'cd x\\nkubectl …'`. An `S` may come right before, for `env -Skubectl`."""
+    texts = (re.sub(r'\\\n|["\'\\]', '', command),
+             _ESCAPE.sub(' ', command))
+    m = re.search(r'(?:(?<![\w-])|(?<=S))(?:%s)(?![\w-])' % '|'.join(
+        sorted(map(re.escape, COVERED_TOOLS), key=len, reverse=True)),
+        '\n'.join(texts))
+    return m and m[0]
+
+
+def judging_failed(command, mode, error):
+    """The verdict on a command that names a covered tool and could not be
+    judged: a deny, or a prompt where the command opens with the override."""
+    tool = named_tool(command)
+    if tool is None:
+        return
+    answered = mode != 'bypassPermissions'
+    asked = answered and leading_override(
+        command, 'PROD_GUARD_OVERRIDE', 'PROD_GUARD_SESSION_OVERRIDE')
+    reason = unread_reason(
+        'prod-guard', 'which names `%s`, so it cannot tell whether it changes '
+        'production' % tool, error,
+        'PROD_GUARD_OVERRIDE' if answered else None, asked)
+    if not asked:
+        try:
+            reason = note_discarded_writes(reason, command)
+        except Exception:  # noqa: BLE001 — the deny matters more than the note
+            pass
+    emit('ask' if asked else 'deny', reason)
+
+
+def emit(decision, reason):
+    print(json.dumps({'hookSpecificOutput': {
+        'hookEventName': 'PreToolUse',
+        'permissionDecision': decision,
+        'permissionDecisionReason': reason}}))
 
 
 def main():
@@ -5449,6 +5499,16 @@ def main():
         record_session_grants(data.get('session_id'), targets, session_reason)
         return
 
+    try:
+        decide(data, command, ctx)
+    except Exception as error:  # noqa: BLE001 — a silent hook lets it run
+        if os.environ.get('PROD_GUARD_DEBUG') == '1':
+            raise
+        judging_failed(command, data.get('permission_mode'), error)
+
+
+def decide(data, command, ctx):
+    """Judge `command` and emit the verdict it earns, if any."""
     findings, override, session_reason = judge(command, ctx)
     if not findings:
         return  # nothing to object to: defer to normal permissions
@@ -5506,10 +5566,7 @@ def main():
         decision = 'deny'
     if decision == 'deny':
         reason = note_discarded_writes(reason, command)
-    print(json.dumps({'hookSpecificOutput': {
-        'hookEventName': 'PreToolUse',
-        'permissionDecision': decision,
-        'permissionDecisionReason': reason}}))
+    emit(decision, reason)
 
 
 if __name__ == '__main__':

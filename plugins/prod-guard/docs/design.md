@@ -242,8 +242,24 @@ The skip is deliberately narrow, because it is the one lever that could hide a r
 ### Why defer, not allow, for everything else
 
 Same reasoning as the siblings: unparseable commands, uncovered tools, and read-only verbs hand control back to the normal permission flow — the user is no worse off than without the hook.
-Fail-open applies to *infrastructure* failures only (bad JSON, missing config file, an exception in the hook): a hook bug must never break the session.
+Fail-open applies to *infrastructure* failures only: hook input that is not JSON, a config file that is missing or damaged, a hook that cannot start.
 The *security* decision is where the guard fails closed.
+
+### Why a failure while judging is a deny
+
+Claude Code runs a command its hooks say nothing about, so an error in the guard used to be an approval.
+One stray `( )` was enough to let a production delete through (Q541).
+
+- **Deny, not ask.** The agent can fix this by splitting or simplifying the command, and a person at a prompt knows no more about the failure than the agent does.
+  The override still gives that person the last word.
+- **Only when the text names a covered tool.** The search needs no parsing, and it is what keeps a bug here from stopping `ls`.
+  A tool name built at run time is missed, and stays silent as before.
+  Of 341,237 past commands, one made the guard fail, and it named no covered tool.
+- **The override counts only at the start of the text.** What failed may be the lexer, so it cannot say whether a later `PROD_GUARD_OVERRIDE=` is an assignment or a word in a commit message.
+  A wrong match would give a prompt and never an allow.
+- **A damaged config file is not a failure to judge.** No rewrite of the command would help, so what is wrong in the file is skipped and the rest is read.
+- **Running out of time in the second reading still asks.** The first reading has no time limit of its own.
+  One that outlasts the hook's 60 seconds ends with no verdict.
 
 ### Why `gh` and `ssh` get denylist-only treatment
 

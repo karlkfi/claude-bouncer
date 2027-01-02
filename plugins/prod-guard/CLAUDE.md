@@ -54,8 +54,8 @@ Before introducing a new pattern or abstraction, check whether the existing mode
   Never "fix" a spurious prompt by widening a default; add the specific read-only verb with a test.
 - On parsing uncertainty the split must err toward *more* segments to inspect, never fewer.
   False negatives (a missed destructive form) are the failure mode to fear; a false positive costs one prompt.
-- Fail OPEN on infrastructure errors (bad JSON, unreadable config, unexpected exception → silent defer).
-  Fail CLOSED on the security decision (unknown target + mutating verb → ask).
+- Fail OPEN on infrastructure errors (bad JSON, unreadable or damaged config → silent defer).
+  Fail CLOSED on the security decision (unknown target + mutating verb → ask; an exception while judging a command that names a covered tool → deny).
   Do not mix these up: they point in opposite directions on purpose.
 - The hook never emits `allow` — only `deny`, `ask`, or silence — so it composes with the sibling guards instead of overriding them.
 - No network calls, no invoking the guarded tools, no cluster access.
