@@ -2188,6 +2188,10 @@ class HeredocInSubstitutionTests(unittest.TestCase):
         for i in range(14):
             command = 'echo "$(cat <<F%d\na\nF%d\n%s)"' % (i, i, command)
         self.assertEqual(run_hook(command, cpu=10)[0], "deny")
+        command = self.K
+        for i in range(8):
+            command = 'echo "$(cat <<F%d\n$(%s)\nF%d\n)"' % (i, command, i)
+        self.assertEqual(run_hook(command, cpu=10)[0], "deny")
 
     def test_text_that_reads_two_ways_keeps_its_deny(self):
         # With its heredoc text left in, this holds a second substitution.
