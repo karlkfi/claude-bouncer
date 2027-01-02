@@ -88,6 +88,21 @@ class GrantStoreTests(unittest.TestCase):
             f.write('{not json')
         self.assertEqual(set(), grants.load_grants('alpha', 's1'))
 
+    def test_a_wrong_shaped_grants_value_reads_empty_and_records(self):
+        """Valid JSON whose grants value is not a list is still a broken
+        store: load must read empty rather than raise, and record must
+        replace it rather than raise."""
+        for bad in (5, None, 'x', {'target': 'x'}):
+            path = grants.grants_path('alpha', 's1')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                json.dump({'grants': bad}, f)
+            self.assertEqual(set(), grants.load_grants('alpha', 's1'),
+                             repr(bad))
+            grants.record_grants('alpha', 's1', {'x'}, 'why')
+            self.assertEqual({'x'}, grants.load_grants('alpha', 's1'),
+                             repr(bad))
+
     def test_recording_nothing_creates_no_file(self):
         grants.record_grants('alpha', 's1', set(), 'why')
         self.assertFalse(os.path.exists(grants.grants_path('alpha', 's1')))
