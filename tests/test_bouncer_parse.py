@@ -1855,6 +1855,12 @@ class MissingSeparatorTests(unittest.TestCase):
         "echo $(case a in b) for i | do x; done;; esac); for i | do x; done",
         "case a in (b) for i | do x; done;; c) for i | do x; done;; esac",
         "if [[ a ]] | then b; fi; (case a in b) c;; esac); for i | do x; done",
+        "case a in b);; [[) for i | do x; done;; esac",
+        "case a in b) c;; for|[[) for i | do x; done;; esac",
+        "case a in b) c;& (@(a|[[))) for i | do x; done;; esac",
+        "case in in $(case case in b) c;; esac)) for i | do x; done;; esac",
+        "case a in b) c\n;;\n\nesac; for i | do x; done",
+        "case a in b) case c in d) e;; esac;; [[) for i | do x; done;; esac",
     )
     NONE = (
         "for i in a b do; do x; done", "for do in a; do x; done",
@@ -1866,6 +1872,7 @@ class MissingSeparatorTests(unittest.TestCase):
         "'[[' a ]] then x", "[[ a ']]' then x ]]", "[[ a ]] 'then' x",
         "[[ $x == do ]]", "[[ a ]] && then", "echo '[[ a ]] then' \"for i do\"",
         "case for in do) x;; esac", "case a in ]]) x;; esac", "[[ a then x",
+        "case a in b) c;; for) do x;; esac", "case a in b) c;; [[) ]] then x",
         "cat > for i do", "time x -p for i do", "-p for i do",
         # The `)` ends part of a word, so what follows is an operand.
         "cat <(a) for i do x", "tee >(a) [[ a ]] then x",
