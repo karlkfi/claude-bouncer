@@ -2194,8 +2194,9 @@ class HeredocInSubstitutionTests(unittest.TestCase):
         self.assertEqual(run_hook(command, cpu=10)[0], "deny")
 
     def test_text_that_reads_two_ways_keeps_its_deny(self):
-        # With its heredoc text left in, this holds a second substitution.
-        self.check("deny", "` )\nF\n<<'F'`<(\n$(c)@")
+        # With heredoc text left in, each holds other substitutions.
+        self.check("deny", "` )\nF\n<<'F'`<(\n$(c)@",
+                   "`<<F``\n\\`@`<<F`")
 
     def test_lines_ahead_of_one_bash_cannot_parse_are_judged(self):
         # bash parses a backtick body a line at a time, as it runs it.
