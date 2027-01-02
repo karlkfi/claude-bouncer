@@ -2029,6 +2029,9 @@ _operators, _deadline = False, None
 # Whether a substitution is read with its heredocs' text taken out, and that
 # text on its own. `judge` sets it.
 _stripped = False
+# Whether an unquoted value is split inside its substitutions too, and whether
+# one was kept whole that this would split. `evaluate_whole` sets both.
+_cut_inside, _kept_whole = False, False
 # A reference: its span, its name, and for `${NAME:-x}` the operator and the
 # span of `x`. `nested` says a command substitution holds it.
 Ref = collections.namedtuple('Ref', 'start end name op at stop nested')
@@ -2413,14 +2416,16 @@ def split_fields(pieces, ifs=None):
     empty string, which keeps its field. None where nothing delimits (Q423,
     Q424). The text of a substitution the guard did not run is not what bash
     splits, so it stays whole (Q522)."""
+    global _kept_whole
     if ifs is None:
         ifs = DEFAULT_IFS
     chars = []
     for text, expanded in pieces:
         spans = []
-        if expanded and ('$(' in text or '`' in text or '${' in text):
+        if expanded and not _cut_inside and ('$(' in text or '`' in text or '${' in text):
             command_substitutions(text, quotes=False, spans=spans)
         whole = {k for start, end in spans for k in range(start, end)}
+        _kept_whole = _kept_whole or any(text[k] in ifs for k in whole)
         chars += [(c, expanded and k not in whole)
                   for k, c in enumerate(text)] if text or expanded \
             else [(None, False)]
@@ -5682,6 +5687,26 @@ def both(one, two):
             one[2] if two[2] is not None else None)
 
 
+def evaluate_whole(command, ctx, started):
+    """`evaluate_command_string`, and what it denies where the text of a
+    substitution is split as if it were the output. `$(echo --context prod)`
+    may print the words it holds (Q522)."""
+    global _cut_inside, _kept_whole, _deadline
+    _kept_whole = False
+    result = evaluate_command_string(command, dict(ctx))
+    if not _kept_whole or result[2] is None and any(
+            sev == DENY for sev, _r, _t in result[0]):
+        return result
+    limit = _deadline
+    _cut_inside, _deadline = True, started + _READ_SECONDS
+    try:
+        found, also, reason = evaluate_command_string(command, dict(ctx))
+    finally:
+        _cut_inside, _deadline = False, limit
+    denies = [f for f in found if f[0] == DENY]
+    return both(result, (denies, also, reason)) if denies else result
+
+
 def judge_reading(command, ctx, started):
     """`evaluate_command_string` for the whole command. One that holds a
     `${NAME:-x}` is judged twice: with each left as text, so a word in the
@@ -5691,14 +5716,14 @@ def judge_reading(command, ctx, started):
     earned (Q507)."""
     global _operators, _deadline
     twice = _SECOND_LOOK_RE.search(command) is not None
-    result = evaluate_command_string(command, dict(ctx, twice=twice))
+    result = evaluate_whole(command, dict(ctx, twice=twice), started)
     findings, override, session_reason = result
     if not twice or session_reason is None and any(
             sev == DENY for sev, _r, _t in findings):
         return result
     _operators, _deadline = True, started + _READ_SECONDS
     try:
-        more, also, reason = evaluate_command_string(command, dict(ctx))
+        more, also, reason = evaluate_whole(command, ctx, started)
     except Exception as error:  # noqa: BLE001 — what the text earned stands
         # Left to run on, the hook times out and the command goes through.
         late = isinstance(error, OutOfTime)

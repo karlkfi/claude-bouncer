@@ -3133,6 +3133,28 @@ class IfsSplitTests(unittest.TestCase):
                     "C=%s; kubectl --context $C get pods" % value,
                     home=home)[0])
 
+    def test_a_deny_from_the_words_of_a_substitution_stays(self):
+        # It may print the words it holds, as bash 5.3.15 does in each.
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        flag = "$(echo --context gke_acme_prod-us)"
+        use = "; kubectl --context kind-b %s delete ns x"
+        for command, want in (
+                ("C=%s%s" % (flag, use % "$C"), "deny"),
+                ("C=%s%s" % (flag, use % "${C:-a}"), "deny"),
+                ('C="a %s"; kubectl --context $C delete ns x' % flag, "deny"),
+                ("C=%s; PROD_GUARD_OVERRIDE=x%s" % (flag, use[1:] % "$C"),
+                 "ask")):
+            with self.subTest(command=command):
+                self.assertEqual(run_hook(command, home=home)[0], want)
+
+    def test_the_reading_with_a_substitution_split_ends_in_time(self):
+        command = "C=$(a b); kubectl --context $C get pods"
+        ctx = {"command": command, "cwd": "/"}
+        with unittest.mock.patch.object(guard, "_READ_SECONDS", -1), \
+                self.assertRaises(guard.OutOfTime):
+            guard.judge(command, ctx)
+        self.assertEqual((guard._cut_inside, guard._deadline), (False, None))
+
     def test_split_fields_matches_bash(self):
         for pieces, ifs, want in (
                 ([("a,b", True)], ",", ["a", "b"]),
