@@ -1090,33 +1090,54 @@ def forked_segments(segs):
     """The segments that a `&` backgrounds, in order.
 
     A `&` covers the `&&`/`||` list it ends, inside the group it stands in.
-    ``lists`` holds where the list being read starts, one per open group.
+    ``lists`` holds where the list being read starts and whether a `(` opened
+    it, one per open group: the `)` after a `case` pattern closes nothing.
+    A function's body runs where it is called, so where a `&` covers a call to
+    one defined here, every segment counts.
     """
-    lists, forked = [0] * (1 + segs[0].depth), set()
+    lists, forked = [(0, True)] * (1 + segs[0].depth), set()
 
-    def leave():
-        if len(lists) > 1:
+    def leave(paren):
+        if len(lists) > 1 and lists[-1][1] == paren:
             lists.pop()
 
+    def restart(i):
+        lists[-1] = (i, lists[-1][1])
+
     for i, seg in enumerate(segs):
-        for t in seg.tokens:
+        words = list(seg.tokens)
+        for k, t in enumerate(words):
             if t in COMPOUND_OPENERS:
-                lists.append(i)
+                if words[k + 2:k + 4] == ['in', 'esac']:
+                    break                         # a `case` with no branches
+                lists.append((i, False))
             elif t in COMPOUND_CLOSERS:
-                leave()
+                leave(False)
             elif t in ('then', 'do', 'else', 'elif'):
-                lists[-1] = i
-            elif t not in SH_KEYWORDS:
+                restart(i)
+            elif t not in SH_KEYWORDS and not (
+                    t in ('-p', '--') and not strip_sh_keywords(words[:k + 1])):
                 break
+        before = ''
         for op in seg.post_ops:
             if op == '(':
-                lists.append(i + 1)
+                lists.append((i + 1, True))
             elif op == ')':
-                leave()
+                leave(True)
+            elif op == '\n' and (before in PIPE_OPS or before in ('&&', '||')):
+                continue                          # the list goes on
             elif op in END_OPS:
                 if op == '&':
-                    forked.update(range(lists[-1], i + 1))
-                lists[-1] = i + 1
+                    forked.update(range(lists[-1][0], i + 1))
+                restart(i + 1)
+            before = op
+    named = {seg.tokens[-1] for seg in segs
+             if seg.tokens and seg.post_ops[:2] == ('(', ')')}
+    named |= {b for seg in segs for a, b in zip(seg.tokens, seg.tokens[1:])
+              if a == 'function'}
+    if any(t in named for i in forked
+           for t in strip_sh_keywords(segs[i].tokens)[:1]):
+        return segs
     return [segs[i] for i in sorted(forked)]
 
 
@@ -1171,7 +1192,12 @@ def lost_background_status(segs, background, reg):
         gate = first_gate(forked_segments(segs), reg)
         if gate:
             return gate
-    if not background or carries_status(chain, reg):
+    if not background:
+        return ''
+    # A closer says nothing of its group's status. Behind a `&` that is 0.
+    unread = trailing_amp and any(
+        COMPOUND_CLOSERS.issuperset(seg.tokens) for seg in chain[::2])
+    if carries_status(chain, reg) and not unread:
         return ''
     return first_gate(segs, reg)
 
