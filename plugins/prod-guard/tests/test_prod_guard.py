@@ -2183,6 +2183,110 @@ class FunctionBodyTests(unittest.TestCase):
         self.check([(words + "; f kind-ci" * 1000, "ask")])
 
 
+class HeredocInSubstitutionTests(unittest.TestCase):
+    """A command beside a quoted heredoc in one substitution (Q526). bash
+    5.3.15 runs the delete in each text that denies here."""
+
+    K = "kubectl --context gke_acme_prod-us delete ns x"
+    MESSAGE = "git commit -m \"$(cat <<'F'\n%s\nF\n)\""
+
+    def check(self, want, *commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    run_hook(command.replace("@", self.K))[0], want)
+
+    def test_a_command_beside_a_message_is_judged(self):
+        message = self.MESSAGE % "a"
+        self.check(
+            "deny", "A=$(@ && %s)" % message, "A=$(%s && @)" % message,
+            "A=$(B=$(@ && %s))" % message,
+            'A=$(@; echo "`cat <<F\na\nF\n`")',
+            'echo "$(@; echo "${ cat <<F\na\nF\n}")"',
+            "echo $({ cat <<F\na\nF\ntrue # ${\n}; @)",
+            "echo $(echo ${A:-${ cat <<F\na\nF\ntrue # ${\n}}; @)")
+
+    def test_the_text_of_the_heredoc_does_not_matter(self):
+        self.check("deny", *(
+            "A=$(@ && %s)" % (self.MESSAGE % text) for text in (
+                "don't", "# don't", "a ) b", "(", '"', "`x", "${x", "$(x",
+                "# $(x)")))
+
+    def test_what_is_outside_the_substitution_does_not_matter(self):
+        command = "\nA=$(@ && %s)" % (self.MESSAGE % "a")
+        self.check("deny", *(before + command for before in (
+            "# $(x)", "true # it's $(y)", "cat <<G\n$(z)\nG",
+            "cat <<'G'\n$(z) don't\nG")))
+
+    def test_heredocs_inside_each_other_do_not_stall(self):
+        command = self.K
+        for i in range(14):
+            command = 'echo "$(cat <<F%d\na\nF%d\n%s)"' % (i, i, command)
+        self.assertEqual(run_hook(command, cpu=10)[0], "deny")
+        command = self.K
+        for i in range(8):
+            command = 'echo "$(cat <<F%d\n$(%s)\nF%d\n)"' % (i, command, i)
+        self.assertEqual(run_hook(command, cpu=10)[0], "deny")
+
+    def test_text_that_reads_two_ways_keeps_its_deny(self):
+        # With heredoc text left in, each holds other substitutions.
+        self.check("deny", "` )\nF\n<<'F'`<(\n$(c)@",
+                   "`<<F``\n\\`@`<<F`")
+        self.check(None, "A=`cat <<'F'\n$(# don`t\n# see `x`\nls)\nF\n"
+                   "# see `x``")
+
+    def test_a_body_that_only_one_reading_finds_is_judged(self):
+        # bash ends the first heredoc at the backtick on its marker's line, and
+        # the guard at the next `F`.
+        first = "A=`cat <<F\na\nF`\n"
+        self.check("deny", first + "cat <<F\nb\nF\n@\n# see `x`",
+                   first + "@\ncat <<F\nb\nF\n# don`t",
+                   "$(`true <<F\nF\n`@)",
+                   "cat <<Z\n$(echo \"$(`true <<F\nF\n`@\n)\"\n)\nZ")
+
+    def test_the_second_reading_ends_in_time(self):
+        command = "kubectl get pods"
+        for i in range(12):
+            command = 'echo "$(cat <<F%d\na\nF%d\n%s)"' % (i, i, command)
+        began = time.process_time()
+        with unittest.mock.patch.object(guard, "_READ_SECONDS", 2), \
+                self.assertRaises(guard.OutOfTime):
+            guard.judge(command, {"command": command, "cwd": "/"})
+        self.assertLess(time.process_time() - began, 10)
+
+    def test_each_reading_has_to_carry_an_override(self):
+        both = "PROD_GUARD_OVERRIDE=x @ && %s" % (self.MESSAGE % "a")
+        self.check("ask", both, "A=$(%s)" % both)
+        # Only the second finds this delete, and only the first the override.
+        self.check("deny", "A=$(PROD_GUARD_OVERRIDE=x ls && %s)\n"
+                   "B=`cat <<F\na\nF`\n@\ncat <<F\nb\nF\n# don`t"
+                   % (self.MESSAGE % "a"))
+
+    def test_what_only_the_first_reading_finds_stays(self):
+        command = "A=$(kubectl --context bluefin delete ns x && %s)" % (
+            self.MESSAGE % "a")
+        self.check("ask", command)
+        ctx = {"command": command, "cwd": "/"}
+        self.assertEqual(guard.judge(command, ctx), guard.judge(command, ctx))
+
+    def test_lines_ahead_of_one_bash_cannot_parse_are_judged(self):
+        # bash parses a backtick body a line at a time, as it runs it.
+        self.check(
+            "deny", "echo `cat <<F\n$(@)\nF\necho it's`",
+            "A=`@ -f - <<'F'\nkind: Namespace\nF\necho \"done`",
+            "echo `cat <<F`\n@",
+            "echo $(cat <<F\na\nF\n) `cat <<F\n$(@)\nF\necho it's`",
+            "echo `cat <<F\na\nF\n@\necho it's`",
+            "echo `echo \"\\`c <<F\n\n\\`\"\ncat <<G\n$(@)\nG\nc\n<<Q`",
+            "git commit -m \"`cat <<F\na\nF\necho \"\\`@ -f - <<G\n\nG\\`\""
+            "\n<<Q`\"")
+
+    def test_a_message_that_only_names_a_command_is_text(self):
+        self.check(None, self.MESSAGE % "@", "A=$(%s)" % (self.MESSAGE % "@"),
+                   "A=$(cat <<'F'\n$(@)\nF\n)")
+        self.check("deny", "A=$(cat <<F\n$(@)\nF\n)")
+
+
 class HelperArgumentTests(unittest.TestCase):
     """What a helper runs through `"$@"` (Q535). Each verdict here was compared
     with what bash 5.3.15 passed kubectl."""
