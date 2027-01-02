@@ -2053,6 +2053,11 @@ class ReadableLinesTests(unittest.TestCase):
                "m 3 \"$(echo \"a'b'c\")$(true)\""
         self.assertEqual(part, bp.readable_lines(part + '\nm "a'))
 
+    def test_its_tokens(self):
+        self.assertEqual(["m", "1", ";", "m", "\n", ";", "a\nb"],
+                         bp.readable_tokens("m 1\nm '\n'; 'a\nb'"))
+        self.assertIsNone(bp.readable_tokens("m 1\nm 'a"))
+
     def test_substitutions_that_never_close_are_scanned_once(self):
         for opener in ("$( ", "${x ", "$(case a in a) ", "$(cat <<E\nx\n"):
             with self.subTest(opener=opener), mock.patch.object(

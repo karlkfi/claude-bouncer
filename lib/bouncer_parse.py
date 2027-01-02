@@ -2821,6 +2821,17 @@ def _tokens_read(cmd, quoting=lambda text: _requote(text, '', [])):
     return split_operator_runs(tokens), True
 
 
+def readable_tokens(cmd):
+    """The tokens `readable_lines` found in the text it returned, each newline
+    a `;`, or None where that text cannot be split. For a guard that rewrites
+    the text before it splits it, which can leave a quote open (Q520)."""
+    tokens, whole = _tokens_read(cmd, requote)
+    if not whole:
+        return None
+    return separate_keywords(
+        [';' if is_operator(t, ('\n',)) else t for t in tokens])
+
+
 def _last_line_end(tokens):
     """Index of the last newline in ``tokens`` that ends a command, or -1."""
     around, last, before = [], -1, ''

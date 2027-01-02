@@ -1978,6 +1978,7 @@ class UnclosedQuoteTests(unittest.TestCase):
                           ('ls "$(echo "it\'s")"\nsleep 600\necho \'a', "deny"),
                           ('ls "$(echo "it\'s")"\nsleep 600\nls "$(echo "it\'s")"',
                            "deny"),
+                          ('sleep 600\necho "${x:-it\'s}" "$(echo "it\'s")" $(cat <<\'E\'\nok\nE\n)}"', "deny"),
                           ('sleep 600; echo "', None),
                           ('{ sleep 600\necho "', None),
                           ('echo "\nsleep 600', None), ('ls\necho "', None)):
@@ -1985,6 +1986,9 @@ class UnclosedQuoteTests(unittest.TestCase):
                 self.assertEqual(run_hook(cmd)[0], want)
         self.assertEqual("deny", run_hook(
             "scripts/gate.sh\necho '", config=GATE_CFG)[0])
+        self.assertEqual("deny", run_hook(
+            'scripts/gate.sh\necho "${x:-it\'s}" "$(echo "it\'s")" $(cat <<\'E\'\nok\nE\n)}"',
+            config=GATE_CFG)[0])
 
 
 class CoprocTests(unittest.TestCase):

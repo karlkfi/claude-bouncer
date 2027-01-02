@@ -7819,6 +7819,9 @@ class MissingSeparatorTests(unittest.TestCase):
             ('echo `@\necho "`', "deny"), ('@; echo "', None),
             ('ls "$(echo "it\'s")"\n@\necho \'a', "deny"),
             ('ls "${x:-"it\'s"}"\n@\nls "${x:-"it\'s"}"', "deny"),
+            ('@\necho "${x:-it\'s}" "$(echo "it\'s")" $(cat <<\'E\'\nok\nE\n)}"', "deny"),
+            ('bash -c "true"\n@\necho ) $(cat <<E\nit\'s\nE\n)}"\n'
+             'echo \'x\' cat <<E\n$(\nE\n)"', "deny"),
             ('{ @\necho "', None), ('echo "\n@', None))])
         self.assertIn("quote that never closes",
                       run_hook(

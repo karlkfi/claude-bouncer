@@ -97,7 +97,7 @@ from bouncer_wrappers import (                                 # noqa: E402
     WRAPPER_GRAMMAR, WRAPPER_VALUE_OPTS, wrapper_option)
 import time
 from bouncer_parse import (                                    # noqa: E402
-    note_discarded_writes, note_open_quote, readable_lines)
+    note_discarded_writes, note_open_quote, readable_lines, readable_tokens)
 
 # ---------------------------------------------------------------------------
 # Target classification: PROD / NONPROD / UNKNOWN
@@ -521,17 +521,24 @@ def _tokenize(raw, depth=0):
     Returns None on unbalanced quotes (caller defers: fail-open on parse
     errors)."""
     expanded, unterminated, deep = [], [], []
-    raw = _strip_comments(strip_heredoc_bodies(
-        shell_stdin_as_c(raw), expanded, unterminated))
+    script = shell_stdin_as_c(raw)
+    raw = _strip_comments(strip_heredoc_bodies(script, expanded, unterminated))
     spans = []
     bodies = command_substitutions(raw, spans=spans)[:_SUBST_MAX]
     sentinels = _subst_sentinels(raw)
     masked = _mask_substitutions(raw, spans[:len(bodies)], sentinels)
     masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))
     try:
-        tokens = _Tokens(_hoist_substitutions(_lex_semicolons(masked), raw,
-                                              spans, bodies, sentinels, depth,
-                                              deep))
+        try:
+            tokens = _Tokens(_hoist_substitutions(
+                _lex_semicolons(masked), raw, spans, bodies, sentinels, depth,
+                deep))
+        except ValueError:
+            # The substitutions go unread here, and what is beside them does
+            # not.
+            tokens = _Tokens(readable_tokens(script) or ())
+            if not tokens:
+                return None
         # Every body is stripped above, so the ones this guard still has to see
         # come back through the out-lists and are appended as their own
         # segments: the ones bash would EXPAND, and the ones whose terminator
