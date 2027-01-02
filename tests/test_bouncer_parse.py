@@ -2027,6 +2027,20 @@ class ReadableLinesTests(unittest.TestCase):
                         before, bp.readable_lines(
                             "%s\n%s%s" % (before, after, tail)))
 
+    def test_the_lines_before_a_fault_the_guard_names(self):
+        def fault(tokens):
+            return tokens.index("BAD") if "BAD" in tokens else None
+        for cmd, want in (("m 1\nm 2\nBAD", "m 1\nm 2"),
+                          ("m 1\n{ m 2\nBAD\n}", "m 1"),
+                          ("m 1\nBAD\nm 'a", "m 1"),
+                          ("m 1\nm 'a", "m 1"),
+                          ("m 1; BAD\nm 2", "")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bp.readable_lines(cmd, fault))
+        for cmd in ("m 1\nm 2", "m 1; BAD", "m 'BAD '\nm 2"):
+            with self.subTest(cmd=cmd):
+                self.assertIs(cmd, bp.readable_lines(cmd, fault))
+
     def test_nothing_ran(self):
         for cmd in ('m 1\n', 'echo "\nm 1', "{ m 1\necho '", '\necho "',
                     'm 1 |\necho "'):

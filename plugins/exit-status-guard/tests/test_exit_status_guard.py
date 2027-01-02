@@ -1844,6 +1844,39 @@ class TestUnclosedQuote(unittest.TestCase):
                 self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
 
 
+class TestLaterSyntaxError(unittest.TestCase):
+    """bash runs the lines before one it cannot parse (Q563)."""
+
+    def test_the_lines_before_it(self):
+        reg = shipped_registry()
+        for cmd, want in (
+                ('make check | tail\necho && && a', True),
+                ('make check | tail\n\n# x\na || || b\nc', True),
+                ('if make check | tail\nthen a; fi\nb | | c', True),
+                ('make check; git push\na && && b', True),
+                ('echo $PIPESTATUS\na && && b', True),
+                ("bash -c 'make check | tail\na && && b'", True),
+                ("bash -c 'make check\na && && b' | tail", True),
+                ('make check | tail\necho "$(( 1"', True),
+                ('make check | tail\necho "$((1" && && b', True),
+                ('make check | tail; echo && && a', False),
+                ('make check | tail && && a\nb', False),
+                ('{ make check | tail\na && && b\n}', False),
+                ('echo a\nmake check | tail | | b', False),
+                ('echo a\na && && b $PIPESTATUS', False),
+                ('cat <<E\nmake check | tail\nE\na && && b', False),
+                ('make check && git push\na && && b', False)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
+
+    def test_a_redirect_alone_is_a_command(self):
+        reg = shipped_registry()
+        for cmd, want in (('a && > f && make check | tail', True),
+                          ('a && > f && make check', False)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
+
+
 class TestCoproc(unittest.TestCase):
     """`coproc X` is judged as the `X &` it is (Q553)."""
 
