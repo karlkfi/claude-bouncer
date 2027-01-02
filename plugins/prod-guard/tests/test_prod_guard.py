@@ -6892,7 +6892,7 @@ class SpecialCaseTests(unittest.TestCase):
                         home=home)[0], "ask")
         for mid in ('l() { eval "$X"; }; g() { l; }; for i in a g; do $i; done',
                     "eval 'false && C=kind-b' <f", "$(cat f)",
-                    'a >"$L"; $Y', '>"$L" $Y', 'a >"$(b)"; $Y', "a > b; $Y",
+                    "$(cat f /x)", 'B="$(b c) /x"; $B', 'a >"$L"; $Y', '>"$L" $Y', 'a >"$(b)"; $Y', "a > b; $Y",
                     'a >"$(b $(c))$(d)"; $Y',
                     "case a in a) b;; c) $Y;; esac",
                     "case a in a) b;; esac; $Y"):
@@ -6904,7 +6904,8 @@ class SpecialCaseTests(unittest.TestCase):
         for mid in ("eval 'echo $X'", "eval 'a'\"b\"", 'Y=a; eval "$Y"',
                     'Y=; eval "$Y"', 'eval "echo $? $$"', '(eval "$X")',
                     'eval "$X" | cat', '"$D/x.sh"', "sudo $X", 'echo "$X"',
-                    "B=$(pwd)/x; $B", 'export P="$X"', "export -p", "export A",
+                    "B=$(pwd)/x; $B", '"$(b "$0")/x.sh"', "$(b $(c d))/x",
+                    "`b c`/x", 'B="$(b c)/x"; $B', 'export P="$X"', "export -p", "export A",
                     'for g in a b; do $g; eval "$g"; done',
                     'g() { "$@"; }; g a', 'g() { eval "$1"; }; g a',
                     'g() { local c="a $1"; eval "$c"; }; g b',

@@ -1503,9 +1503,18 @@ def _unread(tok, env, runs=False):
             lambda ref: ref[0] if None in _choices(env.get(_listed(
                 ref[1] or ref[2]))) else '', value)
         if ('$' in value or '`' in value) and not (
-                runs and _PATH_RE.match(value.split()[0])):
+                runs and _PATH_RE.match(_first_word(value))):
             return True
     return False
+
+
+def _first_word(text):
+    """The first word of `text`, with each substitution in it as a `$`."""
+    spans = []
+    command_substitutions(text, spans=spans)
+    for start, end in reversed(spans):
+        text = text[:start] + '$' + text[end:]
+    return text.split()[0]
 
 
 # A word that is a path whatever it expands to, so it names no function.
