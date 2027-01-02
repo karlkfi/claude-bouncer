@@ -1838,6 +1838,52 @@ class TestCoproc(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
 
+    def test_a_gate_ahead_of_what_an_ampersand_covers(self):
+        reg = shipped_registry()
+        for cmd, foreground, background in (
+                ('make check && { ls & }', False, False),
+                ('make check && (ls &)', False, False),
+                ('make check || { ls & }', False, True),
+                ('if make check; then ls & fi', False, True),
+                ('if make check; then ls; else ls & fi', False, True),
+                ('for i in 1; do make check; ls & done', False, True),
+                ('make check; ls &', False, True),
+                ('make check; { ls & }', False, True),
+                ('make check && ls &', True, True),
+                ('make check & ls &', True, True),
+                ('make check &&\nls &', True, True),
+                ('make check ||\n\n(ls) &', True, True),
+                ('{ make check; } |\ncat &', True, True),
+                ('make check\nls &', False, True),
+                ('make check; { ls; } &', False, True),
+                ('make check; { ls; } && ls &', False, True),
+                ('make check; if ls; then ls; fi &', False, True),
+                ('make check && # why\nls &', True, True),
+                ('case a in a) make check;; esac &', True, True),
+                ('make check && case a in a) ls;; esac &', True, True),
+                ('make check && case a in esac &', True, True),
+                ('make check; case a in a) ls & ;; esac', False, True),
+                ('time -p { make check; ls; } &', True, True),
+                ('time -- if true; then make check; ls; fi &', True, True),
+                ('make check; time -p { ls; } &', False, True),
+                ('f() { make check; ls; }; f &', True, True),
+                ('f() (make check; ls); f &', True, True),
+                ('f() { make check; }; X=1 f &', True, True),
+                ('f() { make check; }; time -p X=1 f &', True, True),
+                ('f() { make check; }; >out f &', True, True),
+                ('f() { make check; ls; }; g() { f; }; { g; } &',
+                 True, True),
+                ('f() { ls; }; make check; ls &', False, True),
+                ('(make check; ls) &', True, True),
+                ('ls; { make check; ls; } &', True, True),
+                ('ls; if make check; then ls; fi &', True, True),
+                ('f; { ls; make check && ls & }', True, True),
+                ('ls && (ls; make check &)', True, True),
+                ('{ make check; } && ls &', True, True)):
+            for bg, want in ((False, foreground), (True, background)):
+                with self.subTest(cmd=cmd, background=bg):
+                    self.assertEqual(want, bool(pg.decide(cmd, bg, reg)))
+
     def test_it_loses_a_status_as_an_ampersand_does(self):
         reg = shipped_registry()
         for bg in (False, True):
