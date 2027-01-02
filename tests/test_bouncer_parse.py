@@ -1835,7 +1835,7 @@ class MissingSeparatorTests(unittest.TestCase):
     MISSING = (
         "for i | do x; done", "select i | do x; done", "for do | do x; done",
         "for i | do for j | do x; done; done", "! for i | do x; done",
-        "time -p -- for i | do x; done", "coproc for i | do x; done",
+        "time -p -- for i | do x; done",
         "a && for i | do x; done", "f() { for i | do x; done; }",
         "function f for i | do x; done", "(for i | do x; done)",
         "case a in b) for i | do x; done;; esac",
@@ -1871,6 +1871,7 @@ class MissingSeparatorTests(unittest.TestCase):
         "cat <(a) for i do x", "tee >(a) [[ a ]] then x",
         "echo $(a) for i do x", "echo $(a; b) for i do x",
         "echo $((1)) [[ a ]] then x", "echo $(case a in b) c;; esac) for i do x",
+        "echo $(case a in esac) for i do x",
         "a=(b) for i do x", "a=(for i do x)", "a=(\nfor i do x\n)",
         "a=($(b) for i do x)", "ls !(a) for i do x", "ls @(for) for i do x",
     )
@@ -1901,6 +1902,82 @@ class MissingSeparatorTests(unittest.TestCase):
         tokens = bp.lex('if [[ a ]] then for i do x; done; fi; ' * 20000)
         self.assertEqual(40000, len(bp.missing_separators(
             bp.split_operator_runs(tokens))))
+
+
+class CoprocTests(unittest.TestCase):
+    """`coproc [NAME] X` runs X as `{ X & }` does (Q553).
+
+    Each left side was run under bash 5.3.15 to see which command it starts and
+    what a `cd` in it leaves behind. 3.2.57 has no `coproc`.
+    """
+
+    REWRITTEN = (
+        ("coproc a b; c", "{ a b & } ; c"),
+        ("coproc a | b", "{ a & } | b"),
+        ("coproc a |& b && c", "{ a & } |& b && c"),
+        ("coproc a & b", "{ a & } & b"),
+        ("coproc a\nb", "{ a & } \n b"),
+        # A name counts only ahead of a compound command.
+        ("coproc N a", "{ N a & }"),
+        ("coproc N { a; b; } > f; c", "{ { a ; b ; } > f & } ; c"),
+        ("coproc 'N' { a; }", "{ { a ; } & }"),
+        ("coproc $N { a; }", "{ { a ; } & }"),
+        ("coproc N(a; b) | c", "{ ( a ; b ) & } | c"),
+        ("coproc { a; }; b", "{ { a ; } & } ; b"),
+        ("coproc N ((1 + 2)) || a", "{ ( ( 1 + 2 ) ) & } || a"),
+        ("coproc N [[ a && b ]] && c", "{ [[ a && b ]] & } && c"),
+        ("coproc N for i do a; done; b", "{ for i ; do a ; done & } ; b"),
+        ("coproc for i do a; done", "{ for i ; do a ; done & }"),
+        ("coproc while a; do for i in b; do c; done; done; d",
+         "{ while a ; do for i in b ; do c ; done ; done & } ; d"),
+        ("coproc N if a; then b; else c; fi; d",
+         "{ if a ; then b ; else c ; fi & } ; d"),
+        ("coproc case a in (b) c;; if) d;; e) coproc f;; esac; g",
+         "{ case a in ( b ) c ; ; if ) d ; ; e ) { f & } ; ; esac & } ; g"),
+        ("coproc case a in esac; b", "{ case a in esac & } ; b"),
+        ("coproc N until a; do b; done", "{ until a ; do b ; done & }"),
+        # Where it can stand, and what it can hold.
+        ("case a in (b) coproc c;; d) coproc e; esac; f",
+         "case a in ( b ) { c & } ; ; d ) { e & } ; esac ; f"),
+        ("if coproc a; then b; fi", "if { a & } ; then b ; fi"),
+        ("if [[ a ]] then coproc b; fi", "if [[ a ]] ; then { b & } ; fi"),
+        ("! coproc a; time coproc b", "! { a & } ; time { b & }"),
+        ("( coproc a )", "( { a & } )"),
+        ("{ coproc ( a ) }; b", "{ { ( a ) & } } ; b"),
+        ("coproc N { coproc { a; }; b; }; c",
+         "{ { { { a ; } & } ; b ; } & } ; c"),
+        ("coproc X=1 a <(b; c) d; e", "{ X=1 a < ( b ; c ) d & } ; e"),
+        ("coproc 2>f a; b", "{ 2 > f a & } ; b"),
+        ("coproc X=(1 2) a; b", "{ X= ( 1 2 ) a & } ; b"),
+        ("coproc $(a; b) c; d", "{ $ ( a ; b ) c & } ; d"),
+        ("coproc {", "{ { & }"),
+    )
+    ALONE = ("echo coproc a; b", "'coproc' a; b", "\\coproc a", "x=1 coproc a",
+             ">f coproc a", "coproc", "coproc; a", "for coproc in a; do b; done",
+             "case a in coproc) b;; esac", "[[ coproc == a ]]",
+             "echo 'coproc a'; b")
+
+    def _rewrite(self, command):
+        return bp.separate_keywords(bp.split_operator_runs(bp.lex(command)))
+
+    def test_each_becomes_a_background_subshell(self):
+        for command, want in self.REWRITTEN:
+            with self.subTest(command=command):
+                self.assertEqual(want.split(' '), self._rewrite(command))
+
+    def test_any_other_word_is_left_alone(self):
+        for command in self.ALONE:
+            with self.subTest(command=command):
+                tokens = bp.split_operator_runs(bp.lex(command))
+                self.assertEqual(tokens, bp.separate_keywords(tokens))
+
+    def test_the_time_is_linear(self):
+        for part, count in (("coproc N { a; }; ", 20000), ("coproc { ", 20000),
+                            ("coproc a; if ", 20000), ("done; coproc a; ", 20000)):
+            with self.subTest(part=part):
+                tokens = bp.split_operator_runs(bp.lex(part)) * count
+                self.assertEqual(
+                    count, bp.separate_keywords(tokens).count('&'))
 
 
 class OperatorTests(unittest.TestCase):

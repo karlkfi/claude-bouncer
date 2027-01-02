@@ -7768,6 +7768,15 @@ class MissingSeparatorTests(unittest.TestCase):
             "echo $(true) for i do @", "echo $((1)) for i do @",
             "echo '[[ a ]] then @'", "cat <<'E'\nfor i do @\nE")])
 
+    def test_what_a_coproc_runs_is_judged(self):
+        self.check([(row.replace("@", "K PROD"), want) for row, want in (
+            ("coproc @", "deny"), ("coproc N { @; }", "deny"),
+            ("coproc N for i do @; done", "deny"),
+            ("coproc N if @; then true; fi", "deny"),
+            ("bash -c 'coproc @'", "deny"), ("coproc bash <<< '@'", "deny"),
+            ("C=PROD; coproc K $C", "deny"), ("echo coproc @", None),
+            ("'coproc' @", None))])
+
     def test_a_target_set_at_the_end_of_the_body(self):
         for head in ("for i do", "while [[ -n $Q ]] do"):
             self.check([("C=kind-ci; %s K $C; C=PROD; done" % head, "deny"),

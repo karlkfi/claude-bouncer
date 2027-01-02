@@ -238,7 +238,8 @@ git -C "$WORK" checkout -q main
 check "commit on main -> ask" ask \
   "$(decision_for '{"tool_name":"Bash","tool_input":{"command":"git commit -m x"}}' "$WORK")"
 
-# A commit behind a reserved word bash takes with no `;` in front (Q470).
+# A commit behind a reserved word bash takes with no `;` in front (Q470),
+# or behind `coproc`, which runs it (Q553).
 while IFS= read -r row; do
   check "[no-separator] ${row%% => *} -> ${row##* => }" "${row##* => }" \
     "$(decision_for "$(bash_payload "${row%% => *}")" "$WORK")"
@@ -252,6 +253,11 @@ while [[ a && b ]] do git commit -m x; break; done => ask
 if a; then [[ b ]] else git commit -m x; fi => ask
 if a; then b; elif [[ c ]] then git commit -m x; fi => ask
 for i do bash <<< 'git commit -m x'; done => ask
+coproc git commit -m x => ask
+coproc N { git commit -m x; } => ask
+coproc N for i do git commit -m x; done => ask
+bash -c 'coproc git commit -m x' => ask
+echo coproc git commit -m x => none
 echo for i do git commit -m x => none
 echo ]] then git commit -m x => none
 echo $(true) for i do git commit -m x => none

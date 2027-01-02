@@ -1968,6 +1968,25 @@ class MissingSeparatorTests(unittest.TestCase):
                 self.assertIsNone(run_hook(row.replace("@", "sleep 600"))[0])
 
 
+class CoprocTests(unittest.TestCase):
+    """bash runs what follows `coproc` in the background (Q553)."""
+
+    def test_the_wait_it_holds_is_backgrounded(self):
+        for cmd in ("coproc sleep 600", "coproc N { sleep 600; }",
+                    "coproc ( sleep 600 )",
+                    "coproc while true; do sleep 600; done", "coproc sleep 600; ls",
+                    "{ sleep 600 & }", "{ sleep 600 & ls; }"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_hook(cmd)[0])
+
+    def test_a_wait_beside_it_is_still_judged(self):
+        for cmd in ("coproc ls; sleep 600", "sleep 600; coproc ls",
+                    "{ sleep 600; ls & }", "{ ls & sleep 600; }",
+                    "coproc N { ls; }; sleep 600", "coproc ls && sleep 600"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd)[0], "deny")
+
+
 class SubstitutionBackgroundTests(unittest.TestCase):
     """Q363: bash reads a substitution's stdout until every writer closes it,
     so a job backgrounded inside one still holds the command around it.

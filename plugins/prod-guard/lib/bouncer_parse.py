@@ -44,6 +44,7 @@ This file is vendored. The canonical copy is `lib/bouncer_parse.py` at the
 repository root; `scripts/sync-lib.py` copies it into each plugin, and CI fails
 if a copy has drifted. Edit the root copy, never a vendored one.
 """
+import collections
 import io
 import itertools
 import re
@@ -84,6 +85,11 @@ DUP = {'>&', '<&'}
 
 PIPE_OPS = {'|', '|&'}
 CHAIN_OPS = PIPE_OPS | {'&&', '||'}
+
+# Each reserved word that opens a compound command, and the one that ends it.
+_COMPOUND_ENDS = {'for': 'done', 'select': 'done', 'while': 'done',
+                  'until': 'done', 'if': 'fi', 'case': 'esac', '{': '}',
+                  '[[': ']]'}
 END_OPS = {';', '\n', '&'}
 
 # Every char shlex treats as punctuation. `\n` is included so a newline command
@@ -2495,30 +2501,63 @@ _DATA_PARENS = ('=', '?', '*', '+', '@', '!')
 _WORD_PARENS = ('$', '<', '>') + _DATA_PARENS
 
 
-def missing_separators(tokens):
-    """Indexes of the reserved words bash takes with no separator in front.
+def _is_plain(token):
+    return getattr(token, 'quoted_from', None) is None
 
-    Bash takes `do` straight after `for NAME` or `select NAME`, and any
-    reserved word straight after the `]]` that closes a test. A guard looks for
-    a command after a separator, so it would read the one behind such a word as
-    an operand of the loop header or the test.
 
-    The state is what the next word can be: `head` is the start of a command,
-    `words` its operands. ``around`` holds what each open `(` follows, and
-    'case' for a `case` command. A `(` that is part of a word, as in `$(a)`,
-    `<(a)` and `x=(a)`, has operands after its `)`.
+def _is_operator_run(token):
+    return bool(token) and _is_plain(token) \
+        and all(c in PUNCT_CHARS for c in token)
+
+
+def coproc_start(tokens, i):
+    """Index of the command the `coproc` at ``i`` runs, or None for no command.
+
+    Bash reads a name after `coproc` only ahead of a compound command, so
+    `coproc git push` runs `git`.
     """
-    found, state, around = [], 'head', []
+    def opens(k):
+        t = tokens[k] if k < len(tokens) else ''
+        return _is_operator_run(t) and t[0] == '(' \
+            or _is_plain(t) and t in _COMPOUND_ENDS
+    k = i + 1
+    if k >= len(tokens) or _is_operator_run(tokens[k]) and not (
+            opens(k) or tokens[k] in REDIR or tokens[k] in DUP):
+        return None
+    named = not opens(k) and not _is_operator_run(tokens[k]) \
+        and tokens[k][-1:] not in _WORD_PARENS and opens(k + 1)
+    return k + named
+
+
+def word_states(tokens):
+    """``(index, token, state)`` for each token, ``state`` being what bash lets
+    that token be.
+
+    `head` is the start of a command and `words` its operands. `gap` is a
+    reserved word bash takes with no separator in front: `do` straight after
+    `for NAME` or `select NAME`, and any of them straight after the `]]` that
+    closes a test.
+
+    ``around`` holds what each open `(` follows, and 'case' for a `case`
+    command. A `(` that is part of a word, as in `$(a)`, `<(a)` and `x=(a)`,
+    has operands after its `)`.
+    """
+    state, around = 'head', []
     for i, t in enumerate(tokens):
-        plain = getattr(t, 'quoted_from', None) is None
+        plain = _is_plain(t)
+        if state == 'words' and plain and t == 'esac' \
+                and tokens[i-1] == 'in' and around[-1:] == ['case']:
+            state = 'head'                        # a `case` with no branches
         if state == 'do' and plain and t == 'do' \
                 or state == 'tested' and is_reserved_word(t):
-            found.append(i)
+            yield i, t, 'gap'
             state = 'head'
+        else:
+            yield i, t, state
         if state == 'test':
             if plain and t == ']]':
                 state = 'tested'
-        elif plain and t and all(c in PUNCT_CHARS for c in t):
+        elif _is_operator_run(t):
             before = tokens[i-1] if i else ''
             for op in split_operator_runs([t]):
                 inside = False
@@ -2533,7 +2572,7 @@ def missing_separators(tokens):
                 before = op
         elif state == 'name':
             state = 'do'
-        elif state == 'function':
+        elif state == 'skip':
             state = 'head'
         elif state != 'head' or not plain:
             state = 'words'
@@ -2541,8 +2580,9 @@ def missing_separators(tokens):
             state = 'name'
         elif t == '[[':
             state = 'test'
-        elif t == 'function':
-            state = 'function'
+        elif t == 'function' or t == 'coproc' \
+                and coproc_start(tokens, i) == i + 2:
+            state = 'skip'
         elif t in ('case', 'in') or not (
                 is_reserved_word(t) or t == 'coproc'
                 or t in ('-p', '--') and tokens[i-1:i] in (['time'], ['-p'])):
@@ -2551,15 +2591,85 @@ def missing_separators(tokens):
                 around.append(t)
         elif t == 'esac' and around[-1:] == ['case']:
             around.pop()
-    return found
+
+
+def missing_separators(tokens):
+    """Indexes of the reserved words bash takes with no separator in front."""
+    return [i for i, _, state in word_states(tokens) if state == 'gap']
 
 
 def separate_keywords(tokens):
-    """``tokens`` with a `;` in front of each of :func:`missing_separators`."""
+    """``tokens`` as a guard can split them into commands.
+
+    A `;` goes in front of each of :func:`missing_separators`, since a guard
+    would read the command behind such a word as an operand of the loop header
+    or the test. Each `coproc X` becomes the `{ X & }` it means.
+    """
     out = list(tokens)
     for i in reversed(missing_separators(tokens)):
         out.insert(i, ';')
-    return out
+    return _background_coprocs(out) if 'coproc' in out else out
+
+
+def _background_coprocs(tokens):
+    """``tokens`` with each `coproc [NAME] X` written as `{ X & }`.
+
+    Both run X in a background subshell and have status 0. ``around`` holds
+    what ends each compound the current token is inside, and '&' for a coproc,
+    which ends at the first separator outside any compound of its own.
+    """
+    given, tokens = tokens, split_operator_runs(tokens)
+    out, around, held, skip = [], [], collections.Counter(), 0
+
+    def enter(end):
+        around.append(end)
+        held[end] += 1
+
+    def leave(end):
+        """Close the innermost ``end`` and every coproc on the way to it."""
+        while around and (around[-1] == '&' or held[end]):
+            last = around.pop()
+            held[last] -= 1
+            if last == '&':
+                out.extend(('&', '}'))
+            elif last == end:
+                break
+
+    for i, t, state in word_states(tokens):
+        if i < skip:
+            continue
+        top = around[-1] if around else None
+        if _is_operator_run(t) and state != 'test':
+            if t == '(' and top == 'esac':
+                pass                              # it may open a pattern
+            elif t == '(':
+                enter(')')
+            elif t == ')' and top == 'esac':
+                enter(';;')                       # a clause, after its pattern
+            elif t == ')':
+                leave(')')
+            elif t not in REDIR and t not in DUP:
+                leave(None)
+                if t == ';' and around[-1:] == [';;'] \
+                        and tokens[i+1:i+2] in ([';'], ['&']):
+                    leave(';;')
+        elif state == 'head' and top == 'esac' and t != 'esac':
+            pass                                  # a pattern
+        elif state != 'head' or not _is_plain(t):
+            pass
+        elif t == 'coproc':
+            start = coproc_start(tokens, i)
+            if start is not None:
+                enter('&')
+                out.append('{')
+                skip = start
+                continue
+        elif t in _COMPOUND_ENDS and t != '[[':
+            enter(_COMPOUND_ENDS[t])
+        elif held[t]:
+            leave(t)
+        out.append(t)
+    return given if out == tokens else out + ['&', '}'] * held['&']
 
 
 # -------------------------------------------------- command-head normalising

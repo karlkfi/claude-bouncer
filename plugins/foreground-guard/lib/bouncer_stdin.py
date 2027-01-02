@@ -26,8 +26,8 @@ from bouncer_parse import (
     DUP, MAX_SUBST_DEPTH, PIPE_OPS, REDIR, SEPARATORS, _ansi_c_decode,
     _arith_end, _consume_heredoc_body_ex, _funsub_body_start,
     _scan_dollar_paren, _scan_heredoc_delim, _skip_balanced_parens,
-    _skip_quoted, command_substitutions, lex, missing_separators,
-    process_substitutions, strip_env_prefix, strip_sh_keywords,
+    _skip_quoted, command_substitutions, coproc_start, lex,
+    process_substitutions, strip_env_prefix, strip_sh_keywords, word_states,
 )
 from bouncer_wrappers import WRAPPER_VALUE_OPTS, wrapper_option
 
@@ -228,16 +228,21 @@ def _scan(text):
 
 
 def _drop_headers(text, commands):
-    """Start each command at the last reserved word in it that bash takes with
-    no separator in front."""
+    """Start each command at the last place in it where bash starts one with no
+    separator in front: a reserved word, or what a `coproc` runs."""
     toks, at = [], []
     for c in commands:
         toks.append(c.before or ';')
         toks += [text[start:end] for start, end in c.words]
         at += [(c, c.words, k) for k in range(len(c.words) + 1)]
-    for i in missing_separators(toks):
-        c, words, k = at[i - 1]
-        c.words = words[k:]
+    for i, t, state in word_states(toks):
+        if state == 'head' and t == 'coproc':
+            i = coproc_start(toks, i)
+        elif state != 'gap':
+            continue
+        if i is not None:
+            c, words, k = at[i - 1]
+            c.words = words[k:]
 
 
 # ------------------------------------------------------------------- reading

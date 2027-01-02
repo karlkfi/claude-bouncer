@@ -1808,6 +1808,43 @@ class TestMissingSeparator(unittest.TestCase):
                     row.replace('@', 'make check'), False, shipped_registry()))
 
 
+class TestCoproc(unittest.TestCase):
+    """`coproc X` is judged as the `X &` it is (Q553)."""
+
+    def test_a_gate_it_holds(self):
+        reg = shipped_registry()
+        for cmd, want in (
+                ('coproc N { make check | tail; }', True),
+                ('coproc { make check; git push; }', True),
+                ("coproc bash -c 'make check | tail'", True),
+                ('coproc { make check && git push; }', True),
+                ('coproc if true; then make check; git push; fi; wait', True),
+                ('coproc ls; make check && git push', False),
+                ("echo coproc 'make check | tail'", False)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
+
+    def test_a_gate_backgrounded_at_the_end_of_a_group(self):
+        reg = shipped_registry()
+        for cmd, want in (('coproc make check', True),
+                          ('{ make check & }', True),
+                          ('if true; then make check & fi', True),
+                          ('{ make check & wait; }', False),
+                          ('{ make check; }', False),
+                          ('{ ls & }', False)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
+
+    def test_it_loses_a_status_as_an_ampersand_does(self):
+        reg = shipped_registry()
+        for bg in (False, True):
+            for tail in ('', '; git push', '; echo ok', ' | tail'):
+                with self.subTest(tail=tail, bg=bg):
+                    self.assertEqual(
+                        bool(pg.decide('{ make check & }' + tail, bg, reg)),
+                        bool(pg.decide('coproc make check' + tail, bg, reg)))
+
+
 class TestPositiveControl(unittest.TestCase):
     """The case that must fire, so an all-clear cannot be a broken harness.
 
