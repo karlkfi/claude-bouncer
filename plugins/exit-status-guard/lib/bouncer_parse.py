@@ -2763,19 +2763,28 @@ _CUT_SECONDS = 3
 
 
 @functools.lru_cache(maxsize=8)       # a guard asks again for its reason
-def readable_lines(cmd):
+def readable_lines(cmd, fault=None):
     """``cmd``, or the lines bash runs of it where a quote never closes.
 
     Bash reads a command line by line, so it has run what stands before the
     line, or the unfinished compound command, that holds the quote. That part
     is '' where the first line holds it. Where the part cannot be found, the
     quote is closed at the end, so a guard judges more than bash runs.
+
+    ``fault`` finds another syntax error: given the tokens, it returns the
+    index of the one bash rejects, or None.
     """
-    if '\n' not in cmd or not any(c in cmd for c in '\'"`'):
+    if '\n' not in cmd or not (fault or any(c in cmd for c in '\'"`')):
         return cmd
-    if _tokens_read(cmd, requote)[1]:
+    if not fault and _tokens_read(cmd, requote)[1]:
         return cmd
-    tokens, _ = _tokens_read(cmd)
+    tokens, whole = _tokens_read(cmd)
+    if fault:
+        at = fault(tokens)
+        if at is not None:
+            tokens = tokens[:at]
+        elif whole:
+            return cmd
     end = _without_newlines(tokens[:max(0, _last_line_end(tokens))])
     if not end:
         return ''

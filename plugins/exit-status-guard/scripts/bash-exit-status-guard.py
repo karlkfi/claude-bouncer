@@ -191,9 +191,12 @@ def mask_arithmetic(text):
             i += 1
             continue
         if text.startswith('$((', i):
-            out.append(ARITHMETIC_WORD)
             body, end = _scan_dollar_paren(text, i + 2)
-            i = n if body is None else end
+            if body is None:                      # never closes: bash runs none
+                out.append(text[i:])
+                break
+            out.append(ARITHMETIC_WORD)
+            i = end
             continue
         if in_double and text.startswith('$(', i):
             # Its quotes are its own, so a `$((` in single quotes there is
@@ -239,6 +242,20 @@ def tokenize(cmd):
     return glue_dollar_paren(tokens), cleaned, expanded
 
 
+def chain_fault(tokens):
+    """The index of a chain operator with no command before it, or None.
+
+    Bash rejects `a && && b`. A redirect alone is a command: `a && > f && b`.
+    """
+    chained = False
+    for i, t in enumerate(tokens):
+        chain = is_operator(t, CHAIN_OPS)
+        if chain and chained:
+            return i
+        chained = chain
+    return None
+
+
 def split_segments(tokens):
     """Split a token stream into Segs, or return None when it will not parse.
 
@@ -246,6 +263,8 @@ def split_segments(tokens):
     guard checks no paths, and a target left in place would land in the head and
     stop `make check > log` from matching `^make`.
     """
+    if chain_fault(tokens) is not None:
+        return None
     items = []                                    # ('cmd', tokens) | ('op', text)
     depths = []
     cur, depth, i = [], 0, 0
@@ -282,17 +301,6 @@ def split_segments(tokens):
         cur.append(t); i += 1
     if cur:
         items.append(('cmd', cur)); depths.append(depth)
-
-    # Two chain operators with no command between them is not something bash
-    # would run. A hook that cannot parse a command has nothing to say about it.
-    prev_op = None
-    for kind, text in items:
-        if kind == 'cmd':
-            prev_op = None
-            continue
-        if text in CHAIN_OPS and prev_op in CHAIN_OPS:
-            return None
-        prev_op = text if text in CHAIN_OPS else None
 
     segs = []
     for idx, (kind, payload) in enumerate(items):
@@ -520,9 +528,22 @@ def splice_shell_bodies(segs, depth=0):
 
 def shell_segments(text, depth=0):
     """The Segs of ``text`` with its shell `-c` bodies spliced in, or None."""
-    tokens = tokenize(readable_lines(text))[0]
-    segs = split_segments(tokens) if tokens is not None else None
+    segs = read_segments(text)[0]
     return splice_shell_bodies(segs, depth) if segs else segs
+
+
+def read_segments(cmd):
+    """(segs, cleaned, heredoc_bodies) of the lines bash runs of ``cmd``; segs
+    is None when no line of it can be read."""
+    cmd = readable_lines(cmd)
+    tokens, cleaned, heredocs = tokenize(cmd)
+    segs = split_segments(tokens) if tokens is not None else None
+    if segs is None and tokens is not None:
+        part = readable_lines(cmd, chain_fault)
+        if part != cmd:
+            tokens, cleaned, heredocs = tokenize(part)
+            segs = split_segments(tokens) if tokens is not None else None
+    return segs, cleaned, heredocs
 
 
 # --- Registry ---------------------------------------------------------------
@@ -1797,14 +1818,9 @@ def decide(cmd, background, reg, scratch='', depth=0, pipefail=False):
     the text before it set it.
 
     Every failure path returns '': a hook that cannot parse a command has
-    nothing to say about it, past the lines bash runs before a quote that
-    never closes.
+    nothing to say about it, past the lines bash runs before a syntax error.
     """
-    cmd = readable_lines(cmd)
-    tokens, cleaned, heredocs = tokenize(cmd)
-    if tokens is None:
-        return ''
-    segs = split_segments(tokens)
+    segs, cleaned, heredocs = read_segments(cmd)
     if segs is None:
         return ''
     shells = [found for found in map(shell_c_body, (s.tokens for s in segs))

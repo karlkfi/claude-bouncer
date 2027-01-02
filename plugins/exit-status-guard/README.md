@@ -373,7 +373,7 @@ The sibling guards use the same `<name>-guard: ` form.
 The corollary is that it also never `allow`s.
 A command it has no objection to gets **silence**, which defers to your normal permission settings — the guard speaks only about the status question and never approves anything on any other axis.
 
-Every failure path is silent too: a command whose first line holds a quote that never closes, a missing registry, a pattern that doesn't compile, malformed JSON on stdin.
+Every failure path is silent too: a command whose first line bash cannot parse, a missing registry, a pattern that doesn't compile, malformed JSON on stdin.
 A hook that runs on every Bash call must never be the reason one fails.
 
 ## The override escape hatch
@@ -459,6 +459,7 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
   Widening it would deny a very common and mostly harmless shape, which trains the override reflex.
 - **A command name bash builds at run time is not judged.** `$(echo make) check | tail` runs `make`, and the guard sees only a name it cannot read. The word after an unquoted `$(…)` is judged, so `$(prefix) make check | tail` denies; after `"$(…)"`, a backtick substitution or a `$X`, it is not.
 - **A command the tokenizer cannot parse gets silence, not a guess.** Unbalanced quotes, `| |`, and similar defer to normal permissions.
+  The lines before the faulty one are still judged, because bash has run them by then.
 - **The PR check's line numbers are approximate.** A pull request's diff is numbered from its own merge base rather than this branch's, so a long-lived PR's ranges drift.
   Close enough to tell an edit in the same function from one at the other end of the file, which is the question being asked.
 - **It cannot see what a gate does internally.** A `Makefile` target or shell script that swallows its own failure reports success to the shell, and the guard has no view into that.
