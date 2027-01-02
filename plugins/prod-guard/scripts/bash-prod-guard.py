@@ -520,10 +520,19 @@ def _tokenize(raw, depth=0):
     Returns None on unbalanced quotes (caller defers: fail-open on parse
     errors)."""
     expanded, unterminated, deep = [], [], []
-    raw = _strip_comments(strip_heredoc_bodies(
-        shell_stdin_as_c(raw), expanded, unterminated))
+    whole = shell_stdin_as_c(raw)
+    raw = _strip_comments(strip_heredoc_bodies(whole, expanded, unterminated))
     spans = []
-    bodies = command_substitutions(raw, spans=spans)[:_SUBST_MAX]
+    bodies = command_substitutions(raw, spans=spans)
+    if bodies and '<<' in whole:
+        # A body is tokenized on its own, so it needs its own heredocs whole: a
+        # `<<F` with no closing line takes the quote after it (Q526).
+        own, open_ = [], []
+        kept = command_substitutions(_strip_comments(strip_heredoc_bodies(
+            whole, own, open_, own_level_only=True)))
+        if len(kept) == len(bodies):
+            bodies, expanded, unterminated = kept, own, open_
+    bodies = bodies[:_SUBST_MAX]
     sentinels = _subst_sentinels(raw)
     masked = _mask_substitutions(raw, spans[:len(bodies)], sentinels)
     masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))

@@ -2148,6 +2148,47 @@ class FunctionBodyTests(unittest.TestCase):
         self.check([(words + "; f kind-ci" * 1000, "ask")])
 
 
+class HeredocInSubstitutionTests(unittest.TestCase):
+    """A command beside a quoted heredoc in one substitution (Q526). bash
+    5.3.15 runs the delete in each text that denies here."""
+
+    K = "kubectl --context gke_acme_prod-us delete ns x"
+    MESSAGE = "git commit -m \"$(cat <<'F'\n%s\nF\n)\""
+
+    def check(self, want, *commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    run_hook(command.replace("@", self.K))[0], want)
+
+    def test_a_command_beside_a_message_is_judged(self):
+        message = self.MESSAGE % "a"
+        self.check(
+            "deny", "A=$(@ && %s)" % message, "A=$(%s && @)" % message,
+            "A=$(B=$(@ && %s))" % message,
+            'A=$(@; echo "`cat <<F\na\nF\n`")',
+            'echo "$(@; echo "${ cat <<F\na\nF\n}")"',
+            "echo $({ cat <<F\na\nF\ntrue # ${\n}; @)",
+            "echo $(echo ${A:-${ cat <<F\na\nF\ntrue # ${\n}}; @)")
+
+    def test_the_text_of_the_heredoc_does_not_matter(self):
+        self.check("deny", *(
+            "A=$(@ && %s)" % (self.MESSAGE % text) for text in (
+                "don't", "# don't", "a ) b", "(", '"', "`x", "${x", "$(x",
+                "# $(x)")))
+
+    def test_what_is_outside_the_substitution_does_not_matter(self):
+        command = "\nA=$(@ && %s)" % (self.MESSAGE % "a")
+        self.check("deny", *(before + command for before in (
+            "# $(x)", "true # it's $(y)", "cat <<G\n$(z)\nG",
+            "cat <<'G'\n$(z) don't\nG")))
+
+    def test_a_message_that_only_names_a_command_is_text(self):
+        self.check(None, self.MESSAGE % "@", "A=$(%s)" % (self.MESSAGE % "@"),
+                   "A=$(cat <<'F'\n$(@)\nF\n)")
+        self.check("deny", "A=$(cat <<F\n$(@)\nF\n)")
+
+
 class HelperArgumentTests(unittest.TestCase):
     """What a helper runs through `"$@"` (Q535). Each verdict here was compared
     with what bash 5.3.15 passed kubectl."""
