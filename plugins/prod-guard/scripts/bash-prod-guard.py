@@ -803,6 +803,26 @@ def _redirects_last(tokens):
     return levels[0].done
 
 
+def _redirect_files(tokens):
+    """The ids of the words in `tokens` that name a redirect's file. Each is a
+    segment of its own, behind the body of any substitution it holds."""
+    files, ahead, closed, due = set(), [], False, False
+    for t in tokens:
+        if not _is_operator_token(t):
+            if due:
+                files.add(id(t))
+        elif t is _HOISTED:
+            due = closed
+        else:
+            for unit in _UNIT_RE.findall(t):
+                if unit in ('(', '<(', '>('):
+                    ahead.append(due)
+                elif unit == ')':
+                    closed = ahead.pop() if ahead else False
+                due = unit in _REDIRECTS
+    return files
+
+
 def _is_operator_token(t):
     return bool(t) and getattr(t, 'quoted_from', None) is None \
         and all(c in PUNCT_CHARS for c in t)
@@ -4964,6 +4984,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     for v in sorted(seen - {None})[:1]:
                         _put(frames, scope, name, Readings.of(v, seen | {None}))
 
+    files = _redirect_files(tokens)
     for whole, words, group, changes, seg_apart, subshells, (lead, up) in \
             segment_layout(tokens):
         for f in [f for f in reversed(frames)
@@ -5233,8 +5254,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         functions, shell_env, exported)
             continue
         tool = os.path.basename(argv[0])
-        if unreadable(head if called in ('command', 'builtin') else called,
-                      words_env, runs=True):
+        # Neither a redirect's file nor a `case` pattern runs.
+        if id(whole[0]) not in files and lead != ';;' and unreadable(
+                head if called in ('command', 'builtin') else called,
+                words_env, runs=True):
             run_unread()
         # Splitting a word picks one reading of it, so a call's words are read
         # as lexed, save where the call itself came out of one.
@@ -5248,6 +5271,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     bodies[name] = _bodies(bodies[name] + [[]])
             if tool in SOURCE_BUILTINS:
                 run_unread()
+                if live is not None:
+                    # In a helper too, since a loop or a trap may call it.
+                    functions.setdefault(EVERY_NAME, set())
             else:
                 forget(reassigned_names(tool, argv[1:]), defining, live,
                        functions, shell_env, exported)
@@ -5480,6 +5506,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                                and _choices(start.get(k)) != _choices(v)}
                     gone = {k for k in start
                             if k not in end and k not in seg_inline}
+                    # Text that may set any name may also leave it alone.
+                    kept = {k: v for k, v in changed.items() if k in start
+                            and _choices(start[k]) | {None} <= _choices(v)}
+                    _assign(kept, defining, live, functions, scope)
+                    changed = {k: v for k, v in changed.items()
+                               if k not in kept}
                     if one_shell:
                         _assign(changed, defining, live, functions, scope)
                     else:
@@ -5516,6 +5548,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     had = bodies.get(name, [[]])
                     if held is not had:
                         bodies[name] = held if sure else _bodies(had + held)
+            if defining is not None and UNREAD in functions[tool]:
+                _unset({UNREAD}, defining, live, functions)
             # And what it assigns stays assigned beside unknown, unless the
             # call itself runs apart, where it reaches nothing (Q444).
             if defining is None and live is not None:
@@ -5528,9 +5562,12 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         for k, v in left.get(key, {}).items()
                         if start.get(k) is not v}
                     names = {k for k in names if not _is_argument(k)}
+                    # The call's own prefix ends with it, so the old value is back.
+                    old = {k: _choices(scope.get(k))
+                           for k in names & seg_inline.keys()}
                     _forget(names, live, scope)
                     for k in names:
-                        seen = {None}
+                        seen = {None, *old.get(k, ())}
                         for left in lefts:
                             before, sure = left.get('local', {}).get(
                                 k, ((), False))
@@ -5540,13 +5577,14 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         known_as = min(seen - {None}, default=None)
                         _put(live, scope, k, known_as if known_as is None
                              else Readings.of(known_as, seen))
-        elif EVERY_NAME in functions:
-            # A sourced file may have defined it, so it may set any name.
-            _unset({EVERY_NAME}, defining, live, functions, shell_env,
-                   exported)
-        elif tool == 'trap':
-            _loosen(_trap_names(argv[1:], functions), defining, live,
-                    functions, shell_env, exported)
+        elif tool == 'trap' or EVERY_NAME in functions:
+            if EVERY_NAME in functions:
+                # A sourced file may have defined it, so it may set any name.
+                _unset({EVERY_NAME}, defining, live, functions, shell_env,
+                       exported)
+            if tool == 'trap':
+                _loosen(_trap_names(argv[1:], functions), defining, live,
+                        functions, shell_env, exported)
         elif tool == 'set':
             on = _allexport(argv[1:])
             if on is False:

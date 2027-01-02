@@ -6860,14 +6860,46 @@ class SpecialCaseTests(unittest.TestCase):
                 ('eval "$X"; C=kind-ci; f; ' + k % "$C", "ask"),
                 ("g() { . f; }; g; C=kind-ci; f; " + k % "$C", "ask"),
                 ("g() { . f; }; $(echo g); C=kind-ci; f; " + k % "$C", "ask"),
-                ("g() { . f; }; C=kind-ci; f; " + k % "$C", None),
+                ("g() { . f; }; C=kind-ci; f; " + k % "$C", "ask"),
                 ('eval ". f"; C=kind-ci; f; ' + k % "$C", "ask"),
                 ('g() { . f; }; trap g DEBUG; C=kind-ci; ' + k % "$C", "ask"),
+                ('g() { eval "$X"; }; trap g DEBUG; C=kind-ci; ' + k % "$C",
+                 "ask"),
+                ('g() { eval "$X"; }; g; C=kind-ci; f; ' + k % "$C", "ask"),
                 ("export $(cat f); C=kind-ci; f; " + k % "$C", None),
+                (". f | cat; C=kind-ci; f; " + k % "$C", None),
                 ('eval "$X"; C=kind-ci; ' + k % "$C", None),
                 ('eval "$X"; ' + k % "kind-ci", None)):
             with self.subTest(cmd=cmd):
                 self.assertEqual(run_hook(cmd, home=home)[0], want)
+        # What had a value before keeps it beside an unknown one.
+        prod = "C=gke_acme_prod-us; "
+        for mid in ('eval "$(ssh-agent)"', 'eval <f "$X"', "eval '. f'",
+                    "eval 'export $(cat f)'", "eval 'export $(cat f)' <f",
+                    'g() { eval "$X"; }; C=kind-b g'):
+            for ref in ("$C", "${C:-kind-ci}"):
+                with self.subTest(mid=mid, ref=ref):
+                    self.assertEqual(run_hook(
+                        prod + mid + "; " + k % ref, home=home)[0], "deny")
+        # A helper that sources a file, called out of the guard's sight.
+        for mid in ("for i in a g; do $i; done", "trap g DEBUG; a"):
+            for helpers in ("l() { . f; }; g() { l; }; ",
+                            "g() { l; }; l() { . f; }; ",
+                            'r() { "$@"; }; l() { . f; }; g() { r l; }; '):
+                with self.subTest(mid=mid, helpers=helpers):
+                    self.assertEqual(run_hook(
+                        helpers + "C=kind-ci; %s; %s" % (mid, k % "$C"),
+                        home=home)[0], "ask")
+        for mid in ('l() { eval "$X"; }; g() { l; }; for i in a g; do $i; done',
+                    "eval 'false && C=kind-b' <f", "$(cat f)",
+                    'a >"$L"; $Y', '>"$L" $Y', 'a >"$(b)"; $Y', "a > b; $Y",
+                    'a >"$(b $(c))$(d)"; $Y',
+                    "case a in a) b;; c) $Y;; esac",
+                    "case a in a) b;; esac; $Y"):
+            with self.subTest(mid=mid):
+                self.assertEqual(run_hook(
+                    "C=kind-ci; %s; %s" % (mid, k % "$C"), home=home)[0],
+                    "ask")
         # Text the guard can read, text run apart, and text that is no command.
         for mid in ("eval 'echo $X'", "eval 'a'\"b\"", 'Y=a; eval "$Y"',
                     'Y=; eval "$Y"', 'eval "echo $? $$"', '(eval "$X")',
@@ -6880,7 +6912,10 @@ class SpecialCaseTests(unittest.TestCase):
                     'g() { shift; c="$*"; eval "$c"; }; g a b',
                     'set -- a; eval "$1"', 'D=a; command $D', h + "a b",
                     'h() { [ "$1" = x ] && shift; c="$1"; $c; }; h x a',
-                    "D=a; ${D:-$X}"):
+                    "D=a; ${D:-$X}", 'a >"$L"', '>"$L" a', 'a 2>"$E" >>"$L"',
+                    '{ a; } >"$L"', 'a <<<"$X"', 'a >"$(b)"', 'a <<<"$(b)"',
+                    'a >"$(b $(c) >"$(d)").log"',
+                    "case a in a) b;; $X) c;; esac"):
             with self.subTest(mid=mid):
                 self.assertIsNone(run_hook(
                     "C=kind-ci; %s; %s" % (mid, k % "$C"), home=home)[0])
