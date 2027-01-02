@@ -1308,6 +1308,12 @@ def _lost(name):
     return '-u' + name
 
 
+def _listed(name):
+    """The key that says `name` is the variable of a loop over words the guard
+    can read, which the first reading gives no value."""
+    return '-f' + name
+
+
 # A function's arguments ride in the shell scope as `1`, `2` and so on.
 # `_lost(ARGUMENTS)` says there may be others.
 ARGUMENTS = '@'
@@ -1404,8 +1410,8 @@ def _forget(names, frames, *scopes):
                 else:
                     _put(frames, scope, name, Readings.of(value, {None}))
         for name in names:
-            _put(frames, scope, name, None)
-            _put(frames, scope, _mark(name), None)
+            for key in (name, _mark(name), _listed(name)):
+                _put(frames, scope, key, None)
 
 
 def _unset(names, defining, frames, functions, *scopes):
@@ -1440,6 +1446,48 @@ def _loosen(names, defining, frames, functions, shell_env, exported):
                 defining, frames, functions, shell_env, exported)
 
 
+# A parameter that holds a number, whatever the shell has done.
+_COUNTS_RE = re.compile(r'\$(?:[$?!#]|\{[$?!#]\})')
+_ARGUMENT_RE = re.compile(r'\$(?:([@*1-9])|\{([@*]|[1-9][0-9]*)\})')
+
+
+def _unread(tok, env, runs=False):
+    """Whether the shell puts text into `tok` that the guard cannot read: a
+    name it has no value for, or a substitution. An argument with no value is
+    none, unless the guard lost track of it: the body that reads it is judged
+    again at each call. Where `tok` is the command that `runs`, a path is none
+    either, since it starts another process."""
+    if "'" in getattr(tok, 'quotes', ()):
+        at, out = 0, []
+        for start, end, quote in getattr(tok, 'quoted_runs', None) or ():
+            if quote == "'":
+                out.append(tok[at:start])
+                at = end
+        tok = ''.join(out) + tok[at:]
+    if '$' not in tok and '`' not in tok:
+        return False
+    # Beside a value, the mark says only that it is one of several words.
+    env = {k: v for k, v in env.items()
+           if k[:2] != '-u' or env.get(k[2:]) is None}
+
+    def unread_argument(ref):
+        name = ref[1] or ref[2]
+        lost = env.get(_lost(ARGUMENTS)) if name in '@*' \
+            else _may_hold_more(name, env)
+        return '$' if lost else ''
+
+    for value in _choices(expand_vars(tok, env)):
+        value = _ARGUMENT_RE.sub(unread_argument,
+                                 _COUNTS_RE.sub('', value))
+        value = VAR_REF_RE.sub(
+            lambda ref: ref[0] if None in _choices(env.get(_listed(
+                ref[1] or ref[2]))) else '', value)
+        if ('$' in value or '`' in value) and not (
+                runs and _PATH_RE.match(value.split()[0])):
+            return True
+    return False
+
+
 # A word that is a path whatever it expands to, so it names no function.
 _PATH_RE = re.compile(r'[/.~]|.*/[^$`)}]*\Z', re.S)
 
@@ -1450,8 +1498,13 @@ def _maybe_called(head, env, functions):
     in a loop over names."""
     # Without the marks, a value reads as itself and not also as unknown.
     env = {k: v for k, v in env.items() if k[:2] != '-u'}
-    words = {(w.split() or [''])[0] for w in _choices(expand_vars(head, env))
-             if w is not None}
+
+    def first_words(text):
+        return {(w.split() or [''])[0]
+                for w in _choices(expand_vars(text, env)) if w is not None}
+
+    words = {word for w in first_words(head) for word in (
+        first_words(w) if _ARGUMENT_RE.fullmatch(w) else {w})}
     if any(('$' in w or '`' in w) and not _PATH_RE.match(w) for w in words):
         words = set(functions)
     return {n for w in words for n in functions.get(w, ())
@@ -1675,7 +1728,7 @@ def _trap_names(args, functions):
             names.add(EVERY_NAME)
         for word in _BARE_WORD_RE.findall(body):
             names |= {word, *functions.get(word, ())}
-    return names
+    return {EVERY_NAME if name == UNREAD else name for name in names}
 
 
 def strip_keywords(group):
@@ -2053,6 +2106,8 @@ REASSIGN_BUILTINS = {
 # can set any name.
 SOURCE_BUILTINS = frozenset({'source', '.'})
 EVERY_NAME = '*'
+# Beside the names a function assigns: its body, as written, runs such a script.
+UNREAD = '-*'
 _NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
@@ -4829,6 +4884,23 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         return not seg_apart and not subshells and not frames \
             and all(b == 'runs' for b in blocks)
 
+    def unreadable(tok, env, runs=False):
+        """`_unread`, left to the second reading where there is one: only it
+        follows an argument."""
+        return (_operators or not ctx.get('twice')) \
+            and _unread(tok, env, runs)
+
+    def run_unread():
+        """The command at hand runs text the guard cannot read in this shell,
+        so it may assign any name, and define any command as a function
+        (Q336, Q459). In a function's body, `UNREAD` notes that, since each
+        call judges the body again with the values it has there."""
+        if defining is not None:
+            _unset({UNREAD}, defining, live, functions)
+        elif live is not None:
+            _lose({EVERY_NAME}, None, live, functions, shell_env, exported)
+            functions[EVERY_NAME] = set()
+
     def define(name, body, seg_apart, subshells):
         """Record a function's body. One bash may not define, or may define
         in a shell that ends, stands beside what the name had (Q523)."""
@@ -5081,6 +5153,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         if _operators and functions and live is not None \
                 and defining is None and ('$' in called or '`' in called):
             may = _maybe_called(called, words_env, functions)
+            if UNREAD in may:
+                may.remove(UNREAD)
+                run_unread()
             for scope in (shell_env, exported):
                 for n in may:
                     if n in scope:
@@ -5158,6 +5233,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         functions, shell_env, exported)
             continue
         tool = os.path.basename(argv[0])
+        if unreadable(head if called in ('command', 'builtin') else called,
+                      words_env, runs=True):
+            run_unread()
         # Splitting a word picks one reading of it, so a call's words are read
         # as lexed, save where the call itself came out of one.
         lexed = unsplit_raw if head == argv[0] else argv_raw
@@ -5168,12 +5246,11 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             if tool == 'unset':
                 for name in bodies.keys() & set(argv[1:]):
                     bodies[name] = _bodies(bodies[name] + [[]])
-            forget(reassigned_names(tool, argv[1:])
-                   if tool in REASSIGN_BUILTINS else {EVERY_NAME},
-                   defining, live, functions, shell_env, exported)
-            if tool in SOURCE_BUILTINS and live is not None:
-                # And it may define any command as a function (Q336).
-                functions.setdefault(EVERY_NAME, set())
+            if tool in SOURCE_BUILTINS:
+                run_unread()
+            else:
+                forget(reassigned_names(tool, argv[1:]), defining, live,
+                       functions, shell_env, exported)
             continue
         if tool in ('for', 'select') and group[0] == tool \
                 and getattr(group[0], 'quoted_from', None) is None:
@@ -5181,6 +5258,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # after it.
             names = {str(t) for t in group[1:2]}
             _lose(names, defining, live, functions, shell_env, exported)
+            if not any(unreadable(w, words_env) for w in lexed[3:] or ['$@']):
+                _assign({_listed(n): '1' for n in names}, defining, live,
+                        functions, shell_env)
             # `for a; do` takes the arguments.
             words = [w for w, _ in _arguments(
                 (lexed[3:] if len(lexed) > 2 else _spread(
@@ -5247,6 +5327,10 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                         flag = None
                     _assign_var({name: value}, flag, defining, live,
                                 functions, shell_env, exported)
+                elif unreadable(tok, {}):
+                    # `export $(cat f)` may assign any name (Q532).
+                    _lose({EVERY_NAME}, defining, live, functions, shell_env,
+                          exported)
             if tool not in ('export', 'readonly') and any(
                     t[:1] == '-' and 'n' in t for t in argv[1:]):
                 _loosen(_referred(argv[1:]), defining, live, functions,
@@ -5378,12 +5462,15 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     known=(functions, bodies))[0]
             override = override or sub_o
             session_reason = session_reason if session_reason is not None else sub_s
+            unread_here = left.get('unread') or any(
+                unreadable(t, words_env) for t in argv_raw[1:])
             # And what the body assigns stays assigned (Q165), where it
             # certainly ran here. A prefix on `eval` itself does not persist,
             # even when the body reassigns that name.
             # Where it may not have, what it changed is unknown, and so is a
             # name it unset or read in (Q299).
-            if left:
+            # In a function's body, `UNREAD` covers what text lost.
+            if left and not (unread_here and defining is not None):
                 one_shell = _runs_in_one_shell(raw)
                 for scope, start, end in (
                         (shell_env, same_shell, left['shell']),
@@ -5398,6 +5485,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     else:
                         gone.update(changed)
                     _lose(gone, defining, live, functions, scope)
+            if unread_here:
+                run_unread()
             continue
         if tool in functions and tool in bodies:
             # The body runs here, with the values in scope at the call and
@@ -5430,6 +5519,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # And what it assigns stays assigned beside unknown, unless the
             # call itself runs apart, where it reaches nothing (Q444).
             if defining is None and live is not None:
+                if any(left.get('unread') for left in lefts):
+                    run_unread()
                 for scope, start, key in ((shell_env, same_shell, 'shell'),
                                           (exported, child_env, 'exported')):
                     names = functions[tool] | {
@@ -5504,7 +5595,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         shell_env, exported, functions = outer[0]
     if out is not None:
         out.update(shell=shell_env, exported=exported, local=local,
-                   bodies=bodies)
+                   bodies=bodies, unread=functions.get(EVERY_NAME)
+                   is not (known or ({},))[0].get(EVERY_NAME))
     return findings, override, session_reason
 
 
@@ -5542,9 +5634,10 @@ def judge_reading(command, ctx, started):
     command sources may set it -- so reading one never lifts what the text
     earned (Q507)."""
     global _operators, _deadline
-    result = evaluate_command_string(command, dict(ctx))
+    twice = _SECOND_LOOK_RE.search(command) is not None
+    result = evaluate_command_string(command, dict(ctx, twice=twice))
     findings, override, session_reason = result
-    if not _SECOND_LOOK_RE.search(command) or session_reason is None and any(
+    if not twice or session_reason is None and any(
             sev == DENY for sev, _r, _t in findings):
         return result
     _operators, _deadline = True, started + _READ_SECONDS
