@@ -3111,6 +3111,28 @@ class IfsSplitTests(unittest.TestCase):
 
     D = "kubectl,--context,gke_acme_prod-us,delete,ns,x"
 
+    def test_a_substitution_in_a_value_stays_whole(self):
+        # bash splits what it prints. `$C` is judged as `$(…)` in its place is
+        # (Q522, Q524).
+        home = make_home(kubeconfig=KUBECONFIG_KIND)
+        for value, want in (
+                ("$(kubectl get cm x -o name)", "ask"),
+                ("`kubectl get cm x -o name`", "ask"),
+                ("${ kubectl get cm x -o name; }", "ask"),
+                ("$((./dev.sh x) | head)", "ask"),
+                ("\"'$(kubectl get cm x -o name)'\"", "ask"),
+                ('"gke_acme_prod-us $(a get)"', "deny"),
+                ('"$(a get) --context gke_acme_prod-us"', "deny")):
+            with self.subTest(value=value):
+                self.assertEqual(run_hook(
+                    "C=%s; kubectl --context $C delete ns x" % value,
+                    home=home)[0], want)
+        for value in ("$(cat .ctx 2>/dev/null)", "${ cat .ctx 2>/dev/null; }"):
+            with self.subTest(value=value):
+                self.assertIsNone(run_hook(
+                    "C=%s; kubectl --context $C get pods" % value,
+                    home=home)[0])
+
     def test_split_fields_matches_bash(self):
         for pieces, ifs, want in (
                 ([("a,b", True)], ",", ["a", "b"]),
@@ -6357,7 +6379,7 @@ class SpecialCaseTests(unittest.TestCase):
                  % (p, k, k), "deny"),
                 ("D=%s; until C=$D; [ $D = %s ]; do D=%s; C=%s; done"
                  % (k, p, p, k), "deny"),
-                ("until C=$(echo %s); true; do C=%s; done" % (p, k), "ask"),
+                ("until C=$(echo %s); true; do C=%s; done" % (p, k), "deny"),
                 ("while read -r C && [ $C != %s ]; do C=%s; done <<< %s"
                  % (p, k, p), "ask"),
                 ("if C=%s; false; then C=%s; fi" % (p, k), "deny"),

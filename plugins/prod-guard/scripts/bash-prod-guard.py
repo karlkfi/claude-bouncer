@@ -2411,12 +2411,18 @@ def split_fields(pieces, ifs=None):
     field on its own, so two in a row leave an empty one between them, but a
     trailing one adds none. An empty piece that is not expanded is a quoted
     empty string, which keeps its field. None where nothing delimits (Q423,
-    Q424)."""
+    Q424). The text of a substitution the guard did not run is not what bash
+    splits, so it stays whole (Q522)."""
     if ifs is None:
         ifs = DEFAULT_IFS
     chars = []
     for text, expanded in pieces:
-        chars += [(c, expanded) for c in text] if text or expanded \
+        spans = []
+        if expanded and ('$(' in text or '`' in text or '${' in text):
+            command_substitutions(text, quotes=False, spans=spans)
+        whole = {k for start, end in spans for k in range(start, end)}
+        chars += [(c, expanded and k not in whole)
+                  for k, c in enumerate(text)] if text or expanded \
             else [(None, False)]
 
     def ws(k):
