@@ -5422,12 +5422,23 @@ def judge(command, ctx):
             session_reason if reason is not None else None)
 
 
+# A backslash and what it takes: an octal, hex or Unicode number, `\cX`, or the
+# one character after it.
+_ESCAPE = re.compile(
+    r'\\(?:[0-7]{1,4}|x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}'
+    r'|c.|.)', re.S)
+
+
 def named_tool(command):
     """The first covered tool the text of `command` names, or None. Read
-    without the lexer, for when judging it failed."""
-    m = re.search(r'(?<![\w-])(?:%s)(?![\w-])' % '|'.join(
+    without the lexer, for when judging it failed. An escape is read twice: as
+    nothing, for `k\\ubectl`, and as the end of a word, for the `\\n` in
+    `$'cd x\\nkubectl …'`. An `S` may come right before, for `env -Skubectl`."""
+    texts = (re.sub(r'\\\n|["\'\\]', '', command),
+             re.sub(r'["\']', ' ', _ESCAPE.sub(' ', command)))
+    m = re.search(r'(?:(?<![\w-])|(?<=S))(?:%s)(?![\w-])' % '|'.join(
         sorted(map(re.escape, COVERED_TOOLS), key=len, reverse=True)),
-        re.sub(r'\\\n|["\'\\]', '', command))
+        '\n'.join(texts))
     return m and m[0]
 
 

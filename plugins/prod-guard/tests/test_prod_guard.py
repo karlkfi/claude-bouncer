@@ -4912,6 +4912,19 @@ class FailedJudgingTests(unittest.TestCase):
             "PROD_GUARD_SESSION_OVERRIDE=why " + self.PROD,
             self.broken("load_session_grants"))[0], "ask")
 
+    def test_a_tool_named_right_behind_an_escape(self):
+        fault = self.broken("_tokenize")
+        for command in (
+                r"bash -c $'cd x\n@'", r"printf 'cd x\n@\n' | bash",
+                r"bash -c $'cd x\x0a@'", r"bash -c $'cd x\012@'",
+                r"echo -e 'cd x\0012@' | bash", r"bash -c $'cd x\u000a@'",
+                r"bash -c $'cd x\cJ@'", "env -S'@'",
+                "env -S" + self.PROD.replace(" ", "\\ ")):
+            command = command.replace("@", self.PROD)
+            with self.subTest(command=command):
+                self.assertEqual(run_hook(command)[0], "deny")
+                self.assertEqual(self.run_faulty(command, fault)[0], "deny")
+
     def test_only_a_command_that_names_a_covered_tool(self):
         fault = self.broken("_tokenize")
         for command, want in (
