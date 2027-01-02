@@ -16397,7 +16397,7 @@ class UntrackedBodyReasonTests(OutsideParentFixture, unittest.TestCase):
 
     def test_a_body_in_a_loop_that_changes_directory_names_the_loop(self):
         # The `cd` has a literal path already, so that is no fix here.
-        f = os.path.join(self.workspace, "x")
+        f = sh(os.path.join(self.workspace, "x"))
         for cmd in ("for i in 1 2; do cat %s; bash -c 'echo hi'; cd sub; done",
                     "for i in 1 2; do cat %s; cd sub; bash -c 'echo hi'; done",
                     "cat %s; for i in 1 2; do cd sub; done; bash -c 'echo hi'"):
