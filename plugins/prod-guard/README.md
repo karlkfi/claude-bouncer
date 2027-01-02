@@ -234,6 +234,8 @@ A name set with no value the guard can read also prompts.
 That covers names set by `read`, `printf -v`, `mapfile`, `getopts`, `unset` or a `for` loop.
 `source`, `.`, and a `BASH_ENV` file ahead of a `bash -c` run a file the guard cannot read, which may set any name or leave it alone, so a name the command assigned keeps its value beside an unknown one: a production value still denies, and any other value prompts.
 The file may also define functions, so after it any command the string did not define is read the same way.
+An `eval` of text the guard cannot read, such as the contents of a file, is treated as such a file, and so is a command word it cannot read.
+An operand of `export` or `declare` it cannot read may set any name too, but it defines no function.
 A guard that only inspected the first token would be trivially bypassed by `echo hi && kubectl --context prod delete ns x`.
 A substitution is split out inside double quotes and unquoted heredoc bodies too, where bash still runs it.
 
@@ -426,8 +428,6 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
 - **A command name bash builds at run time is not judged.** `$(echo kubectl) delete ns payments` runs `kubectl`, and the guard sees only a name it cannot read, so it defers to your permission settings. A command behind a substitution, `$(prefix) kubectl delete …`, defers too.
   [The design notes](docs/design.md#alternatives-considered-and-rejected) record why it is neither denied nor read past.
   Behind an unquoted `$X` the command never sets, the `kubectl` is judged, since bash drops the empty word.
-- **An `eval` the guard cannot read leaves earlier values standing.** In `C=kind-ci; eval "$X"; kubectl --context $C delete ns x` the `eval` may set `C` to anything, and the guard still judges `kind-ci`.
-  After `source` or `.` it prompts instead.
 - **Classification is by name — plus, for kube-contexts, the cluster's server URL.** A production context charmingly named `blue-cluster-2` is caught if its kubeconfig `server:` URL matches a prod pattern (e.g.
   `https://api.prod-us.example.com`); if the URL is also unremarkable it stays UNKNOWN (prompted, not denied) until you add a pattern.
   The fail-closed default means unknown never silently passes, but the hard block needs your patterns to know what "prod" means in your org.
