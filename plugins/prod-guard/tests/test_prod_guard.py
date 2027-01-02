@@ -6881,6 +6881,18 @@ class SpecialCaseTests(unittest.TestCase):
                 with self.subTest(mid=mid, ref=ref):
                     self.assertEqual(run_hook(
                         prod + mid + "; " + k % ref, home=home)[0], "deny")
+        # So `${C:-x}` is not read as `x` alone, however the text got at C.
+        for mid in ("eval 'declare -n r=C; r=gke_acme_prod-us' <f",
+                    "g() { declare -n r=C; r=gke_acme_prod-us; }; eval g",
+                    "g() { trap '. f' DEBUG; a; }; eval g"):
+            for ref in ("$C", "${C:-kind-ci}", "${C-kind-ci}"):
+                with self.subTest(mid=mid, ref=ref):
+                    self.assertEqual(run_hook(
+                        "C=kind-ci; %s; %s" % (mid, k % ref), home=home)[0],
+                        "ask")
+        self.assertIsNone(run_hook(
+            "C=kind-ci; g() { for i in a b; do eval 'export $(cat f)'; done; "
+            "}; " + k % "$C", home=home)[0])
         # A helper that sources a file, called out of the guard's sight.
         for mid in ("for i in a g; do $i; done", "trap g DEBUG; a"):
             for helpers in ("l() { . f; }; g() { l; }; ",

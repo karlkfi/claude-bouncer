@@ -5519,6 +5519,9 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
                     kept = {k: v for k, v in changed.items() if k in start
                             and _choices(start[k]) | {None} <= _choices(v)}
                     _assign(kept, defining, live, functions, scope)
+                    if defining is None and live is not None:
+                        for k in kept:
+                            _put(live, scope, _lost(k), '1')
                     changed = {k: v for k, v in changed.items()
                                if k not in kept}
                     if one_shell:
