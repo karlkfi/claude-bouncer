@@ -1079,8 +1079,15 @@ def last_statement(segs):
 
     The statement is everything after the last `;`, newline, or `&` at any
     depth: a `;` inside a trailing subshell ends the sub-statement whose status
-    the subshell itself yields, which is the same question one level down.
+    the subshell itself yields, which is the same question one level down. A
+    `}`, `fi`, `done` or `esac` after a `&` is no statement of its own.
     """
+    end = len(segs)
+    while end > 1 and next_op(segs[end - 1].post_ops) != '&' \
+            and COMPOUND_CLOSERS.issuperset(segs[end - 1].tokens):
+        end -= 1
+    if segs and next_op(segs[end - 1].post_ops) == '&':
+        segs = segs[:end]
     start, backgrounded = 0, False
     for i, seg in enumerate(segs):
         op = next_op(seg.post_ops)

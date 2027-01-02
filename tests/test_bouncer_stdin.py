@@ -149,6 +149,23 @@ class ShellStdinTests(unittest.TestCase):
                 cmd = head + " bash <<< 'echo a'"
                 self.assertEqual(shell_stdin_as_c(cmd), cmd)
 
+    def test_a_script_behind_a_coproc(self):
+        # bash 3.2 has no `coproc`, so these are not run.
+        for before, after in (
+                ("coproc @", "coproc bash -c 'echo a' "),
+                ("coproc N { @; }", "coproc N { bash -c 'echo a' ; }"),
+                ("coproc N for i do @; done",
+                 "coproc N for i do bash -c 'echo a' ; done"),
+                ("coproc N(@)", "coproc N(bash -c 'echo a' )"),
+                ("echo 'echo a' | coproc bash",
+                 "echo 'echo a' | coproc bash -c 'echo a'"),
+                ("echo coproc @", "echo coproc bash <<< 'echo a'"),
+                ("coproc N @", "coproc N bash <<< 'echo a'")):
+            with self.subTest(before=before):
+                self.assertEqual(
+                    shell_stdin_as_c(before.replace('@', "bash <<< 'echo a'")),
+                    after)
+
     def test_bash_does_the_same_with_both(self):
         for cmd, expected in REWRITTEN:
             with self.subTest(cmd=cmd):

@@ -455,7 +455,7 @@ def split_segments(tokens, bg=None, piped=None, targets=None):
     redirects alone, `> "$(cmd)"`, comes back with an empty argv."""
     covered = backgrounded(tokens) if bg is not None else None
     segs, cur, tgt = [], [], []
-    first = lo = 0
+    lo = 0
     before = ''
     skip_next_word = False
 
@@ -464,7 +464,8 @@ def split_segments(tokens, bg=None, piped=None, targets=None):
         if targets is not None:
             targets.append(tgt)
         if covered is not None:
-            bg.append(covered[first])
+            # Its last word: a `{` ahead of it is outside the group's own `&`.
+            bg.append(covered[end - 1])
         if piped is not None:
             piped.append(term != '&' or before in JOB_JOINERS
                          or holds_stdout(tokens[lo:end]))
@@ -480,8 +481,6 @@ def split_segments(tokens, bg=None, piped=None, targets=None):
             before, lo = t, i + 1
             skip_next_word = False
             continue
-        if not (cur or tgt):
-            first = i
         if skip_next_word:
             skip_next_word = False
             tgt.append(t)

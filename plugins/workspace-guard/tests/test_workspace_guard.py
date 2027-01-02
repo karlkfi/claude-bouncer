@@ -10722,9 +10722,33 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
 
     def test_an_operand_after_a_substitution_is_still_checked(self):
         for cmd in ("cat <(true) for i do ../x", "tee >(true) for i do ../x",
-                    "rm -f <(true) [[ a ]] then ../x"):
+                    "rm -f <(true) [[ a ]] then ../x",
+                    "cat <(case a in esac) for i do ../x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual("ask", self._decision(cmd))
+
+    def test_what_a_coproc_runs_is_judged(self):
+        for cmd, want in (("coproc cat ../x", "ask"),
+                          ("coproc cat ../x | cat", "ask"),
+                          ("coproc N { cat ../x; }", "ask"),
+                          ("coproc if cat ../x; then true; fi", "ask"),
+                          ("coproc N while cat ../x; do break; done", "ask"),
+                          ("case a in (a) coproc cat ../x;; esac", "ask"),
+                          ("bash -c 'coproc cat ../x'", "ask"),
+                          ("coproc bash <<< 'cat ../x'", "ask"),
+                          ("cd ..; coproc cat x", "ask"),
+                          ("coproc N { cd ..; cat x; }", "ask"),
+                          ("F=../x; coproc cat $F", "ask"),
+                          ("if coproc { true; } then cd ..; fi; cat x", "ask"),
+                          ("while coproc (true) do cd ..; break; done; cat x",
+                           "deny"),
+                          # A `cd` in one stays there.
+                          ("coproc cd ..; cat x", "allow"),
+                          ("coproc N { cd ..; }; cat x", "allow"),
+                          ("echo coproc cat ../x", None),
+                          ("'coproc' cat ../x", None)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, self._decision(cmd))
 
 
 class AllowDefersInAutoTests(unittest.TestCase):
