@@ -3653,14 +3653,17 @@ def run_git(cwd, *args, input=None):
     hooks/hooks.json fires, degrading every tool call — a None answer makes
     every caller fail safe.
 
-    A diff holds whatever bytes its files do. `surrogateescape` keeps each one
-    that is not UTF-8, so `patch_ids` hands git back the diff it printed."""
+    A diff holds whatever bytes its files do, and `patch_ids` has to hand git
+    back the one it printed. `surrogateescape` keeps each byte that is not
+    UTF-8, and decoding here keeps each `\\r`, which `text=True` would not."""
     try:
-        return subprocess.run(['git', '-C', cwd] + list(args), input=input,
-                              capture_output=True, timeout=5,
-                              encoding='utf-8', errors='surrogateescape')
+        r = subprocess.run(['git', '-C', cwd] + list(args), timeout=5,
+                           input=input and input.encode('utf-8', 'surrogateescape'),
+                           capture_output=True)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    r.stdout = r.stdout.decode('utf-8', 'surrogateescape')
+    return r
 
 
 def current_branch(cwd):

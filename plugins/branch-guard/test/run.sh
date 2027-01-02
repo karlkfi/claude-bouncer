@@ -3383,6 +3383,10 @@ numbered "$OVL/other.txt" 30 $'caf\xe8'
 git -C "$OVL" commit -q --amend -am "thirty"
 check "[republish] a local change of one Latin-1 byte -> deny" deny \
   "$(decision_for "$(bash_cmd "$RESET_MAIN")" "$OVL")"
+numbered "$OVL/other.txt" 30 "$LATIN1"$'\r'
+git -C "$OVL" -c core.autocrlf=false commit -q --amend -am "thirty"
+check "[republish] a local change of a line ending -> deny" deny \
+  "$(decision_for "$(bash_cmd "$RESET_MAIN")" "$OVL")"
 
 #     A patch-id never sees the message, so a local reword matched its published
 #     original and the reset dropped the new one (Q227). A rebase carries each
