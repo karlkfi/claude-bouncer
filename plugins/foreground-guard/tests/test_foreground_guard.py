@@ -1982,6 +1982,7 @@ class CoprocTests(unittest.TestCase):
     def test_a_wait_beside_it_is_still_judged(self):
         for cmd in ("coproc ls; sleep 600", "sleep 600; coproc ls",
                     "{ sleep 600; ls & }", "{ ls & sleep 600; }",
+                    "if coproc { true; } then sleep 600; fi",
                     "coproc N { ls; }; sleep 600", "coproc ls && sleep 600"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(run_hook(cmd)[0], "deny")

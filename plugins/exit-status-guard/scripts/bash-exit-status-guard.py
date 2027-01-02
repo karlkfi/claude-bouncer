@@ -1082,9 +1082,12 @@ def last_statement(segs):
     the subshell itself yields, which is the same question one level down. A
     `}`, `fi`, `done` or `esac` after a `&` is no statement of its own.
     """
-    while len(segs) > 1 and next_op(segs[-2].post_ops) == '&' \
-            and COMPOUND_CLOSERS.issuperset(segs[-1].tokens):
-        segs = segs[:-1]
+    end = len(segs)
+    while end > 1 and next_op(segs[end - 1].post_ops) != '&' \
+            and COMPOUND_CLOSERS.issuperset(segs[end - 1].tokens):
+        end -= 1
+    if segs and next_op(segs[end - 1].post_ops) == '&':
+        segs = segs[:end]
     start, backgrounded = 0, False
     for i, seg in enumerate(segs):
         op = next_op(seg.post_ops)

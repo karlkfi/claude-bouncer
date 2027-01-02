@@ -2612,10 +2612,16 @@ def _background_coprocs(tokens):
 
     Both run X in a background subshell and have status 0. ``around`` holds
     what ends each compound the current token is inside, and '&' for a coproc,
-    which ends at the first separator outside any compound of its own.
+    which ends at the first separator outside any compound of its own, or at a
+    `then`, `do`, `else` or `elif` there.
     """
-    given, tokens = tokens, split_operator_runs(tokens)
-    out, around, held, skip = [], [], collections.Counter(), 0
+    given, tokens, joined = tokens, [], set()
+    for t in given:
+        parts = split_operator_runs([t])
+        if not SEPARATORS.issuperset(parts):      # `<(` and `<>` stay whole
+            joined.update(range(len(tokens) + 1, len(tokens) + len(parts)))
+        tokens += parts
+    out, around, held, skip, size = [], [], collections.Counter(), 0, 0
 
     def enter(end):
         around.append(end)
@@ -2664,8 +2670,14 @@ def _background_coprocs(tokens):
             enter(_COMPOUND_ENDS[t])
         elif held[t]:
             leave(t)
-        out.append(t)
-    return given if out == tokens else out + ['&', '}'] * held['&']
+        elif t in ('then', 'do', 'else', 'elif'):
+            leave(None)
+        if i in joined and len(out) == size:
+            out[-1] += t
+        else:
+            out.append(t)
+        size = len(out)
+    return out + ['&', '}'] * held['&'] if skip else given
 
 
 # -------------------------------------------------- command-head normalising

@@ -10739,6 +10739,9 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
                           ("cd ..; coproc cat x", "ask"),
                           ("coproc N { cd ..; cat x; }", "ask"),
                           ("F=../x; coproc cat $F", "ask"),
+                          ("if coproc { true; } then cd ..; fi; cat x", "ask"),
+                          ("while coproc (true) do cd ..; break; done; cat x",
+                           "deny"),
                           # A `cd` in one stays there.
                           ("coproc cd ..; cat x", "allow"),
                           ("coproc N { cd ..; }; cat x", "allow"),

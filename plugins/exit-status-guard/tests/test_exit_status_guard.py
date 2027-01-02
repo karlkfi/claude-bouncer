@@ -1828,6 +1828,9 @@ class TestCoproc(unittest.TestCase):
         reg = shipped_registry()
         for cmd, want in (('coproc make check', True),
                           ('{ make check & }', True),
+                          ('{ { make check & }; }', True),
+                          ('{ if true; then make check & fi; }', True),
+                          ('{ { make check & }; wait; }', False),
                           ('if true; then make check & fi', True),
                           ('{ make check & wait; }', False),
                           ('{ make check; }', False),

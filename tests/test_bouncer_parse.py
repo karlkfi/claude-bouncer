@@ -1935,6 +1935,13 @@ class CoprocTests(unittest.TestCase):
         ("coproc case a in (b) c;; if) d;; e) coproc f;; esac; g",
          "{ case a in ( b ) c ; ; if ) d ; ; e ) { f & } ; ; esac & } ; g"),
         ("coproc case a in esac; b", "{ case a in esac & } ; b"),
+        # bash needs no separator between a compound's end and these.
+        ("if coproc { a; } then b; fi", "if { { a ; } & } then b ; fi"),
+        ("if a; then coproc N (b) else c; fi",
+         "if a ; then { ( b ) & } else c ; fi"),
+        ("if a; then b; elif coproc if c; then d; fi then e; fi",
+         "if a ; then b ; elif { if c ; then d ; fi & } then e ; fi"),
+        ("while coproc ((1)) do a; done", "while { ( ( 1 ) ) & } do a ; done"),
         ("coproc N until a; do b; done", "{ until a ; do b ; done & }"),
         # Where it can stand, and what it can hold.
         ("case a in (b) coproc c;; d) coproc e; esac; f",
@@ -1964,6 +1971,12 @@ class CoprocTests(unittest.TestCase):
         for command, want in self.REWRITTEN:
             with self.subTest(command=command):
                 self.assertEqual(want.split(' '), self._rewrite(command))
+
+    def test_a_run_that_holds_a_redirect_stays_whole(self):
+        self.assertEqual(
+            ['{', 'a', '<(', 'b', ')', '<>', 'c', '&', '}', ';', 'd', '>(', 'e',
+             ')'],
+            bp.separate_keywords(bp.lex("coproc a <(b) <> c; d >(e)")))
 
     def test_any_other_word_is_left_alone(self):
         for command in self.ALONE:
