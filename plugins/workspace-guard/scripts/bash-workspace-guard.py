@@ -5101,7 +5101,13 @@ def resolve_native_path(raw, cwd):
 #   launder   — name of a signalling command whose target could have come from a
 #               pattern (see signal_command), else None.
 #   patterns  — (text, anchored) for every pid-source pattern collected.
-KillFacts = collections.namedtuple('KillFacts', ['signal', 'launder', 'patterns'])
+#   guarded   — whether a guarded command was seen anywhere, a body included.
+#               The `guarded` returned beside this leaves bodies out, since one
+#               must not earn the string an `allow`; a withheld `allow` is put
+#               back as a deny on this one (Q549).
+KillFacts = collections.namedtuple(
+    'KillFacts', ['signal', 'launder', 'patterns', 'guarded'],
+    defaults=(False,))
 
 
 class ScriptWrites:
@@ -6743,7 +6749,10 @@ def analyze_command(cmd, ctx, base_cwd, depth=0, suppressed=None):
                                               scripts=scripts)
     if not kf.signal and scripts.authored():
         kf = kf._replace(signal=INTERPRETER_SIGNAL)
-    if suppressed is not None and guarded and kf.signal:
+    # A shell word alone carries the interpreter's signal, so a readable body
+    # would stand in for both halves.
+    if suppressed is not None and kf.signal and (
+            guarded or kf.guarded and kf.signal != INTERPRETER_SIGNAL):
         suppressed.append(kf.signal)
     if kf.launder and kf.patterns and not any(a for _, a in kf.patterns):
         texts = list(dict.fromkeys(t for t, _ in kf.patterns))
@@ -6813,7 +6822,8 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
     bare = [kf for kf in facts
             if kf.patterns and not any(a for _, a in kf.patterns)]
     return outside, guarded, KillFacts(
-        signal, launder, [p for kf in bare or facts for p in kf.patterns])
+        signal, launder, [p for kf in bare or facts for p in kf.patterns],
+        facts[0].guarded)
 
 
 def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
@@ -7837,6 +7847,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     # A reading that skips an operand leaves this to the one that skips none:
     # no name is stable in it that is not stable, or unset, in the other. So
     # does one that judges the groups from another cwd: the walk finds its own.
+    seen = guarded
     if subst_depth < MAX_SUBST_DEPTH and all(reading.taken) and not place:
         for body, body_cwd, body_cwd_unknown in every_cwd(substitution_bodies(
                 cmd, base_cwd, base_cwd_unknown, stable_vars,
@@ -7856,6 +7867,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
             signal = merge_nested_signal(signal, sub_kf.signal)
             launder = launder or sub_kf.launder
             patterns.extend(sub_kf.patterns)
+            seen = seen or sub_kf.guarded
 
     # Shell `-c` and `eval` bodies (Q61, Q399). A body is an ordinary command
     # string that arrived inside one token, so it gets the same treatment as a
@@ -7882,6 +7894,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         signal = merge_nested_signal(signal, b_kf.signal)
         launder = launder or b_kf.launder
         patterns.extend(b_kf.patterns)
+        seen = seen or b_kf.guarded
 
     # A command `find` runs (Q237) is a command string rebuilt from its words,
     # treated as a shell `-c` body is. Past the cap it goes unread, so the
@@ -7900,7 +7913,8 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         signal = merge_nested_signal(signal, f_kf.signal)
         launder = launder or f_kf.launder
         patterns.extend(f_kf.patterns)
-    return outside, guarded, KillFacts(signal, launder, patterns)
+        seen = seen or f_kf.guarded
+    return outside, guarded, KillFacts(signal, launder, patterns, seen)
 
 
 def handle_bash(data):
@@ -9227,8 +9241,10 @@ def ps_analyze_command(cmd, ctx, base_cwd, depth=0, suppressed=None):
     carries the same reading: what cleared `guarded`, so the emit site can tell
     a withheld verdict from having nothing to say. (Q74)
     """
-    offenders, guarded, signal = _ps_analyze_command(cmd, ctx, base_cwd, depth)
-    if suppressed is not None and guarded and signal:
+    offenders, guarded, signal, seen = _ps_analyze_command(
+        cmd, ctx, base_cwd, depth)
+    if suppressed is not None and signal and (
+            guarded or seen and signal != INTERPRETER_SIGNAL):
         suppressed.append(signal)
     return offenders, guarded and not signal
 
@@ -9261,17 +9277,19 @@ def ps_subexpression_marks(expandable_text, toks):
 
 
 def _ps_analyze_command(cmd, ctx, base_cwd, depth=0, base_cwd_unknown=False):
-    """Analyze one PowerShell string; returns `(offenders, guarded, signal)`."""
+    """Analyze one PowerShell string; returns `(offenders, guarded, signal,
+    seen)`, where `seen` is `guarded` with the bodies counted in, as
+    `KillFacts.guarded` is."""
     if not cmd.strip():
-        return [], False, None
+        return [], False, None, False
     expandable_text = ps_strip_here_strings(cmd, literal_only=True)
     stripped = ps_strip_here_strings(cmd)
     if expandable_text is None or stripped is None:
-        return [], False, None                # open here-string -> defer
+        return [], False, None, False         # open here-string -> defer
     bodies = ps_subexpressions(expandable_text)[1]
     toks = ps_tokenize(ps_subexpressions(stripped)[0])
     if toks is None:
-        return [], False, None                # open quote -> defer
+        return [], False, None, False         # open quote -> defer
 
     # A relative path inside a subexpression resolves where the subexpression
     # sits, which a `Set-Location` earlier in the string has already moved --
@@ -9330,13 +9348,15 @@ def _ps_analyze_command(cmd, ctx, base_cwd, depth=0, base_cwd_unknown=False):
     # body's cwd is known (Q266).
     if marks is None and moved:
         sub_cwd = [(base_cwd, True)] * len(bodies)
+    seen = guarded
     if depth < MAX_SUBST_DEPTH:
         for body, (b_cwd, b_unknown) in zip(bodies, sub_cwd):
-            sub_off, _, sub_sig = _ps_analyze_command(body, ctx, b_cwd,
-                                                      depth + 1, b_unknown)
+            sub_off, _, sub_sig, sub_seen = _ps_analyze_command(
+                body, ctx, b_cwd, depth + 1, b_unknown)
             offenders.extend(sub_off)
             signal = merge_nested_signal(signal, sub_sig)
-    return offenders, guarded, signal
+            seen = seen or sub_seen
+    return offenders, guarded, signal, seen
 
 
 def handle_powershell(data):

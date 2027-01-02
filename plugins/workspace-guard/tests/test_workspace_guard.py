@@ -10693,6 +10693,27 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
                               out["permissionDecisionReason"], cmd)
             self.assertIsNone(self._run(cmd, "default"), cmd)
 
+    def test_a_command_wholly_inside_a_body(self):
+        for cmd in ("bash -c 'ls sub | xargs rm'", "eval 'ls sub | xargs rm'",
+                    "bash -c 'cat in.txt; ls sub | xargs rm'",
+                    "bash -c 'cat in.txt; kill 12'",
+                    """bash -c 'bash -c "ls sub | xargs rm"'""",
+                    'echo "$(ls sub | xargs rm)"',
+                    "find . -maxdepth 0 -exec sh -c 'ls sub | xargs rm' \\;"):
+            for mode in ("auto", "acceptEdits", "bypassPermissions"):
+                with self.subTest(cmd=cmd, mode=mode):
+                    out = self._run(cmd, mode)
+                    self.assertIsNotNone(out)
+                    self.assertEqual(
+                        "deny", out["hookSpecificOutput"]["permissionDecision"])
+            self.assertIsNone(self._run(cmd, "default"), cmd)
+
+    def test_a_body_with_half_of_it_stays_silent(self):
+        for cmd in ("bash -c 'cat in.txt'", "bash -c 'kill 12'",
+                    "bash -c 'ls sub | xargs echo'", 'echo "$(cat in.txt)"'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self._run(cmd, "auto"))
+
     def test_an_xargs_of_an_unjudged_command_in_a_body_stays_silent(self):
         self.assertIsNone(
             self._run("cat in.txt; bash -c 'ls sub | xargs echo'", "auto"))
@@ -10929,6 +10950,13 @@ class PowerShellSuppressionEscalationTests(unittest.TestCase):
     def test_a_kill_keeps_deferring_where_defer_blocks(self):
         for mode in ("manual", "dontAsk", "plan", None):
             self._decision(self.KILL, "defer", permission_mode=mode)
+
+    def test_a_kill_and_a_read_in_one_subexpression(self):
+        for mode in ("auto", "acceptEdits", "bypassPermissions"):
+            self._decision("$(%s)" % self.KILL, "deny", permission_mode=mode)
+        self._decision("$(%s)" % self.KILL, "defer", permission_mode="default")
+        for cmd in ("$(Stop-Process -Id 1234)", "$(Get-Content .\\in.txt)"):
+            self._decision(cmd, "defer", permission_mode="auto")
 
     def test_interpreter_code_is_opt_in_here_too(self):
         self._decision(self.INTERPRETED, "defer", permission_mode="auto")
