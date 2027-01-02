@@ -1163,6 +1163,9 @@ The verdict turns on whether the refusal can carry a rewrite the agent applies i
 
 Where one command holds several of these, in any order, interpreter code yields to the other three, so it never hides their `deny`.
 
+It takes two halves: one of these constructs, and a command the hook judges.
+Either half may sit in a `-c` or `eval` body, a command `find` runs or a substitution, so `bash -c 'ls sub | xargs rm'` is denied as `ls sub | xargs rm` is.
+
 The first three have a mechanical fix, so asking a person would spend their attention on a question whose answer is already in the reason.
 For a `sh -c` body the fix is the split itself: the escalation fires only when the body shares a string with a guarded command, and the `docker exec` or `ssh` call on its own defers and runs, so an `ask` on the joined string protected nothing the split does not also release.
 Over 2026-10-02 to 2026-11-01 this machine's transcripts held 61 of those asks, every one a container or remote call (`docker run`, `docker exec`, `kubectl run`/`exec`) and none an untracked cwd.
