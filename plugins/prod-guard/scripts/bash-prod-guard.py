@@ -523,23 +523,35 @@ def _tokenize(raw, depth=0):
     whole = shell_stdin_as_c(raw)
     raw = _strip_comments(strip_heredoc_bodies(whole, expanded, unterminated))
     spans = []
-    bodies = command_substitutions(raw, spans=spans)
+    bodies = stripped = command_substitutions(raw, spans=spans)
+    every = expanded
     if bodies and '<<' in whole:
         # A body is tokenized on its own, so it needs its own heredocs whole: a
         # `<<F` with no closing line takes the quote after it (Q526).
-        own, open_ = [], []
+        own = []
         kept = command_substitutions(strip_heredoc_bodies(
-            whole, own, open_, own_level_only=True))
+            whole, own, own_level_only=True))
         if len(kept) == len(bodies):
-            bodies, expanded, unterminated = kept, own, open_
-    bodies = bodies[:_SUBST_MAX]
+            bodies, expanded = kept, own
+
+    def read(idx):
+        """One body's tokens. bash runs the lines of a backtick body ahead of
+        one it cannot parse, so one that does not lex is read with its heredocs
+        stripped instead, and their text beside it."""
+        nonlocal expanded
+        found = _tokenize_body(bodies[idx], depth, deep)
+        if found is None and bodies is not stripped:
+            expanded = every
+            found = _tokenize_body(stripped[idx], depth, deep)
+        return found
+
     sentinels = _subst_sentinels(raw)
-    masked = _mask_substitutions(raw, spans[:len(bodies)], sentinels)
+    spans = spans[:_SUBST_MAX]
+    masked = _mask_substitutions(raw, spans, sentinels)
     masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))
     try:
         tokens = _Tokens(_hoist_substitutions(_lex_semicolons(masked), raw,
-                                              spans, bodies, sentinels, depth,
-                                              deep))
+                                              spans, read, sentinels))
         # Every body is stripped above, so the ones this guard still has to see
         # come back through the out-lists and are appended as their own
         # segments: the ones bash would EXPAND, and the ones whose terminator
@@ -648,11 +660,11 @@ class _HoistSep(str):
 _HOISTED = _HoistSep(';')
 
 
-def _hoist_substitutions(tokens, raw, spans, bodies, sentinels, depth, deep):
-    """Restore every masked word and insert each substitution body it held,
-    tokenized, ahead of the simple command the word belongs to. A marker
-    inside a comment never reaches a token, so a commented-out substitution
-    stays unjudged, as bash leaves it unrun.
+def _hoist_substitutions(tokens, raw, spans, read, sentinels):
+    """Restore every masked word and insert the tokens of each substitution
+    body it held, from `read`, ahead of the simple command the word belongs to.
+    A marker inside a comment never reaches a token, so a commented-out
+    substitution stays unjudged, as bash leaves it unrun.
 
     Each body goes in inside `( … )`, since bash runs it in a subshell: what it
     assigns dies there, and `segment_layout` reads the parentheses as running
@@ -675,8 +687,7 @@ def _hoist_substitutions(tokens, raw, spans, bodies, sentinels, depth, deep):
             if '{' in words:
                 seg_start += len(words) - words[::-1].index('{')
             for m in marker.finditer(t):
-                sub_tokens = _tokenize_body(
-                    bodies[ord(m.group(1)) - _SUBST_BASE], depth, deep)
+                sub_tokens = read(ord(m.group(1)) - _SUBST_BASE)
                 if sub_tokens:
                     out[seg_start:seg_start] = ['('] + sub_tokens + [')',
                                                                       _HOISTED]

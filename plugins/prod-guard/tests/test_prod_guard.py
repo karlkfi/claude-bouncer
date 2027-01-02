@@ -2197,6 +2197,14 @@ class HeredocInSubstitutionTests(unittest.TestCase):
         # With its heredoc text left in, this holds a second substitution.
         self.check("deny", "` )\nF\n<<'F'`<(\n$(c)@")
 
+    def test_lines_ahead_of_one_bash_cannot_parse_are_judged(self):
+        # bash parses a backtick body a line at a time, as it runs it.
+        self.check(
+            "deny", "echo `cat <<F\n$(@)\nF\necho it's`",
+            "A=`@ -f - <<'F'\nkind: Namespace\nF\necho \"done`",
+            "echo `cat <<F`\n@",
+            "echo $(cat <<F\na\nF\n) `cat <<F\n$(@)\nF\necho it's`")
+
     def test_a_message_that_only_names_a_command_is_text(self):
         self.check(None, self.MESSAGE % "@", "A=$(%s)" % (self.MESSAGE % "@"),
                    "A=$(cat <<'F'\n$(@)\nF\n)")
