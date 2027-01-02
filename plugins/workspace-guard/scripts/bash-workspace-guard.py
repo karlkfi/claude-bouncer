@@ -6525,7 +6525,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 note((fn,))
             note(word)
             if t == '(':
-                data.append(i > 0 and tokens[i - 1].endswith(_DATA_PARENS)
+                data.append(fn is None and i > 0 and tokens[i - 1].endswith(_DATA_PARENS)
                             and not (tokens[i - 1] == '!' and cmd_pos))
                 if fn is not None:                # `f () ( … )`
                     opened += 1
@@ -6621,7 +6621,9 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
             fn = None
             cmd_pos = t in LEADING_WORDS
         elif not is_operator(t, REDIR) and not is_operator(t, DUP):
-            fn, cmd_pos = None, False
+            # `time` takes `-p` and `--` of its own, and a command after them.
+            fn, cmd_pos = None, cmd_pos and t in ('-p', '--') \
+                and not strip_sh_keywords(cur + [t])
         if is_operator(t, REDIR) or is_operator(t, DUP):
             # An fd number written immediately before a redirect/dup operator
             # (`2>file`, `2>&1`) tokenizes as a bare digit token glued to the

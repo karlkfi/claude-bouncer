@@ -10758,6 +10758,21 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
         self.assertEqual("deny", self._decision(
             "! (for i; do cd ..; done; cat x)"))
 
+    def test_a_group_behind_time_or_a_function_name_is_no_array(self):
+        loop = "for i in 1 2; do cat x; cd ..; done"
+        for cmd in ("time -p ! (%s)", "time -- ! (%s)", "time -p -- ! (%s)",
+                    "! time -p ! (%s)", "if time -p ! (%s); then true; fi",
+                    "function f? (%s); f?", "function f@ (%s); f@",
+                    "function f+ (%s); f+", "function f! (%s); f!",
+                    "function f= (%s); f=", "f?() (%s); f?",
+                    "time -p %s", "time -- %s", "time -p { %s; }"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd % loop))
+        for cmd in ("echo -p " + loop, "time -p a=(for b); cat x",
+                    "a=(-p for i); cat x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("allow", self._decision(cmd))
+
     def test_what_a_coproc_runs_is_judged(self):
         for cmd, want in (("coproc cat ../x", "ask"),
                           ("coproc cat ../x | cat", "ask"),
