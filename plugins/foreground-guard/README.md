@@ -385,7 +385,8 @@ All failure directions follow from the guard's job:
 
 - **Infrastructure errors fail open** (bad JSON, unreadable config, unexpected exception → silent defer): a productivity guard must never break the session.
 - **Unknown durations fail toward friction** (`sleep $N` blocks): a false positive costs the agent one retry; a false negative parks the main thread. The reason asks for the literal duration rather than routing the question at a human, who sees the same unexpanded `$N` and can resolve it no better.
-- **Parsing uncertainty defers**: unlike a security guard, a missed poll costs waiting, not an outage — so unparseable commands pass rather than guess.
+- **Parsing uncertainty defers**: unlike a security guard, a missed poll costs waiting, not an outage — so a command it cannot parse passes rather than guess.
+  Where a quote never closes, the lines bash runs before it are still judged.
 
 ## Limitations
 

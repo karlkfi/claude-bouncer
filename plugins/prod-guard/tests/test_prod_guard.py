@@ -2239,7 +2239,11 @@ class HeredocInSubstitutionTests(unittest.TestCase):
             "deny", "echo `cat <<F\n$(@)\nF\necho it's`",
             "A=`@ -f - <<'F'\nkind: Namespace\nF\necho \"done`",
             "echo `cat <<F`\n@",
-            "echo $(cat <<F\na\nF\n) `cat <<F\n$(@)\nF\necho it's`")
+            "echo $(cat <<F\na\nF\n) `cat <<F\n$(@)\nF\necho it's`",
+            "echo `cat <<F\na\nF\n@\necho it's`",
+            "echo `echo \"\\`c <<F\n\n\\`\"\ncat <<G\n$(@)\nG\nc\n<<Q`",
+            "git commit -m \"`cat <<F\na\nF\necho \"\\`@ -f - <<G\n\nG\\`\""
+            "\n<<Q`\"")
 
     def test_a_message_that_only_names_a_command_is_text(self):
         self.check(None, self.MESSAGE % "@", "A=$(%s)" % (self.MESSAGE % "@"),
@@ -7875,6 +7879,21 @@ class MissingSeparatorTests(unittest.TestCase):
             ("bash -c 'coproc @'", "deny"), ("coproc bash <<< '@'", "deny"),
             ("C=PROD; coproc K $C", "deny"), ("echo coproc @", None),
             ("'coproc' @", None))])
+
+    def test_the_lines_before_a_quote_that_never_closes(self):
+        self.check([(row.replace("@", "K PROD"), want) for row, want in (
+            ('@\necho "', "deny"), ("ls\n@\necho 'a\nb", "deny"),
+            ("bash -c '@\necho \"'", "deny"), ("bash <<'E'\n@\necho \"\nE", "deny"),
+            ('echo `@\necho "`', "deny"), ('@; echo "', None),
+            ('ls "$(echo "it\'s")"\n@\necho \'a', "deny"),
+            ('ls "${x:-"it\'s"}"\n@\nls "${x:-"it\'s"}"', "deny"),
+            ('@\necho "${x:-it\'s}" "$(echo "it\'s")" $(cat <<\'E\'\nok\nE\n)}"', "deny"),
+            ('bash -c "true"\n@\necho ) $(cat <<E\nit\'s\nE\n)}"\n'
+             'echo \'x\' cat <<E\n$(\nE\n)"', "deny"),
+            ('{ @\necho "', None), ('echo "\n@', None))])
+        self.assertIn("quote that never closes",
+                      run_hook(
+            "kubectl delete ns x --context %s\necho \"" % self.P)[1])
 
     def test_a_target_set_at_the_end_of_the_body(self):
         for head in ("for i do", "while [[ -n $Q ]] do"):

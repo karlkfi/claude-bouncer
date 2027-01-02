@@ -420,6 +420,7 @@ python3 scripts/friction-report.py --since 30d --repo gateway --top 20
 
 ## Limitations
 
+- **A command with a quote that never closes is judged up to the last line bash runs before it.** Where no line ran, as in `kubectl delete ns x; echo "`, the guard defers.
 - **False negatives are possible; treat the guard as a net, not a wall.** Only the listed tools are covered — a mutation through an uncovered CLI (a vendor CLI, `pulumi env`, `ansible-pull`) or through a script/Makefile that the command merely names (`make deploy`, `./scripts/release.sh`) is invisible to the hook.
   Wrapped commands that resolve their own targets are usually the *safe* path — the guard exists for the ad-hoc commands.
 - **A command name bash builds at run time is not judged.** `$(echo kubectl) delete ns payments` runs `kubectl`, and the guard sees only a name it cannot read, so it defers to your permission settings. A command behind a substitution, `$(prefix) kubectl delete …`, defers too.

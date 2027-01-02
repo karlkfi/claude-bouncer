@@ -1968,6 +1968,29 @@ class MissingSeparatorTests(unittest.TestCase):
                 self.assertIsNone(run_hook(row.replace("@", "sleep 600"))[0])
 
 
+class UnclosedQuoteTests(unittest.TestCase):
+    """bash runs the lines before a quote that never closes (Q520)."""
+
+    def test_the_lines_before_it(self):
+        for cmd, want in (('sleep 600\necho "', "deny"),
+                          ("bash -c 'sleep 600\necho \"'", "deny"),
+                          ('echo `sleep 600\necho "`', "deny"),
+                          ('ls "$(echo "it\'s")"\nsleep 600\necho \'a', "deny"),
+                          ('ls "$(echo "it\'s")"\nsleep 600\nls "$(echo "it\'s")"',
+                           "deny"),
+                          ('sleep 600\necho "${x:-it\'s}" "$(echo "it\'s")" $(cat <<\'E\'\nok\nE\n)}"', "deny"),
+                          ('sleep 600; echo "', None),
+                          ('{ sleep 600\necho "', None),
+                          ('echo "\nsleep 600', None), ('ls\necho "', None)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(run_hook(cmd)[0], want)
+        self.assertEqual("deny", run_hook(
+            "scripts/gate.sh\necho '", config=GATE_CFG)[0])
+        self.assertEqual("deny", run_hook(
+            'scripts/gate.sh\necho "${x:-it\'s}" "$(echo "it\'s")" $(cat <<\'E\'\nok\nE\n)}"',
+            config=GATE_CFG)[0])
+
+
 class CoprocTests(unittest.TestCase):
     """bash runs what follows `coproc` in the background (Q553)."""
 
