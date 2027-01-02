@@ -2000,6 +2000,71 @@ class CoprocTests(unittest.TestCase):
                     count, bp.separate_keywords(tokens).count('&'))
 
 
+class ReadableLinesTests(unittest.TestCase):
+    """Which lines bash runs ahead of a quote that never closes (Q520). Each
+    row was run in bash 5.3.15 with a stand-in for the numbered command."""
+
+    def test_the_lines_bash_runs(self):
+        for before, after in (
+                ("m 1", ""), ("m 1\nm 2", ""), ("{\nm 1\n}", ""),
+                ("m 1 'a\nb'", ""), ("m 1 <<E\nit's\nE", ""),
+                ("m 1 <<'E'\nit's\nE\nm 2", ""),
+                ("m 1 <<E\n" + "it's\n" * 40 + "E\n\n# it's\n", ""), ("# it's\nm 1", ""),
+                ("if true; then\nm 1\nfi", ""), ("m 1 &", ""),
+                ("case a in\na) m 1\n;;\n(b) m 2;; esac", ""),
+                ("f() {\nm 1\n}", ""), ("[[ a ]] && {\nm 1\n}", ""),
+                ("m 1", "m 2; "), ("m 1", "m 2 &&\n"), ("m 1", "m 2 |\n\n"),
+                ("m 1", "m 2 \\\n"), ("m 1", "{ m 2\n"), ("m 1", "(m 2\n"),
+                ("m 1", "if true; then\nm 2\n"),
+                ("m 1", "for i in a; do\nm 2\n"),
+                ("m 1", "case a in a) m 2\n"), ("m 1", "f() {\nm 2\n"),
+                ("m 1", "case a in (a) m 2\n"), ("m 1", "[[ a &&\n"),
+                ("m 1", "x=(a\n"), ("m 1", "echo $(m 2\n"),
+                ("m 1", "((1 +\n"), ("m 1", "{ (m 2)\n")):
+            for tail in ('echo "', "echo '", "echo $'", 'echo "a\nm 3\nm 4'):
+                with self.subTest(before=before, after=after, tail=tail):
+                    self.assertEqual(
+                        before, bp.readable_lines(
+                            "%s\n%s%s" % (before, after, tail)))
+
+    def test_nothing_ran(self):
+        for cmd in ('m 1\n', 'echo "\nm 1', "{ m 1\necho '", '\necho "',
+                    'm 1 |\necho "'):
+            want = cmd if cmd == 'm 1\n' else ''
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bp.readable_lines(cmd))
+
+    def test_a_command_that_can_be_read_is_left_alone(self):
+        for cmd in ('m 1\necho "a\nb"', "cat <<E\nit's\nE\nm 1",
+                    "m 1\n# it's", 'm 1; echo "', "m 1\n{ m 2"):
+            with self.subTest(cmd=cmd):
+                self.assertIs(cmd, bp.readable_lines(cmd))
+
+    def test_a_search_out_of_time_reads_more_not_less(self):
+        bp.readable_lines.cache_clear()
+        self.addCleanup(bp.readable_lines.cache_clear)
+        with mock.patch.object(bp, "_CUT_SECONDS", -1):
+            self.assertEqual('m 1\n{\nm 2 "a"', bp.readable_lines(
+                'm 1\n{\nm 2 "a'))
+
+    def test_a_long_command(self):
+        # Each pass reads the whole text, so their number is what it costs.
+        line = "echo 'x y'\n"
+        for head, tail, most in ((line * 3000, "", 5),
+                                 (line * 1500, "{\n" + line * 1500, 20)):
+            with mock.patch.object(bp, "_CUT_SECONDS", 600), \
+                    mock.patch.object(bp, "_tokens_read",
+                                      wraps=bp._tokens_read) as passes:
+                self.assertEqual(head[:-1], bp.readable_lines(
+                    head + tail + 'echo "'))
+            self.assertLessEqual(passes.call_count, most)
+
+    def test_the_note(self):
+        note = bp.note_open_quote
+        self.assertEqual("no.", note("no.", "m 1\nm 2"))
+        self.assertIn("quote that never closes", note("no.", 'm 1\necho "'))
+
+
 class OperatorTests(unittest.TestCase):
     """The operator half of the same quoting rule.
 

@@ -103,6 +103,7 @@ from bouncer_parse import (                                    # noqa: E402
     ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, QuoteTrackingLexer,
     _consume_heredoc_body, _skip_balanced_parens, command_substitutions,
     is_assignment, newlines_to_semicolons, note_discarded_writes,
+    note_open_quote, readable_lines,
     separate_keywords, split_assignment, strip_comments, split_operator_runs, strip_heredoc_bodies,
 )
 from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
@@ -889,7 +890,7 @@ def analyze_class_a(raw, cfg, depth=0, piped=False):
     state = {'override': None, 'slept': False}
     if depth > 3:
         return findings, None, False
-    raw = shell_stdin_as_c(raw)
+    raw = shell_stdin_as_c(readable_lines(raw))
 
     expanded = []
     raw, bodies, marker_re = mask_substitutions(
@@ -1112,7 +1113,7 @@ def simple_commands(raw, depth=0):
     the string does not tokenize — the caller defers rather than guess."""
     if depth > 3:
         return []
-    raw = shell_stdin_as_c(raw)
+    raw = shell_stdin_as_c(readable_lines(raw))
     expanded = []
     masked, bodies, marker_re = mask_substitutions(
         strip_heredoc_bodies(raw, expanded), raw)
@@ -1313,6 +1314,7 @@ def main():
         decision = 'deny'
     if decision == 'deny':
         reason = note_discarded_writes(reason + ' ' + deny_tail(), command)
+    reason = note_open_quote(reason, command)
     print(json.dumps({'hookSpecificOutput': {
         'hookEventName': 'PreToolUse',
         'permissionDecision': decision,

@@ -241,7 +241,7 @@ The skip is deliberately narrow, because it is the one lever that could hide a r
 
 ### Why defer, not allow, for everything else
 
-Same reasoning as the siblings: unparseable commands, uncovered tools, and read-only verbs hand control back to the normal permission flow — the user is no worse off than without the hook.
+Same reasoning as the siblings: commands it cannot parse, uncovered tools, and read-only verbs hand control back to the normal permission flow — the user is no worse off than without the hook.
 Fail-open applies to *infrastructure* failures only: hook input that is not JSON, a config file that is missing or damaged, a hook that cannot start.
 The *security* decision is where the guard fails closed.
 

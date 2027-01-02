@@ -7812,6 +7812,16 @@ class MissingSeparatorTests(unittest.TestCase):
             ("C=PROD; coproc K $C", "deny"), ("echo coproc @", None),
             ("'coproc' @", None))])
 
+    def test_the_lines_before_a_quote_that_never_closes(self):
+        self.check([(row.replace("@", "K PROD"), want) for row, want in (
+            ('@\necho "', "deny"), ("ls\n@\necho 'a\nb", "deny"),
+            ("bash -c '@\necho \"'", "deny"), ("bash <<'E'\n@\necho \"\nE", "deny"),
+            ('echo `@\necho "`', "deny"), ('@; echo "', None),
+            ('{ @\necho "', None), ('echo "\n@', None))])
+        self.assertIn("quote that never closes",
+                      run_hook(
+            "kubectl delete ns x --context %s\necho \"" % self.P)[1])
+
     def test_a_target_set_at_the_end_of_the_body(self):
         for head in ("for i do", "while [[ -n $Q ]] do"):
             self.check([("C=kind-ci; %s K $C; C=PROD; done" % head, "deny"),

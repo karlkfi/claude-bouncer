@@ -1822,6 +1822,23 @@ class TestMissingSeparator(unittest.TestCase):
                     row.replace('@', 'make check'), False, shipped_registry()))
 
 
+class TestUnclosedQuote(unittest.TestCase):
+    """bash runs the lines before a quote that never closes (Q520)."""
+
+    def test_the_lines_before_it(self):
+        reg = shipped_registry()
+        for cmd, want in (
+                ('make check | tail\necho "', True),
+                ('make check; git push\necho "', True),
+                ("bash -c 'make check | tail\necho \"'", True),
+                ('make check | tail; echo "', False),
+                ('{ make check | tail\necho "', False),
+                ('echo "\nmake check | tail', False),
+                ('make check && git push\necho "', False)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, bool(pg.decide(cmd, False, reg)))
+
+
 class TestCoproc(unittest.TestCase):
     """`coproc X` is judged as the `X &` it is (Q553)."""
 

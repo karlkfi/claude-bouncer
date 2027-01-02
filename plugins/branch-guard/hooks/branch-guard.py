@@ -133,7 +133,7 @@ from bouncer_parse import (                                   # noqa: E402
     ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, PUNCT_CHARS, QuotedStr, _ansi_c_end,
     _arith_end, _comment_free_end, _dq_expansion_end, _scan_backticks, _subscript_end,
     command_substitutions, is_assignment, is_operator, lex, note_discarded_writes,
-    process_substitutions, separate_keywords, split_assignment, split_operator_runs, strip_comments,
+    note_open_quote, process_substitutions, readable_lines, separate_keywords, split_assignment, split_operator_runs, strip_comments,
     strip_sh_keywords,
 )
 from bouncer_grants import load_grants, record_grants         # noqa: E402
@@ -4091,6 +4091,7 @@ def emit(decision, reason):
         reason = GUARD_PREFIX + reason
     if decision == 'deny':
         reason = note_discarded_writes(reason, _bash_command)
+    reason = note_open_quote(reason, _bash_command)
     out = {
         "hookEventName": "PreToolUse",
         "permissionDecision": decision,
@@ -4237,7 +4238,7 @@ def judged_body(body, env, seg_cwd, cwd, ctx, depth):
     """The `ask`/`ask-shared`/DENY_ROUTES verdicts in a body bash runs as a
     command of its own, judged from `seg_cwd`, none of them liftable, so a
     body never grants an allow."""
-    text = command_text(shell_stdin_as_c(body))
+    text = command_text(shell_stdin_as_c(readable_lines(body)))
     masked, funsubs = mask_funsubs(text)
     try:
         tokens = tokenize(masked)
@@ -4466,6 +4467,8 @@ def main():
         # Drop heredoc bodies before lexing so their (data) contents aren't
         # parsed as command segments — a large heredoc would otherwise split
         # into foreign segments and defer an all-git chain (see strip_heredocs).
+        whole, cmd = cmd, readable_lines(cmd)
+        partial = cmd != whole            # an `allow` speaks for every line
         cmd = command_text(shell_stdin_as_c(cmd))
         # The segments read each funsub as one word, so the cwd walk can
         # follow it. `hides_commands` is what `has_shell_substitution` would
@@ -4535,6 +4538,8 @@ def main():
                         and not hides_commands)
             override = override_reason(segments) if liftable else None
             if override:
+                if partial:
+                    return
                 emit('allow', f"{asks[0][0]} — {OVERRIDE_VAR} is set "
                               f"({override}), so branch-guard allowed it.")
                 return
@@ -4554,7 +4559,7 @@ def main():
             # operator would run code the classifier never saw, so it can't ride
             # along into an auto-approve — defer (the protective `ask` above is
             # left untouched).
-            if hides_commands:
+            if hides_commands or partial:
                 return
             # Name the branch only where every git/gh segment agreed on one:
             # after a `cd` or a `-C` the segments can sit in different trees,

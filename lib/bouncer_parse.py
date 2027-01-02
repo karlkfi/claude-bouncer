@@ -41,10 +41,12 @@ repository root; `scripts/sync-lib.py` copies it into each plugin, and CI fails
 if a copy has drifted. Edit the root copy, never a vendored one.
 """
 import collections
+import functools
 import io
 import itertools
 import re
 import shlex
+import time
 
 
 # ---------------------------------------------------------------- constants
@@ -2433,11 +2435,15 @@ def lex(text):
     comment at a mid-word `#`, which bash does not. `strip_comments` has already
     applied bash's actual rule.
     """
+    return list(_lexer(text))
+
+
+def _lexer(text):
     lx = QuoteTrackingLexer(text, posix=True, punctuation_chars=';()<>|&\n')
     lx.whitespace_split = True
     lx.whitespace = lx.whitespace.replace('\n', '')
     lx.commenters = ''
-    return list(lx)
+    return lx
 
 
 def split_operator_runs(tokens):
@@ -2715,6 +2721,104 @@ def _background_coprocs(tokens):
     return out + ['&', '}'] * held['&'] if skip else given
 
 
+# ------------------------------------------- a quote that never closes (Q520)
+
+# Past this the cut is not looked for, and every line is judged.
+_CUT_SECONDS = 3
+
+
+@functools.lru_cache(maxsize=8)       # a guard asks again for its reason
+def readable_lines(cmd):
+    """``cmd``, or the lines bash runs of it where a quote never closes.
+
+    Bash reads a command line by line, so it has run what stands before the
+    line, or the unfinished compound command, that holds the quote. That part
+    is '' where the first line holds it. Where the part cannot be found, the
+    quote is closed at the end, so a guard judges more than bash runs.
+    """
+    if '\n' not in cmd or not any(c in cmd for c in '\'"`'):
+        return cmd
+    tokens, whole = _tokens_read(cmd)
+    if whole:
+        return cmd
+    end = _without_newlines(tokens[:max(0, _last_line_end(tokens))])
+    if not end:
+        return ''
+    deadline = time.monotonic() + _CUT_SECONDS
+    ends = [i for i, c in enumerate(cmd) if c == '\n']
+    low, high, step = 0, len(ends), 1
+    while high - low > 1 and time.monotonic() < deadline:
+        mid = max(high - step, (low + high) // 2)      # it is often near the end
+        step *= 4
+        tokens, whole = _tokens_read(cmd[:ends[mid]])
+        if _without_newlines(tokens) < end + whole:
+            low = mid
+        else:
+            high = mid
+    part = cmd[:ends[low]]
+    if high - low == 1:
+        tokens, whole = _tokens_read(part)
+        if whole and _without_newlines(tokens) == end:
+            return part
+    return next((cmd + q for q in '"\'' if _tokens_read(cmd + q)[1]), part)
+
+
+def _without_newlines(tokens):
+    """How many of ``tokens`` are left with the newlines at the end dropped,
+    so a heredoc body or a blank line adds none."""
+    n = len(tokens)
+    while n and tokens[n-1] == '\n':
+        n -= 1
+    return n
+
+
+def _tokens_read(cmd):
+    """The tokens of ``cmd`` up to a quote that never closes, each operator its
+    own, and whether that is all of them."""
+    tokens = []
+    try:
+        for token in _lexer(strip_comments(strip_heredoc_bodies(cmd))):
+            tokens.append(token)
+    except ValueError:
+        return split_operator_runs(tokens), False
+    return split_operator_runs(tokens), True
+
+
+def _last_line_end(tokens):
+    """Index of the last newline in ``tokens`` that ends a command, or -1."""
+    around, last, before = [], -1, ''
+    for i, t, state in word_states(tokens):
+        top = around[-1] if around else ''
+        operator = _is_operator_run(t)
+        if state == 'test':
+            if t == ']]' and _is_plain(t):
+                around.pop()
+        elif operator:
+            if t == '\n':
+                if not around and before not in ('&&', '||', '|', '|&'):
+                    last = i
+                continue
+            if t == '(' and state != 'pattern':
+                around.append(')')
+            elif t == ')' and top == ')':
+                around.pop()
+        elif state in ('head', 'gap') and _is_plain(t):
+            if t in _COMPOUND_ENDS:
+                around.append(_COMPOUND_ENDS[t])
+            elif t == top:
+                around.pop()
+        before = t if operator else ''
+    return last
+
+
+def note_open_quote(reason, cmd):
+    """``reason``, saying so where a later line of ``cmd`` leaves a quote open."""
+    if readable_lines(cmd) == cmd:
+        return reason
+    return reason + (' A later line of this command has a quote that never '
+                     'closes, so that needs fixing too.')
+
+
 # -------------------------------------------------- command-head normalising
 
 def split_assignment(token, append_is_operator=True):
@@ -2929,7 +3033,7 @@ def discarded_writes(cmd):
     """
     try:
         tokens = split_operator_runs(
-            lex(strip_heredoc_bodies(strip_comments(cmd))))
+            lex(strip_heredoc_bodies(strip_comments(readable_lines(cmd)))))
     except ValueError:
         return []
     found, seg = [], []

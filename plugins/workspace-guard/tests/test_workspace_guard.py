@@ -10785,6 +10785,20 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("allow", self._decision(cmd))
 
+    def test_the_lines_before_a_quote_that_never_closes(self):
+        for cmd, want in (('cat ../x\necho "', "ask"),
+                          ("ls\ncat ../x\necho 'a\nb", "ask"),
+                          ("bash -c 'cat ../x\necho \"'", "ask"),
+                          ('cd ..\ncat x\necho "', "ask"),
+                          ('echo `cat ../x\necho "`', "ask"),
+                          ('cat ../x; echo "', None),
+                          ('{ cat ../x\necho "', None),
+                          ('echo "\ncat ../x', None),
+                          # An `allow` would speak for the lines not read.
+                          ('cat x\necho "', None), ("cat x\nls", "allow")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(want, self._decision(cmd))
+
     def test_what_a_coproc_runs_is_judged(self):
         for cmd, want in (("coproc cat ../x", "ask"),
                           ("coproc cat ../x | cat", "ask"),
