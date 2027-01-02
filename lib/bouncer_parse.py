@@ -44,8 +44,10 @@ import collections
 import functools
 import io
 import itertools
+import json
 import re
 import shlex
+import sys
 import time
 
 
@@ -128,6 +130,8 @@ _CLOSE_KEYWORDS = frozenset({'fi', 'done', 'esac'})
 _PUNCT_KEYWORDS = '!{}'
 
 _WORD_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# What opens the subscript of `a[1]=x`, or of one in `a=([1]=x)`.
+_SUBSCRIPTED_RE = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_]*)?\[')
 
 # The same, for the lexer deciding whether an assignment word can follow.
 _ASSIGN_POS_KEYWORDS = _CMD_POS_KEYWORDS | {'!', '{'}
@@ -368,7 +372,10 @@ def _requote(text, commenters, spilled=None):
                 end = _dq_expansion_end(text, i, arith_ends)
                 # One that never closes takes in the rest, so bash runs none
                 # of it, and a scan from each later one is a scan to the end.
-                hold = end > 0 or arith_ends.get(i + 1, (0, 0))[1] > 0
+                arith = arith_ends.get(i + 1, (0, 0))[1] if end < 0 else 0
+                hold = end > 0 or arith > 0
+                if arith > 0 and not _ends_in_double(text, i, arith):
+                    end = arith                   # `"$((m "it's"))"` is a word
             if end > 0:                           # escaped to read as text (Q257)
                 if not _ends_in_double(text, i, end):
                     spilled.append(i)
@@ -461,8 +468,9 @@ def strip_comments(cmd):
     and the chain reads as a `;` sequence (#8). This branch is the one place
     this function diverges from workspace-guard's copy, which has no equivalent.
 
-    An assignment's subscript is copied whole, since bash reads `FOO[a #b]=x`
-    as one word and no comment starts inside it (Q217). Only a subscript
+    An assignment's subscript is text, since bash reads `FOO[a #b]=x`
+    as one word and no comment starts inside it (Q217), but for a `$(…)` in
+    it, which is a list. So is one in a `(( … ))`. Only a subscript
     followed by `=` or `+=` is, because outside an assignment bash does start
     one there.
 
@@ -503,6 +511,7 @@ def strip_comments(cmd):
     closes = set()        # indices of the `)` that close a substitution
     glued = -1            # len(out) just past such a `)`
     quiet = 0             # no comment before this index: an extglob group
+    sums = 0              # the end of a `$((…))`, where `*(` multiplies
     dbracket = False      # inside `[[ … ]]`
     regex = None          # a `=~` operand: None, 'op', 'next', paren depth
     arith_ends, ends = {}, {}
@@ -537,6 +546,9 @@ def strip_comments(cmd):
             continue
         if in_double:
             end = _dq_expansion_end(cmd, i, arith_ends)
+            if end < 0 and cmd.startswith('$((', i):
+                end = arith_ends[i + 1][1]
+                end = end if end > 0 and not _ends_in_double(cmd, i, end) else -1
         elif c == '`':
             end = _scan_backticks(cmd, i + 1)[1]
         elif cmd.startswith('${', i):
@@ -567,7 +579,8 @@ def strip_comments(cmd):
             closes.add(end - 1)
             spans.append((end, (quiet, word, dbracket, regex)))
             quiet, word = end, quoted
-        elif c == '(' and not in_double and i and cmd[i-1] in '$<>':
+        elif c == '(' and not in_double and i and cmd[i-1] in (
+                '$' if word is False else '$<>'):      # `1 <(2)` compares
             body, end = _memoized(ends, ('p', i + 1),  # `$((` nests in it
                                   _scan_dollar_paren_steps(cmd, i + 1))
             if body is not None:
@@ -577,12 +590,17 @@ def strip_comments(cmd):
                     quiet, word = 0, None
         at_word = (not out or out[-1] in COMMENT_PRECEDERS) and len(out) != glued
         if not in_double and i >= quiet:
-            if c == '(' and i and cmd[i-1] in '?*+@!' and not (
+            if i >= sums and cmd.startswith('$((', i - 1):
+                sums = _memoized(ends, ('a', i, False),
+                                 _arith_end_steps(cmd, i, False))
+            if c == '(' and i and cmd[i-1] in '?*+@!' and i >= sums and not (
                     cmd[i-1] == '!' and _at_command_start(out[:-1])):
                 quiet = _skip_balanced_parens(cmd, i)       # extglob group
                 closes.add(quiet - 1)
             elif at_word and cmd.startswith('((', i) and _arith_end(cmd, i) > 0:
-                quiet = _arith_end(cmd, i)                  # `(( … ))`
+                spans.append((_arith_end(cmd, i),           # `(( … ))`
+                              (quiet, word, dbracket, regex)))
+                quiet, word = spans[-1][0], False
             if at_word and cmd[i+2:i+3] in ('', ' ', '\t', '\n'):
                 if cmd.startswith('[[', i):
                     dbracket = dbracket or _command_position(cmd, i, closes)
@@ -601,9 +619,9 @@ def strip_comments(cmd):
         m = _WORD_RE.match(cmd, i) if at_word and not in_double else None
         if m and cmd[m.end():m.end() + 1] == '[':
             end = _subscript_end(cmd, m.end())   # `FOO[a #b]=x` (Q217)
-            if end > 0 and cmd.startswith(('=', '+='), end):
-                out.append(cmd[i:end]); i = end
-                continue
+            if end > 0 and cmd.startswith(('=', '+='), end) and i >= quiet:
+                spans.append((end, (quiet, word, dbracket, regex)))
+                quiet, word = end, False
         out.append(c)
         if i in closes:
             glued = len(out)
@@ -751,10 +769,10 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     The `(` depth of each context is counted so a subshell's `)` does not end
     the substitution early. An unquoted `#` comment is skipped for `<<`
     detection (its text is left for ``strip_comments`` to remove). Arithmetic
-    `$((a<<b))` / `((a<<b))` regions are copied verbatim — their `<<` is a shift,
-    not a redirection, so they never arm a bogus delimiter. A `<<`, `#` or
-    newline in a `${…}` is text as well, `${x:-<<E}` being one word, except in
-    a substitution there: `${x:-$(cat <<E …)}` holds a heredoc (Q486). `<<<`
+    `$((a<<b))` / `((a<<b))` regions hold none of their own — their `<<` is a
+    shift, not a redirection, so they never arm a bogus delimiter. A `<<`, `#`
+    or newline in a `${…}` is text as well, `${x:-<<E}` being one word. Either
+    may hold a substitution that has one: `${x:-$(cat <<E …)}` (Q486). `<<<`
     here-strings are a distinct operator and never match. A `<<` with no
     delimiter word arms nothing; an unterminated body swallows to end-of-input,
     both matching bash.
@@ -814,6 +832,14 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
     depth = 0                                     # unclosed `(` in this context
     brace, outer = 0, False                       # in a `${…}` before `brace`,
                                                   # opened with `outer` in_double
+    arith = set()                                 # the `brace`s of arithmetic
+    closes = {}                                   # `_arith_end`'s, each (quoted, end)
+
+    def arith_close(at, quoted=False):
+        if closes.get(at, (None,))[0] is not quoted:
+            closes[at] = quoted, _arith_end(cmd, at, quoted, closes)
+        return closes[at][1]
+
     ends = {}                                     # `_brace_end`'s memo
     stack = []                                    # (term, in_double to outer)
     whole = True                                  # until one never closes
@@ -842,7 +868,9 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                 last = c                          # `\ ` opens no word (Q324)
             continue
         end = _substitution_end(cmd, i, in_double) \
-            if whole and c in openers and len(stack) < MAX_SCANNED else -1
+            if whole and c in openers and len(stack) < MAX_SCANNED and not (
+                cmd.startswith('$((', i)
+                and arith_close(i + 1, in_double) > 0) else -1
         whole = whole and end != 0
         if end > 0 and own_level_only and (
                 keep_process or brace or c not in '<>'):
@@ -857,7 +885,7 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
         # A substitution body is parsed in its own quote context, so these two
         # openers are recognised whether or not a `"` is still open.
         if c == '$' and i + 2 < n and cmd[i+1] == '(' and (
-                cmd[i+2] != '(' or _arith_end(cmd, i + 1, in_double) < 0):
+                cmd[i+2] != '(' or arith_close(i + 1, in_double) < 0):
             stack.append((')', in_double, pending, depth, brace, outer))
             in_double = False; pending = []; depth = brace = 0
             out.append('$('); last = SUBST_OPEN; i += 2
@@ -871,8 +899,25 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
             in_double = False; pending = []; depth = brace = 0
             out.append(c); last = SUBST_OPEN; i += 1
             continue
-        if not brace and cmd.startswith('${', i) and not _funsub_at(cmd, i):
-            brace, outer = max(_brace_end(cmd, i, ends), 0), in_double
+        if cmd.startswith('${', i) and not _funsub_at(cmd, i):
+            end = max(_brace_end(cmd, i, ends), 0)
+            if brace and end:                     # its quotes are its own
+                stack.append((end - 1, in_double, pending, depth, brace, outer))
+            if end or not brace:
+                brace, outer = end, in_double
+        end = -1
+        if in_double and cmd.startswith('$((', i):
+            end, j = arith_close(i + 1, True), i + 3
+            end = end if cmd.startswith('))', max(end, 1) - 2) else -1
+        elif cmd.startswith('$[', i) and brace not in arith:
+            end, j = _subscript_end(cmd, i + 1), i + 2
+        if end > 0:                               # its quotes are its own too
+            stack.append((end - 1, in_double, pending, depth, brace, outer))
+            in_double = False; pending = []; depth = 0
+            arith.add(end)
+            brace, outer = end, False
+            out.append(cmd[i:j]); last = '('; i = j
+            continue
         if in_double:
             out.append(c); last = c
             if c == '"':
@@ -890,7 +935,7 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
             in_double = True; out.append(c); last = c; i += 1
             continue
         if brace:
-            if c in '<>' and cmd[i+1:i+2] == '(':
+            if c in '<>' and cmd[i+1:i+2] == '(' and brace not in arith:
                 stack.append((')', in_double, pending, depth, brace, outer))
                 pending = []; depth = brace = 0
                 out.append(cmd[i:i+2]); last = SUBST_OPEN; i += 2
@@ -903,9 +948,23 @@ def strip_heredoc_bodies(cmd, expanded=None, unterminated=None,
                 out.append(cmd[i]); i += 1
             last = ')'                            # arbitrary non-word-start char
             continue
-        end = _arith_end(cmd, i) if cmd.startswith('((', i) else -1
+        m = _SUBSCRIPTED_RE.match(cmd, i) \
+            if last == '' or last in COMMENT_PRECEDERS else None
+        if m:                                     # `a[1<<2]=x` shifts too
+            end = _subscript_end(cmd, m.end() - 1)
+            if end > 0 and cmd.startswith(('=', '+='), end):
+                arith.add(end)
+                brace, outer = end, False
+                out.append(m[0]); last = '['; i = m.end()
+                continue
+        end = arith_close(i) if cmd.startswith('((', i) else -1
         if end > 0:                               # `((…))` / `$((…))` arithmetic
-            out.append(cmd[i:end]); last = ')'; i = end
+            if not cmd.startswith('))', end - 2):  # never closes: runs none
+                out.append(cmd[i:])
+                break
+            arith.add(end)
+            brace, outer = end, False
+            out.append('(('); last = '('; i += 2
             continue
         if c == '(':
             depth += 1                            # subshell — not our terminator
@@ -2758,8 +2817,64 @@ def _background_coprocs(tokens):
 _CUT_SECONDS = 3
 
 
-@functools.lru_cache(maxsize=8)       # a guard asks again for its reason
+_reading = {'whole': False, 'cut': False}        # see `stricter_reading`
+
+
+def stricter_reading(main):
+    """Run a guard's ``main``, and print the verdict it reaches.
+
+    Where ``main`` judged a part of a text, run it on all of it as well and
+    print the stricter verdict. A construct this module misreads can leave a
+    quote open that bash closes, and the commands cut with it all run. What
+    that costs is a verdict on a command bash rejects.
+
+    A PostToolUse call is read once: a guard records there what a prompt
+    approved, and only the first reading is known to have been shown.
+    """
+    stdin, stdout = sys.stdin, sys.stdout
+    try:
+        given = stdin.read()
+    except ValueError:                            # not UTF-8
+        return
+
+    def verdict():
+        sys.stdin, sys.stdout = io.StringIO(given), io.StringIO()
+        try:
+            main()
+            return sys.stdout.getvalue()
+        finally:
+            sys.stdin, sys.stdout = stdin, stdout
+
+    _reading['cut'] = False
+    out = verdict()
+    if _reading['cut'] and '"PostToolUse"' not in given:
+        _reading['whole'] = True
+        try:
+            out = max(out, verdict(), key=_strictness)
+        except Exception:                         # the first one stands
+            pass
+        finally:
+            _reading['whole'] = False
+    stdout.write(out)
+
+
+def _strictness(out):
+    decision = json.loads(out)['hookSpecificOutput'].get(
+        'permissionDecision') if out.strip() else None
+    return {'allow': 0, 'ask': 2, 'deny': 3}.get(decision, 1)
+
+
 def readable_lines(cmd):
+    """The lines of ``cmd`` a guard judges: see `_readable_lines`."""
+    if _reading['whole']:
+        return cmd
+    lines = _readable_lines(cmd)
+    _reading['cut'] = _reading['cut'] or lines != cmd
+    return lines
+
+
+@functools.lru_cache(maxsize=8)       # a guard asks again for its reason
+def _readable_lines(cmd):
     """``cmd``, or the lines bash runs of it where a quote never closes.
 
     Bash reads a command line by line, so it has run what stands before the

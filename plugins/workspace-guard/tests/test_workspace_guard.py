@@ -10728,6 +10728,18 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
 class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
     """A command behind a reserved word bash takes with no `;` (Q470)."""
 
+    def test_a_heredoc_or_comment_held_in_arithmetic(self):
+        # bash runs `@` in each.
+        for row in ("@; (( n = $(wc -l <<F\nit's\nF\n) ))",
+                    "(( n = $(wc -l <<F\nit's\nF\n) )); @",
+                    "(( n = $(wc -l <<F\nit's\nF\n) ))\n@",
+                    "@; n=$(( $(wc -l <<F\nit's\nF\n) ))",
+                    "@; for ((i=$(wc -l <<F\nit's\nF\n);i<1;i++)); do :; done",
+                    "@; (( n = $(ls # it's\n) ))"):
+            with self.subTest(row=row):
+                self.assertEqual(
+                    "ask", self._decision(row.replace("@", "cat ../x")))
+
     def test_a_path_python_cannot_encode(self):
         for word in (r"$'/q477/a\uD800'", r"$'/q477/a\x41'", "$'/q477/\\c\u00df'"):
             with self.subTest(word=word):

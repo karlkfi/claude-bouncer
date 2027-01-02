@@ -4704,6 +4704,15 @@ check "[open quote] main: git status and a second line -> allow" allow \
   "$(decision_for "$(bash_payload $'git status\necho "a"')" "$SUB")"
 check_text "[open quote] the reason names it" has "quote that never closes" \
   "$(reason_for "$(bash_payload $'git commit -m x\necho "')" "$SUB")"
+# bash runs the commit in each.
+for c in $'git commit -m x; (( n = $(wc -l <<F\nit\'s\nF\n) ))' \
+         $'(( n = $(wc -l <<F\nit\'s\nF\n) )); git commit -m x' \
+         $'(( n = $(wc -l <<F\nit\'s\nF\n) ))\ngit commit -m x' \
+         $'git commit -m x; n=$(( $(wc -l <<F\nit\'s\nF\n) ))' \
+         $'git commit -m x; for ((i=$(wc -l <<F\nit\'s\nF\n);i<1;i++)); do :; done' \
+         $'git commit -m x; (( n = $(ls # it\'s\n) ))'; do
+  check "[open quote] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
 rm -rf "$SUB" "$SUB.feat"
 
 # The friction report's own suite, run here so every caller of this harness

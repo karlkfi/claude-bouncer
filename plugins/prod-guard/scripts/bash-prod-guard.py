@@ -97,7 +97,8 @@ from bouncer_wrappers import (                                 # noqa: E402
     WRAPPER_GRAMMAR, WRAPPER_VALUE_OPTS, wrapper_option)
 import time
 from bouncer_parse import (                                    # noqa: E402
-    note_discarded_writes, note_open_quote, readable_lines, readable_tokens)
+    note_discarded_writes, note_open_quote, readable_lines, readable_tokens,
+    stricter_reading)
 
 # ---------------------------------------------------------------------------
 # Target classification: PROD / NONPROD / UNKNOWN
@@ -5616,7 +5617,7 @@ def decide(data, command, ctx):
 
 if __name__ == '__main__':
     try:
-        main()
+        stricter_reading(main)
     except Exception:  # noqa: BLE001 — fail-open on any infrastructure error
         if os.environ.get('PROD_GUARD_DEBUG') == '1':
             raise

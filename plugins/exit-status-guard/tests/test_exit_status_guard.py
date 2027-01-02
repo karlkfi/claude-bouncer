@@ -2447,6 +2447,21 @@ class TestHookEndToEnd(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
         return proc.stdout.strip()
 
+    def test_a_heredoc_or_comment_held_in_arithmetic(self):
+        # bash runs `@` in each.
+        for row in ("@; (( n = $(wc -l <<F\nit's\nF\n) ))",
+                    "(( n = $(wc -l <<F\nit's\nF\n) )); @",
+                    "(( n = $(wc -l <<F\nit's\nF\n) ))\n@",
+                    "@; n=$(( $(wc -l <<F\nit's\nF\n) ))",
+                    "@; for ((i=$(wc -l <<F\nit's\nF\n);i<1;i++)); do :; done",
+                    "@; (( n = $(ls # it's\n) ))",
+                    "@; n=$((2*($(ls # it's\n))))",
+                    "@; n=\"$((1<<\"$(ls # \"\n)\"))\"", "echo $((ls);(@))"):
+            with self.subTest(row=row):
+                self.assertIn('"deny"', self.run_hook({
+                    'tool_name': 'Bash', 'cwd': REPO, 'tool_input': {
+                        'command': row.replace('@', 'make check | tail')}}))
+
     def test_denies_the_canonical_false_green(self):
         out = self.run_hook({
             'tool_name': 'Bash', 'cwd': REPO,

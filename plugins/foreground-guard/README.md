@@ -387,6 +387,7 @@ All failure directions follow from the guard's job:
 - **Unknown durations fail toward friction** (`sleep $N` blocks): a false positive costs the agent one retry; a false negative parks the main thread. The reason asks for the literal duration rather than routing the question at a human, who sees the same unexpanded `$N` and can resolve it no better.
 - **Parsing uncertainty defers**: unlike a security guard, a missed poll costs waiting, not an outage — so a command it cannot parse passes rather than guess.
   Where a quote never closes, the lines bash runs before it are still judged.
+  The whole of it is judged as well, in case the guard misread the quote, and the stricter verdict counts.
 
 ## Limitations
 

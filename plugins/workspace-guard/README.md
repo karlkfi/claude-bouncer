@@ -1242,6 +1242,7 @@ To hard-block in *every* mode, drop the `permission_mode` check and return `"den
 ## Limitations
 
 - **A command with a quote that never closes is judged up to the last line bash runs before it.** The hook judges those lines and never answers `allow` for them.
+  The whole of it is judged as well, in case the guard misread the quote, and the stricter verdict counts.
   On one line, `cat x; echo "`, bash runs nothing and the hook defers.
 - **A runner this hook does not peel reads as a plain command past a substitution.** `ssh $(host) cat /outside/f`, `docker exec $(id) cat /outside/f`, `watch $(x) cat /outside/f`, `parallel $(x) cat /outside/f` and `busybox $(x) cat /outside/f` defer, the same answer each gets spelled without the substitution.
   The last three do read the local file.

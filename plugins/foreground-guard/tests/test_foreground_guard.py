@@ -1991,6 +1991,23 @@ class UnclosedQuoteTests(unittest.TestCase):
             config=GATE_CFG)[0])
 
 
+# bash runs `@` in each.
+ARITHMETIC_ROWS = (
+    "@; (( n = $(wc -l <<F\nit's\nF\n) ))", "(( n = $(wc -l <<F\nit's\nF\n) )); @",
+    "(( n = $(wc -l <<F\nit's\nF\n) ))\n@", "@; n=$(( $(wc -l <<F\nit's\nF\n) ))",
+    "@; for ((i=$(wc -l <<F\nit's\nF\n);i<1;i++)); do :; done",
+    "@; (( n = $(ls # it's\n) ))", "@; n=$((2*($(ls # it's\n))))")
+
+
+class ArithmeticTests(unittest.TestCase):
+    """A substitution in arithmetic holds its own heredocs and comments."""
+
+    def test_a_command_beside_it(self):
+        for row in ARITHMETIC_ROWS:
+            with self.subTest(row=row):
+                self.assertEqual("deny", run_hook(row.replace("@", "sleep 600"))[0])
+
+
 class CoprocTests(unittest.TestCase):
     """bash runs what follows `coproc` in the background (Q553)."""
 
