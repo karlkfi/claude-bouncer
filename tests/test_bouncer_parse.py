@@ -2191,7 +2191,13 @@ class AnsiCQuoteTests(unittest.TestCase):
         for body, word in ((r"a\x41\101\u00e9\q", 'aAA\u00e9\\q'),
                            (r'\x', '\\x'), (r"\'", "'"), (r'x\0yz', 'x'),
                            (r'\cA', '\x01'), (r'\e', '\x1b'), (r'\"\?', '"?'),
-                           (r'\ud7ff\ue000', '\ud7ff\ue000')):
+                           (r'\ud7ff\ue000', '\ud7ff\ue000'),
+                           (r'\x{2e}\x{0002E}/a', '../a'), (r'\x{141}b', 'Ab'),
+                           (r'\x{4gb', '\x04gb'), (r'a\x{}b', 'a'),
+                           (r'a\x{0}b', 'a'), (r'a\400b', 'a'),
+                           (r'\501', 'A'), (r'a\c@b', 'a'), (r'a\c`b', 'a'),
+                           (r'\c7\c?\c{', '\x17\x7f\x1b'),
+                           (r'\c\\b', '\x1cb'), (r'\c\b', '\x1cb')):
             with self.subTest(body=body):
                 self.assertEqual(word, bp._ansi_c_decode(body))
 

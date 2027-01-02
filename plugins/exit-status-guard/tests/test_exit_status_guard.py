@@ -1764,6 +1764,10 @@ class TestUnencodable(unittest.TestCase):
                 self.assertTrue(pg.decide('make check | tail; echo ' + word,
                                           False, shipped_registry()))
 
+    def test_a_gate_spelled_in_escapes(self):
+        self.assertTrue(pg.decide(r"$'\x{6d}ake' check | tail", False,
+                                  shipped_registry()))
+
 
 class TestDecide(unittest.TestCase):
     @classmethod

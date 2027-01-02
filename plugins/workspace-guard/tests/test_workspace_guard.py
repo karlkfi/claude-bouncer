@@ -10707,6 +10707,12 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual("ask", self._decision("cat " + word))
                 self.assertEqual("ask", self._decision("cat ../x; ls " + word))
 
+    def test_a_path_spelled_in_escapes(self):
+        for word in (r"$'\x{2e}\x{2e}/x'", r"$'../x\400'", r"$'../x\c@'",
+                     r"$'../x\c`/../proj/x'"):
+            with self.subTest(word=word):
+                self.assertEqual("ask", self._decision("cat " + word))
+
     def test_the_command_is_judged(self):
         for row in ("for i do @; done", "! for i do @; done",
                     "f() { for i do @; done; }; f a", "{ for i do @; done; }",

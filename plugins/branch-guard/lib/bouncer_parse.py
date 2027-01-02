@@ -206,15 +206,27 @@ def _ansi_c_decode(body):
             j = i + 1
             while j < n and j < i + 4 and body[j] in '01234567':
                 j += 1
-            code = int(body[i + 1:j], 8)
+            code = int(body[i + 1:j], 8) & 0xff
             if code == 0:
                 break
-            out.append(chr(code & 0xff)); i = j
+            out.append(chr(code)); i = j
             continue
         if e == 'c' and i + 2 < n:
             c = body[i + 2]
-            out.append(chr(ord(c.upper()) ^ 0x40) if c.isascii() else '\ufffd')
-            i += 3
+            code = (0x7f if c == '?' else ord(c.upper()) & 0x1f) \
+                if c.isascii() else 0xfffd
+            if code == 0:
+                break
+            out.append(chr(code))
+            i += 3 + (body[i + 2:i + 4] == '\\\\')
+            continue
+        if e == 'x' and body[i + 2:i + 3] == '{':     # `\x{2e}`, of any length
+            digits = re.match('[0-9a-fA-F]*', body[i + 3:]).group()
+            code = int(digits or '0', 16) & 0xff
+            if code == 0:
+                break
+            out.append(chr(code)); i += 3 + len(digits)
+            i += body[i:i + 1] == '}'
             continue
         for letter, base, width in _ANSI_C_NUMERIC:
             if e == letter:
