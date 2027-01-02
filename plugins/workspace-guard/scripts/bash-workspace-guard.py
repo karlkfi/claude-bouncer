@@ -14,11 +14,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from bouncer_parse import (                                    # noqa: E402
     ASSIGN_APPEND, ASSIGN_PLAIN, ASSIGN_SUBSCRIPT, ASSIGNMENT_RE,
     COMMENT_PRECEDERS, DUP, MAX_SUBST_DEPTH, PUNCT_CHARS, QuotedStr, QuoteTrackingLexer, REDIR, SEPARATORS, SUBST_OPEN,
-    _OPERATORS, is_assignment, is_operator, is_reserved_word, split_assignment,
+    _DATA_PARENS, _OPERATORS, _WORD_PARENS, is_assignment, is_operator, is_reserved_word, split_assignment,
     _consume_heredoc_body, _scan_backticks, _scan_dollar_paren,
     _skip_balanced_parens, command_substitutions, glue_dollar_paren,
     note_discarded_writes, process_substitutions, separate_keywords, split_operator_runs, strip_comments,
-    strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords,
+    strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords, word_states,
 )
 from bouncer_grants import load_grants, record_grants  # noqa: E402
 from bouncer_session import (                                  # noqa: E402
@@ -5975,10 +5975,15 @@ def resume_interrupted_commands(tokens):
 def _substitution_close(tokens, start):
     """The index of the `)` matching the `(` at ``start``, or None."""
     depth = 0
-    for i in range(start, len(tokens)):
-        if is_operator(tokens[i], {'('}):
+    walk = word_states(tokens, start) if 'case' in tokens \
+        else ((i, tokens[i], '') for i in range(start, len(tokens)))
+    for i, t, state in walk:
+        if state == 'pattern' and (
+                t == ')' or not tokens[i - 1].endswith(_WORD_PARENS)):
+            continue                              # the pattern's own `(` or `)`
+        if is_operator(t, {'('}):
             depth += 1
-        elif is_operator(tokens[i], {')'}):
+        elif is_operator(t, {')'}):
             depth -= 1
             if not depth:
                 return i
@@ -6446,6 +6451,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
     # A `for` or `select` frame with no `do` yet, and each `{` frame that
     # opened in place of one, paired with the loop frame its `}` also closes.
     headers, brace_bodies = [], []
+    # Whether each open `(` holds words, as an array's does, and no command.
+    data = []
     while i < len(tokens):
         t = word = tokens[i]
         top = frames[-1] if frames and frames[-1][0] == 'esac' else None
@@ -6518,6 +6525,8 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 note((fn,))
             note(word)
             if t == '(':
+                data.append(i > 0 and tokens[i - 1].endswith(_DATA_PARENS)
+                            and not (tokens[i - 1] == '!' and cmd_pos))
                 if fn is not None:                # `f () ( … )`
                     opened += 1
                     shells.append((opened, fn))
@@ -6527,6 +6536,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                 opened += 1
                 shells.append(opened)
             elif t == ')':
+                del data[-1:]
                 paren = max(0, paren - 1)
                 if shells:
                     if frames and frames[-1][0] == shells[-1]:
@@ -6535,7 +6545,7 @@ def split_groups(tokens, scopes=None, herestrings=None, lastpipe=False,
                     shells.pop()
             if t != '|':
                 pipe += 1
-            prev_sep, lead, cmd_pos = t, t, True
+            prev_sep, lead, cmd_pos = t, t, not (data and data[-1])
             if top is not None and top[4] == 3 and t == ';' \
                     and tokens[i + 1:i + 2] in ([';'], ['&']):
                 # `;;`, `;&` or `;;&` ends a clause; a pattern comes next.

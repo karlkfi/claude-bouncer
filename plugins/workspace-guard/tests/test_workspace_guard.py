@@ -10727,6 +10727,37 @@ class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual("ask", self._decision(cmd))
 
+    def test_a_path_behind_a_case_in_a_substitution(self):
+        for body in ("case a in b) ;; esac", "case a in b) true;; esac",
+                     "case a in (b) ;; esac", "case a in a|b) ;; esac",
+                     "case a in b) ;; *) ;; esac", "case a in (*) ;; esac",
+                     "case a in @(a|b)) ;; x?) ;; esac",
+                     "case a in b) ;; case) ;; esac", "case in in b) ;; esac",
+                     "case a in $(echo b)) ;; esac", "case a in esac",
+                     "case a in b) (true) ;& (c) ;;& d) ;; esac",
+                     "case a in b) case c in d) ;; esac;; esac"):
+            for cmd, want in (("cat <(%s) ../x", "ask"),
+                              ("cat >(%s) ../x", "ask"),
+                              ("rm -f <(%s) ../x", "ask"),
+                              ("cat <(%s) x", "allow"),
+                              ("cat <(%s); cat x", "allow")):
+                with self.subTest(cmd=cmd % body):
+                    self.assertEqual(want, self._decision(cmd % body))
+
+    def test_a_keyword_in_an_array_opens_nothing(self):
+        for array in ("a=(for x)", "a+=(while x)", "a=(x\nfor y)",
+                      "a=({ if)", "a=(b x)"):
+            for cmd, want in (
+                    ("for i; do cd sub && %s ; done | for i; do cat ../x; done",
+                     "ask"),
+                    ("for i; do %s; cat ../x; done", "ask"),
+                    ("%s; cat x", "allow")):
+                with self.subTest(cmd=cmd % array):
+                    self.assertEqual(want, self._decision(cmd % array))
+        # A `!` ahead of a `(` negates a command.
+        self.assertEqual("deny", self._decision(
+            "! (for i; do cd ..; done; cat x)"))
+
     def test_what_a_coproc_runs_is_judged(self):
         for cmd, want in (("coproc cat ../x", "ask"),
                           ("coproc cat ../x | cat", "ask"),
