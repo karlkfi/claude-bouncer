@@ -63,6 +63,8 @@ def load_grants(namespace, session_id, now=None, ttl=DEFAULT_TTL):
         grants = data.get('grants', [])
     except (OSError, ValueError, AttributeError):
         return set()
+    if not isinstance(grants, list):
+        return set()
     now = time.time() if now is None else now
     return {g['target'] for g in grants
             if isinstance(g, dict) and isinstance(g.get('target'), str)
@@ -91,8 +93,10 @@ def record_grants(namespace, session_id, targets, reason, now=None,
         try:
             with open(path, encoding='utf-8') as f:
                 data = json.load(f)
-            grants = [g for g in data.get('grants', []) if isinstance(g, dict)
-                      and isinstance(g.get('target'), str)]
+            stored = data.get('grants', [])
+            grants = [g for g in stored if isinstance(g, dict)
+                      and isinstance(g.get('target'), str)] \
+                if isinstance(stored, list) else []
         except (OSError, ValueError, AttributeError):
             grants = []
         have = {g.get('target') for g in grants if _live(g, now, ttl)}
