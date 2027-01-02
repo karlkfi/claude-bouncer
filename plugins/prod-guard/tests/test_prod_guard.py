@@ -146,24 +146,40 @@ def run_capped(argv, payload, env, cwd, cpu=30):
     """Run `argv`, failing once it has used `cpu` seconds of processor time.
     A busy machine stretches the wall clock many times over and that about
     twice, so a hook that stalls fails and one that waits its turn does not
-    (Q413). One that hangs without working meets the wall-clock limit, ten
-    times as long."""
+    (Q413). One that hangs without working meets the wall-clock limit: ten
+    times as long, and at least a minute, since a very busy machine can take
+    over ten seconds to give a process one (Q552)."""
     def cap():
         hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, hard))
     r = subprocess.run(argv, input=payload, capture_output=True, text=True,
-                       env=env, cwd=cwd, timeout=10 * cpu,
+                       env=env, cwd=cwd, timeout=max(60, 10 * cpu),
                        preexec_fn=cap if resource else None)
     if resource and r.returncode == -signal.SIGXCPU:
         raise AssertionError("hook used more than %ds of CPU time" % cpu)
     return r
 
 
+# The hook with its own wall-clock limit out of reach.
+UNHURRIED = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hook", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+hook._READ_SECONDS = 1e6
+hook.main()
+"""
+
+
 def run_hook(command, home=None, env_extra=None, cwd=None,
              permission_mode=None, payload=None, cpu=30):
     """Invoke the hook as a subprocess; return the decision string or None
     (defer). Uses a minimal, controlled environment so the developer's real
-    kubeconfig / cloud configs can never leak into a test verdict."""
+    kubeconfig / cloud configs can never leak into a test verdict.
+
+    The hook stops reading after a wall-clock limit, which a busy machine can
+    reach on a command that takes little work. One that did is judged again
+    without it, on as much CPU time as the limit allows (Q550)."""
     if home is None:
         home = make_home()
     env = {
@@ -179,10 +195,11 @@ def run_hook(command, home=None, env_extra=None, cwd=None,
             payload["cwd"] = cwd
         if permission_mode:
             payload["permission_mode"] = permission_mode
-    r = run_capped(
-        [sys.executable, str(SCRIPT)],
-        json.dumps(payload) if isinstance(payload, dict) else payload,
-        env, home, cpu)
+    payload = json.dumps(payload) if isinstance(payload, dict) else payload
+    r = run_capped([sys.executable, str(SCRIPT)], payload, env, home, cpu)
+    if "in this command in time" in r.stdout:
+        r = run_capped([sys.executable, "-c", UNHURRIED, str(SCRIPT)],
+                       payload, env, home, min(cpu, guard._READ_SECONDS))
     if r.returncode != 0:
         raise AssertionError("hook crashed: %s" % r.stderr)
     if not r.stdout.strip():
@@ -202,6 +219,24 @@ class RunCappedTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "more than 1s of CPU"):
             run_capped([sys.executable, "-c", "while True: pass"], "",
                        {}, None, cpu=1)
+
+    def test_a_hook_that_ran_out_of_time_is_judged_on_its_work(self):
+        command = "C=gke_acme_prod-us; kubectl delete ns x --context ${C:-a}"
+        with tempfile.TemporaryDirectory() as root:
+            shutil.copytree(REPO / "lib", os.path.join(root, "lib"))
+            os.mkdir(os.path.join(root, "scripts"))
+            late = os.path.join(root, "scripts", SCRIPT.name)
+            text = SCRIPT.read_text(encoding="utf-8")
+            limit = "\n_READ_SECONDS = %d\n" % guard._READ_SECONDS
+            self.assertEqual(text.count(limit), 1)
+            with open(late, "w", encoding="utf-8") as f:
+                f.write(text.replace(limit, "\n_READ_SECONDS = -1\n"))
+            runs = unittest.mock.Mock(wraps=run_capped)
+            with unittest.mock.patch.dict(globals(), SCRIPT=late,
+                                          run_capped=runs):
+                self.assertEqual(run_hook(command)[0], "deny")
+        self.assertEqual([c.args[-1] for c in runs.call_args_list],
+                         [30, guard._READ_SECONDS])
 
 
 class ClassifyTests(unittest.TestCase):
