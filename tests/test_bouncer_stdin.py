@@ -84,6 +84,15 @@ REWRITTEN = [
      "echo -e 'echo\\0040a\\0101 \\\\101' | bash -c 'echo aA \\101'"),
     ("printf %b 'echo\\0040a\\101' | bash",
      "printf %b 'echo\\0040a\\101' | bash -c 'echo aA'"),
+    # A shell skips a zero byte on stdin, and `\\c` and `\\x{` are text.
+    (r"printf 'echo a\400b\000c\x0\u0000d\x7\0e' | bash",
+     r"printf 'echo a\400b\000c\x0\u0000d\x7\0e' | bash -c 'echo abcd" + "\x07e'"),
+    (r"printf %b 'echo a\400b\0000c' | bash",
+     r"printf %b 'echo a\400b\0000c' | bash -c 'echo abc'"),
+    (r"printf 'echo a\c \x{0}\x{}\x{3b}b' | bash",
+     r"printf 'echo a\c \x{0}\x{}\x{3b}b' | bash -c 'echo a\c \x{0}\x{}\x{3b}b'"),
+    (r"echo -e 'echo a\x{0}b\x00c' | bash",
+     r"echo -e 'echo a\x{0}b\x00c' | bash -c 'echo a\x{0}bc'"),
     ("printf \"echo \\'a  b\\'\" | bash",
      "printf \"echo \\'a  b\\'\" | bash -c 'echo '\\''a  b'\\'''"),
 ]

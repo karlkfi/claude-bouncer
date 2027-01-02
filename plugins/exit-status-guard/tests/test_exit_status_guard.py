@@ -1755,6 +1755,20 @@ CASES = [
 ]
 
 
+class TestUnencodable(unittest.TestCase):
+    """A `$'…'` word that names no character Python can hold (Q477)."""
+
+    def test_a_gate_beside_one(self):
+        for word in (r"$'a\x41'", r"$'a\uD800'", "$'\\c\u00df'"):
+            with self.subTest(word=word):
+                self.assertTrue(pg.decide('make check | tail; echo ' + word,
+                                          False, shipped_registry()))
+
+    def test_a_gate_spelled_in_escapes(self):
+        self.assertTrue(pg.decide(r"$'\x{6d}ake' check | tail", False,
+                                  shipped_registry()))
+
+
 class TestDecide(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

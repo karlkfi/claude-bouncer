@@ -4641,6 +4641,15 @@ for prog in cat :; do
   check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
 done
 
+# 37b. A `$'…'` word that names no character Python can hold (Q477) failed the
+#      hook, and the commit beside it got no decision.
+check "[unencodable] main: git commit in escapes -> ask" ask \
+  "$(decision_for "$(bash_payload "git \$'\\x{63}ommit' -m x")" "$SUB")"
+for word in "$'/q477/a\\x41'" "$'/q477/a\\uD800'" "$'/q477/\\cß'" "$'/q477/a\\400'"; do
+  check "[unencodable] main: git -C $word status; commit -> ask" ask \
+    "$(decision_for "$(bash_payload "git -C $word status; git commit -m x")" "$SUB")"
+done
+
 # 38. A `<<` in a `${…}` is text (Q486), and one in a substitution there opens
 #     a heredoc. Read as one, it hid every line up to its delimiter.
 for c in 'git status ${x:-<<E}' 'echo ${x:-<<E}' 'echo ${x:1<<2}' 'echo ${x:-${y:-<<E}}' 'echo ${x:-$(true)<<E}' \
