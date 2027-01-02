@@ -520,13 +520,13 @@ def _tokenize(raw, depth=0):
 
     Returns None on unbalanced quotes (caller defers: fail-open on parse
     errors)."""
+    _in_time()
     expanded, unterminated, deep = [], [], []
     script = shell_stdin_as_c(raw)
     raw = _strip_comments(strip_heredoc_bodies(script, expanded, unterminated))
     spans = []
-    bodies = stripped = command_substitutions(raw, spans=spans)
-    every = expanded
-    if bodies and '<<' in script:
+    bodies = command_substitutions(raw, spans=spans)
+    if bodies and '<<' in script and not _stripped:
         # A body is tokenized on its own, so it needs its own heredocs whole: a
         # `<<F` with no closing line takes the quote after it (Q526).
         own = []
@@ -534,31 +534,17 @@ def _tokenize(raw, depth=0):
             script, own, own_level_only=True))
         if len(kept) == len(bodies):
             bodies, expanded = kept, own
-
-    def read(idx):
-        """One body's tokens. bash runs the lines of a backtick body ahead of
-        one it cannot parse, so a body that is unreadable in part is read with
-        its heredocs stripped as well, and their text beside it."""
-        nonlocal expanded
-        found = _tokenize_body(bodies[idx], depth, deep)
-        if bodies is not stripped and readable_lines(bodies[idx]) != bodies[idx]:
-            expanded = every
-            found = (found or []) + [';'] + (
-                _tokenize_body(stripped[idx], depth, deep) or [])
-        return found
-
     sentinels = _subst_sentinels(raw)
-    spans = spans[:_SUBST_MAX]
-    masked = _mask_substitutions(raw, spans, sentinels)
+    masked = _mask_substitutions(raw, spans[:_SUBST_MAX], sentinels)
     masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))
     try:
         try:
             tokens = _Tokens(_hoist_substitutions(
-                _lex_semicolons(masked), raw, spans, read, sentinels))
+                _lex_semicolons(masked), raw, spans, bodies, sentinels, depth,
+                deep))
         except ValueError:
             # The substitutions go unread here, and what is beside them does
             # not.
-            expanded = every
             tokens = _Tokens(readable_tokens(script) or ())
             if not tokens:
                 return None
@@ -670,11 +656,11 @@ class _HoistSep(str):
 _HOISTED = _HoistSep(';')
 
 
-def _hoist_substitutions(tokens, raw, spans, read, sentinels):
-    """Restore every masked word and insert the tokens of each substitution
-    body it held, from `read`, ahead of the simple command the word belongs to.
-    A marker inside a comment never reaches a token, so a commented-out
-    substitution stays unjudged, as bash leaves it unrun.
+def _hoist_substitutions(tokens, raw, spans, bodies, sentinels, depth, deep):
+    """Restore every masked word and insert each substitution body it held,
+    tokenized, ahead of the simple command the word belongs to. A marker
+    inside a comment never reaches a token, so a commented-out substitution
+    stays unjudged, as bash leaves it unrun.
 
     Each body goes in inside `( … )`, since bash runs it in a subshell: what it
     assigns dies there, and `segment_layout` reads the parentheses as running
@@ -697,7 +683,8 @@ def _hoist_substitutions(tokens, raw, spans, read, sentinels):
             if '{' in words:
                 seg_start += len(words) - words[::-1].index('{')
             for m in marker.finditer(t):
-                sub_tokens = read(ord(m.group(1)) - _SUBST_BASE)
+                sub_tokens = _tokenize_body(
+                    bodies[ord(m.group(1)) - _SUBST_BASE], depth, deep)
                 if sub_tokens:
                     out[seg_start:seg_start] = ['('] + sub_tokens + [')',
                                                                       _HOISTED]
@@ -1856,6 +1843,9 @@ def expand_vars(value, env):
 # Whether `${NAME:-x}` reads as the value of NAME, and the clock time by which
 # reading it that way has to end. `judge` sets both.
 _operators, _deadline = False, None
+# Whether a substitution is read with its heredocs' text taken out, and that
+# text on its own. `judge` sets it.
+_stripped = False
 # A reference: its span, its name, and for `${NAME:-x}` the operator and the
 # span of `x`. `nested` says a command substitution holds it.
 Ref = collections.namedtuple('Ref', 'start end name op at stop nested')
@@ -5421,6 +5411,32 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
 
 
 def judge(command, ctx):
+    """`judge_reading` for the whole command. One with a heredoc is judged
+    twice: with each substitution holding its heredocs, as bash reads it, and
+    with their text taken out. Text bash cannot parse, or that the guard cannot
+    follow, may show a command in only one, so either may object (Q526)."""
+    global _stripped, _deadline
+    started = time.monotonic()
+    result = judge_reading(command, ctx, started)
+    if '<<' not in command or result[2] is None and any(
+            sev == DENY for sev, _r, _t in result[0]):
+        return result
+    tokenize.cache_clear()
+    _stripped, _deadline = True, started + _READ_SECONDS
+    try:
+        return both(result, judge_reading(command, ctx, started))
+    finally:
+        _stripped, _deadline = False, None
+        tokenize.cache_clear()
+
+
+def both(one, two):
+    """What two readings of a command found. Each has to carry an override."""
+    return (two[0] + one[0], one[1] and two[1],
+            one[2] if two[2] is not None else None)
+
+
+def judge_reading(command, ctx, started):
     """`evaluate_command_string` for the whole command. One that holds a
     `${NAME:-x}` is judged twice: with each left as text, so a word in the
     default decides, and with each read as the value NAME has. Either may
@@ -5428,7 +5444,6 @@ def judge(command, ctx):
     command sources may set it -- so reading one never lifts what the text
     earned (Q507)."""
     global _operators, _deadline
-    started = time.monotonic()
     result = evaluate_command_string(command, dict(ctx))
     findings, override, session_reason = result
     if not _SECOND_LOOK_RE.search(command) or session_reason is None and any(
@@ -5449,8 +5464,7 @@ def judge(command, ctx):
             % (' in time' if late else ''), ())], override, session_reason
     finally:
         _operators, _deadline = False, None
-    return (more + findings, override and also,
-            session_reason if reason is not None else None)
+    return both(result, (more, also, reason))
 
 
 # A backslash and what it takes: an octal, hex or Unicode number, `\cX`, or the

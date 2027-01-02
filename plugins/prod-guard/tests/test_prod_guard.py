@@ -2232,6 +2232,42 @@ class HeredocInSubstitutionTests(unittest.TestCase):
         # With heredoc text left in, each holds other substitutions.
         self.check("deny", "` )\nF\n<<'F'`<(\n$(c)@",
                    "`<<F``\n\\`@`<<F`")
+        self.check(None, "A=`cat <<'F'\n$(# don`t\n# see `x`\nls)\nF\n"
+                   "# see `x``")
+
+    def test_a_body_that_only_one_reading_finds_is_judged(self):
+        # bash ends the first heredoc at the backtick on its marker's line, and
+        # the guard at the next `F`.
+        first = "A=`cat <<F\na\nF`\n"
+        self.check("deny", first + "cat <<F\nb\nF\n@\n# see `x`",
+                   first + "@\ncat <<F\nb\nF\n# don`t",
+                   "$(`true <<F\nF\n`@)",
+                   "cat <<Z\n$(echo \"$(`true <<F\nF\n`@\n)\"\n)\nZ")
+
+    def test_the_second_reading_ends_in_time(self):
+        command = "kubectl get pods"
+        for i in range(12):
+            command = 'echo "$(cat <<F%d\na\nF%d\n%s)"' % (i, i, command)
+        began = time.process_time()
+        with unittest.mock.patch.object(guard, "_READ_SECONDS", 2), \
+                self.assertRaises(guard.OutOfTime):
+            guard.judge(command, {"command": command, "cwd": "/"})
+        self.assertLess(time.process_time() - began, 10)
+
+    def test_each_reading_has_to_carry_an_override(self):
+        both = "PROD_GUARD_OVERRIDE=x @ && %s" % (self.MESSAGE % "a")
+        self.check("ask", both, "A=$(%s)" % both)
+        # Only the second finds this delete, and only the first the override.
+        self.check("deny", "A=$(PROD_GUARD_OVERRIDE=x ls && %s)\n"
+                   "B=`cat <<F\na\nF`\n@\ncat <<F\nb\nF\n# don`t"
+                   % (self.MESSAGE % "a"))
+
+    def test_what_only_the_first_reading_finds_stays(self):
+        command = "A=$(kubectl --context bluefin delete ns x && %s)" % (
+            self.MESSAGE % "a")
+        self.check("ask", command)
+        ctx = {"command": command, "cwd": "/"}
+        self.assertEqual(guard.judge(command, ctx), guard.judge(command, ctx))
 
     def test_lines_ahead_of_one_bash_cannot_parse_are_judged(self):
         # bash parses a backtick body a line at a time, as it runs it.
