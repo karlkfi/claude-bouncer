@@ -5435,7 +5435,7 @@ def named_tool(command):
     nothing, for `k\\ubectl`, and as the end of a word, for the `\\n` in
     `$'cd x\\nkubectl …'`. An `S` may come right before, for `env -Skubectl`."""
     texts = (re.sub(r'\\\n|["\'\\]', '', command),
-             re.sub(r'["\']', ' ', _ESCAPE.sub(' ', command)))
+             _ESCAPE.sub(' ', command))
     m = re.search(r'(?:(?<![\w-])|(?<=S))(?:%s)(?![\w-])' % '|'.join(
         sorted(map(re.escape, COVERED_TOOLS), key=len, reverse=True)),
         '\n'.join(texts))
