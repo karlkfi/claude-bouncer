@@ -545,7 +545,7 @@ def _tokenize(raw, depth=0):
         except ValueError:
             # The substitutions go unread here, and what is beside them does
             # not.
-            tokens = _Tokens(readable_tokens(script) or ())
+            tokens = _Tokens(_redirects_last(readable_tokens(script) or ()))
             if not tokens:
                 return None
         # Every body is stripped above, so the ones this guard still has to see
@@ -702,7 +702,105 @@ def _lex_semicolons(raw):
     lex = QuoteTrackingLexer(raw, posix=True, punctuation_chars=';()<>|&\n')
     lex.whitespace_split = True
     lex.commenters = ''  # stripped already, by bash's rule
-    return separate_keywords(list(lex))
+    return _redirects_last(separate_keywords(list(lex)))
+
+
+# What bash puts where a `<( … )` stands.
+_PROCESS_FILE = '/dev/fd/63'
+_FD_RE = re.compile(r'[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}')
+
+
+class _Command:
+    """The simple command being read at one level of parentheses, and the
+    tokens of those before it at that level. `process` says a `<( … )` holds
+    it."""
+
+    def __init__(self, process=False):
+        self.process, self.done, self.cases = process, [], 0
+        self.start()
+
+    def start(self):
+        self.words, self.redirects = [], []
+        # Whether a reserved word may come next, whether a `[[` is open,
+        # whether the next word is a redirect's file, and the last token
+        # where it is a word that touches the operator after it.
+        self.heading, self.testing = True, False
+        self.names_file, self.touching = False, None
+
+    def word(self, t):
+        self.touching = t if getattr(t, 'glued', False) else None
+        if self.names_file:
+            # `<<- F` has the `-` apart.
+            self.names_file = t == '-' and self.redirects[-1] == '<<'
+            self.redirects.append(t)
+            return
+        if self.heading:
+            self.heading = is_reserved_word(t) and t not in ('[[', 'case')
+            if is_reserved_word(t):
+                self.testing = t == '[['
+                self.cases += (t == 'case') - (t == 'esac')
+        elif self.testing:
+            self.testing = not (is_reserved_word(t) and t == ']]')
+        self.words.append(t)
+
+    def redirect(self, op):
+        if self.touching is not None and self.words \
+                and self.words[-1] is self.touching \
+                and _FD_RE.fullmatch(self.touching):
+            self.words.pop()   # the `2` of a `2>`
+        self.redirects.append(op)
+        self.names_file = True
+
+    def process_file(self, op):
+        """Put a file name where a `<( … )` stands as an argument."""
+        if not self.names_file and self.touching is None:
+            self.words.append(_PROCESS_FILE)
+        self.redirects.append(op)
+        self.names_file, self.touching = False, None
+
+    def end(self, *ops):
+        self.done += [*self.words, *self.redirects, *ops]
+        self.start()
+
+
+def _redirects_last(tokens):
+    """`tokens` with each redirect behind the last word of its command. Bash
+    takes `>log kubectl delete x` and `kubectl >log delete x` as
+    `kubectl delete x >log`, and every reader here takes an operator to end a
+    command (Q529). What a `<( … )` runs goes behind the command too."""
+    levels = [_Command()]
+
+    def close(*ops):
+        levels[-1].end(*ops)
+        inner = levels.pop()
+        outer = levels[-1]
+        (outer.redirects if inner.process else outer.done).extend(inner.done)
+
+    for t in tokens:
+        if not _is_operator_token(t):
+            levels[-1].word(t)
+            continue
+        if levels[-1].testing and not set(t) & set(';\n'):
+            levels[-1].words.append(t)   # `[[ a < b ]]` compares
+            continue
+        for unit in _UNIT_RE.findall(t):
+            cmd = levels[-1]
+            if unit in ('<(', '>('):
+                cmd.process_file(unit)
+                levels.append(_Command(process=True))
+            elif unit in _REDIRECTS:
+                cmd.redirect(unit)
+            elif unit == '(':
+                cmd.end(unit)
+                levels.append(_Command())
+            elif unit == ')' and len(levels) > 1 and not cmd.cases:
+                close(unit)
+            else:
+                cmd.end(unit)   # the `)` of a `case` pattern too
+    while len(levels) > 1:
+        close()
+    levels[0].end()
+    return levels[0].done
 
 
 def _is_operator_token(t):
@@ -717,8 +815,9 @@ def split_simple_commands(tokens):
     like `>` — ends the current simple command, PROVIDED bash read it as an
     operator. Treating a redirect as a hard break is deliberately crude: the
     redirect target becomes a one-token "command" that matches no covered tool
-    and is ignored, while a covered tool AFTER any operator still gets its own
-    segment. Crude splitting only ever creates extra segments to inspect
+    and is ignored. `_redirects_last` has put it behind its command's last
+    word. A covered tool AFTER any operator still gets its own segment. Crude
+    splitting only ever creates extra segments to inspect
     (false-positive direction), never hides one (false-negative direction).
 
     Quoting is the one place that argument fails, so `quoted_from` gates it
@@ -760,6 +859,8 @@ _OP_UNITS = ('&>>', '<<<', '&&', '||', '|&', ';;', '>>', '<<', '>&', '<&',
 _LIST_OPS = frozenset({';', '\n', ';;', '&&', '||', '&', '|', '|&'})
 _PIPE_OPS = frozenset({'|', '|&'})
 _REDIRECTS = frozenset(_OP_UNITS) - _LIST_OPS - {'(', ')'}
+
+_UNIT_RE = re.compile('[<>][(]|%s|.' % '|'.join(map(re.escape, _OP_UNITS)), re.S)
 
 
 def _op_units(tok):
@@ -5303,11 +5404,8 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
             # the call's own prefix, so it is judged again against them
             # (Q299).
             if _operators:
-                # The `2` of a `2>` is not an argument.
-                words = lexed[1:-1] if argv[-1].isdigit() \
-                    and getattr(group[-1], 'glued', False) else lexed[1:]
                 same_shell = _with_arguments(
-                    _arguments(words, words_env, ifs), same_shell, limit)
+                    _arguments(lexed[1:], words_env, ifs), same_shell, limit)
             lefts = []
             if sum(map(bool, bodies[tool])) > _BODIES_MAX:
                 findings.append(ask_unbounded())
