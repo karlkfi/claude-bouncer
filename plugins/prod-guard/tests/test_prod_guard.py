@@ -179,7 +179,9 @@ def run_hook(command, home=None, env_extra=None, cwd=None,
 
     The hook stops reading after a wall-clock limit, which a busy machine can
     reach on a command that takes little work. One that did is judged again
-    without it, on as much CPU time as the limit allows (Q550)."""
+    without it, on as much CPU time as the limit allows (Q550). That cap does
+    not see a hook that waits without working, or work on a Python without
+    `resource`: only the timeout in `run_capped` stops those."""
     if home is None:
         home = make_home()
     env = {
