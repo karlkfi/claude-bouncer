@@ -7617,5 +7617,33 @@ class WiringTests(unittest.TestCase):
         self.assertTrue((REPO / "scripts" / "friction-report.py").exists())
 
 
+class MissingSeparatorTests(unittest.TestCase):
+    """A command behind a reserved word bash takes with no `;` (Q470)."""
+
+    check = DefaultValueTests.check
+    P = DefaultValueTests.P
+
+    def test_the_command_is_judged(self):
+        self.check([(row.replace("@", "K PROD"), "deny") for row in (
+            "for i do @; done", "! for i do @; done",
+            "f() { for i do @; done; }; f a", "{ for i do @; done; }",
+            "bash -c 'for i do @; done' x a", "if [[ a ]] then @; fi",
+            "while [[ a && b ]] do @; break; done",
+            "if a; then [[ b ]] else @; fi",
+            "if a; then b; elif [[ c ]] then @; fi",
+            "for i do bash <<< '@'; done")])
+
+    def test_a_word_that_only_looks_reserved_splits_nothing(self):
+        self.check([(row.replace("@", "K PROD"), None) for row in (
+            "echo for i do @", "echo ]] then @", "[ a ]] then @",
+            "echo $(true) for i do @", "echo $((1)) for i do @",
+            "echo '[[ a ]] then @'", "cat <<'E'\nfor i do @\nE")])
+
+    def test_a_target_set_at_the_end_of_the_body(self):
+        for head in ("for i do", "while [[ -n $Q ]] do"):
+            self.check([("C=kind-ci; %s K $C; C=PROD; done" % head, "deny"),
+                        ("C=kind-ci; %s K $C; C=kind-dev; done" % head, None)])
+
+
 if __name__ == "__main__":
     unittest.main()

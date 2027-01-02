@@ -48,7 +48,7 @@ from bouncer_parse import (                                    # noqa: E402
     is_reserved_word, split_assignment,
     _consume_heredoc_body, _scan_backticks, _scan_dollar_paren, _skip_quoted,
     command_substitutions, glue_dollar_paren,
-    process_substitutions,
+    process_substitutions, separate_keywords,
     note_discarded_writes, split_operator_runs, strip_comments,
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords,
 )
@@ -232,10 +232,10 @@ def tokenize(cmd):
         lex.whitespace_split = True
         lex.whitespace = lex.whitespace.replace('\n', '')
         lex.commenters = ''
-        tokens = list(lex)
+        tokens = separate_keywords(split_operator_runs(list(lex)))
     except ValueError:
         return None, cleaned, expanded            # unbalanced quotes -> defer
-    return glue_dollar_paren(split_operator_runs(tokens)), cleaned, expanded
+    return glue_dollar_paren(tokens), cleaned, expanded
 
 
 def split_segments(tokens):

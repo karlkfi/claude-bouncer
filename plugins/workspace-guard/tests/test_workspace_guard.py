@@ -6364,6 +6364,15 @@ class LateLoopCdTests(OutsideParentFixture, unittest.TestCase):
             "for i do true; for j do true; done; { true; }; cat x; cd ..; "
             "done"))
 
+    def test_a_cd_behind_a_do_with_no_separator(self):
+        # Each was allowed: the `cd`, or what it hides, was the header's (Q470).
+        for cmd in ("for i do cd ..; break; done; cat x",
+                    "for i do cd ..; break; done; { cat x; }",
+                    "while [[ a ]] do cd ..; break; done; cat x",
+                    "for i do true; { true; }; cat x; cd ..; done"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("deny", self._decision(cmd))
+
     def test_a_loop_closed_beside_another_compound(self):
         # Only the outermost compound a group closes is the piped subshell.
         for cmd in ("for i in 1 2; { cat x; cd ..; } | cat",
@@ -10687,6 +10696,35 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
     def test_an_xargs_of_an_unjudged_command_in_a_body_stays_silent(self):
         self.assertIsNone(
             self._run("cat in.txt; bash -c 'ls sub | xargs echo'", "auto"))
+
+
+class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
+    """A command behind a reserved word bash takes with no `;` (Q470)."""
+
+    def test_the_command_is_judged(self):
+        for row in ("for i do @; done", "! for i do @; done",
+                    "f() { for i do @; done; }; f a", "{ for i do @; done; }",
+                    "bash -c 'for i do @; done' x a", "if [[ a ]] then @; fi",
+                    "while [[ a && b ]] do @; break; done",
+                    "if a; then [[ b ]] else @; fi",
+                    "if a; then b; elif [[ c ]] then @; fi",
+                    "for i do bash <<< '@'; done"):
+            with self.subTest(row=row):
+                self.assertEqual(
+                    "ask", self._decision(row.replace("@", "cat ../x")))
+
+    def test_a_word_that_only_looks_reserved_splits_nothing(self):
+        for row in ("echo for i do @", "echo ]] then @", "[ a ]] then @",
+                    "echo '[[ a ]] then @'", "for i in a do @",
+                    "echo <<'E'\nfor i do @\nE"):
+            with self.subTest(row=row):
+                self.assertIsNone(self._decision(row.replace("@", "cat ../x")))
+
+    def test_an_operand_after_a_substitution_is_still_checked(self):
+        for cmd in ("cat <(true) for i do ../x", "tee >(true) for i do ../x",
+                    "rm -f <(true) [[ a ]] then ../x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual("ask", self._decision(cmd))
 
 
 class AllowDefersInAutoTests(unittest.TestCase):

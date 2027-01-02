@@ -2489,6 +2489,79 @@ def glue_dollar_paren(tokens):
     return out
 
 
+# What ends the word a `(` belongs to, and the ones whose `( )` holds words
+# rather than a command: an array and the extended globs.
+_DATA_PARENS = ('=', '?', '*', '+', '@', '!')
+_WORD_PARENS = ('$', '<', '>') + _DATA_PARENS
+
+
+def missing_separators(tokens):
+    """Indexes of the reserved words bash takes with no separator in front.
+
+    Bash takes `do` straight after `for NAME` or `select NAME`, and any
+    reserved word straight after the `]]` that closes a test. A guard looks for
+    a command after a separator, so it would read the one behind such a word as
+    an operand of the loop header or the test.
+
+    The state is what the next word can be: `head` is the start of a command,
+    `words` its operands. ``around`` holds what each open `(` follows, and
+    'case' for a `case` command. A `(` that is part of a word, as in `$(a)`,
+    `<(a)` and `x=(a)`, has operands after its `)`.
+    """
+    found, state, around = [], 'head', []
+    for i, t in enumerate(tokens):
+        plain = getattr(t, 'quoted_from', None) is None
+        if state == 'do' and plain and t == 'do' \
+                or state == 'tested' and is_reserved_word(t):
+            found.append(i)
+            state = 'head'
+        if state == 'test':
+            if plain and t == ']]':
+                state = 'tested'
+        elif plain and t and all(c in PUNCT_CHARS for c in t):
+            before = tokens[i-1] if i else ''
+            for op in split_operator_runs([t]):
+                inside = False
+                if op == '(':
+                    negates = before == '!' and state == 'head'
+                    around.append(before[-1:] if before[-1:] in _WORD_PARENS
+                                  and not negates else '')
+                elif op == ')' and around[-1:] != ['case']:
+                    inside = around and around.pop()
+                state = 'words' if inside or op in REDIR or op in DUP \
+                    or around and around[-1] in _DATA_PARENS else 'head'
+                before = op
+        elif state == 'name':
+            state = 'do'
+        elif state == 'function':
+            state = 'head'
+        elif state != 'head' or not plain:
+            state = 'words'
+        elif t in ('for', 'select'):
+            state = 'name'
+        elif t == '[[':
+            state = 'test'
+        elif t == 'function':
+            state = 'function'
+        elif t in ('case', 'in') or not (
+                is_reserved_word(t) or t == 'coproc'
+                or t in ('-p', '--') and tokens[i-1:i] in (['time'], ['-p'])):
+            state = 'words'
+            if t == 'case':
+                around.append(t)
+        elif t == 'esac' and around[-1:] == ['case']:
+            around.pop()
+    return found
+
+
+def separate_keywords(tokens):
+    """``tokens`` with a `;` in front of each of :func:`missing_separators`."""
+    out = list(tokens)
+    for i in reversed(missing_separators(tokens)):
+        out.insert(i, ';')
+    return out
+
+
 # -------------------------------------------------- command-head normalising
 
 def split_assignment(token, append_is_operator=True):
