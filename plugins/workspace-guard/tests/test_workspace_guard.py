@@ -10701,6 +10701,12 @@ class NestedSignalOutranksTheInterpreterLabelTests(unittest.TestCase):
 class MissingSeparatorTests(OutsideParentFixture, unittest.TestCase):
     """A command behind a reserved word bash takes with no `;` (Q470)."""
 
+    def test_a_path_python_cannot_encode(self):
+        for word in (r"$'/q477/a\uD800'", r"$'/q477/a\x41'", "$'/q477/\\c\u00df'"):
+            with self.subTest(word=word):
+                self.assertEqual("ask", self._decision("cat " + word))
+                self.assertEqual("ask", self._decision("cat ../x; ls " + word))
+
     def test_the_command_is_judged(self):
         for row in ("for i do @; done", "! for i do @; done",
                     "f() { for i do @; done; }; f a", "{ for i do @; done; }",

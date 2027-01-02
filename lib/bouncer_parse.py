@@ -183,7 +183,11 @@ _ANSI_C_NUMERIC = (('x', 16, 2), ('u', 16, 4), ('U', 16, 8))
 def _ansi_c_decode(body):
     """The string bash makes of the inside of ``$'…'``: ``\\n``, ``\\x41``,
     ``\\101``, ``\\u00e9`` and ``\\cA`` decode, an unknown escape keeps its
-    backslash, and ``\\0`` ends the string. Driven on bash 5.3.15."""
+    backslash, and ``\\0`` ends the string. Driven on bash 5.3.15.
+
+    Two read as U+FFFD: half of a surrogate pair, which Python cannot encode,
+    so a guard that looked for the path would fail, and ``\\c`` before a
+    character that is not ASCII, which bash splits into bytes."""
     out, i, n = [], 0, len(body)
     while i < n:
         c = body[i]
@@ -204,7 +208,9 @@ def _ansi_c_decode(body):
             out.append(chr(code & 0xff)); i = j
             continue
         if e == 'c' and i + 2 < n:
-            out.append(chr(ord(body[i + 2].upper()) ^ 0x40)); i += 3
+            c = body[i + 2]
+            out.append(chr(ord(c.upper()) ^ 0x40) if c.isascii() else '\ufffd')
+            i += 3
             continue
         for letter, base, width in _ANSI_C_NUMERIC:
             if e == letter:
@@ -216,7 +222,9 @@ def _ansi_c_decode(body):
                     code = int(body[i + 2:j], base)
                     if code == 0:
                         return ''.join(out)
-                    out.append(chr(min(code, 0x10ffff))); i = j
+                    out.append('\ufffd' if 0xd800 <= code <= 0xdfff
+                               else chr(min(code, 0x10ffff)))
+                    i = j
                     break
         else:
             out.append(c + e); i += 2

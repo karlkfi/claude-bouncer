@@ -446,15 +446,14 @@ def _piece(word, decode):
 
 def _decode(text, kept=''):
     """``text`` with the escapes a printf format reads decoded: the `$'…'`
-    ones, less a backslash ahead of a character in ``kept``. A surrogate
-    `\\u` names is not a character a guard can print back."""
+    ones, less a backslash ahead of a character in ``kept``."""
     if kept:                                       # `\0nnn` holds four digits
         text = re.sub(
             r'(?s)\\(0[0-7]{0,3}|.)',
             lambda m: '\\%03o' % (int(m.group(1), 8) & 255)
             if m.group(1)[0] == '0'
             else '\\' * (m.group(1) in kept) + m.group(), text)
-    return re.sub('[\ud800-\udfff]', '\ufffd', _ansi_c_decode(text))
+    return _ansi_c_decode(text)
 
 
 def _decode_b(text):

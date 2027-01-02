@@ -2190,9 +2190,16 @@ class AnsiCQuoteTests(unittest.TestCase):
         # printf '<%s>' on each of these under bash 5.3.15, read through od -c.
         for body, word in ((r"a\x41\101\u00e9\q", 'aAA\u00e9\\q'),
                            (r'\x', '\\x'), (r"\'", "'"), (r'x\0yz', 'x'),
-                           (r'\cA', '\x01'), (r'\e', '\x1b'), (r'\"\?', '"?')):
+                           (r'\cA', '\x01'), (r'\e', '\x1b'), (r'\"\?', '"?'),
+                           (r'\ud7ff\ue000', '\ud7ff\ue000')):
             with self.subTest(body=body):
                 self.assertEqual(word, bp._ansi_c_decode(body))
+
+    def test_what_no_character_stands_for(self):
+        for body in (r'a\ud800b', r'a\uDFFFb', r'a\U0000d800b', 'a\\c\u00dfb',
+                     'a\\c\u00e9b'):
+            with self.subTest(body=body):
+                self.assertEqual('a\ufffdb', bp._ansi_c_decode(body))
 
 
 class VendoringTests(unittest.TestCase):
