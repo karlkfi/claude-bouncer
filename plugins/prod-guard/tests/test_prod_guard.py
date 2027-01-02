@@ -2183,6 +2183,16 @@ class HeredocInSubstitutionTests(unittest.TestCase):
             "# $(x)", "true # it's $(y)", "cat <<G\n$(z)\nG",
             "cat <<'G'\n$(z) don't\nG")))
 
+    def test_heredocs_inside_each_other_do_not_stall(self):
+        command = self.K
+        for i in range(14):
+            command = 'echo "$(cat <<F%d\na\nF%d\n%s)"' % (i, i, command)
+        self.assertEqual(run_hook(command, cpu=10)[0], "deny")
+
+    def test_text_that_reads_two_ways_keeps_its_deny(self):
+        # With its heredoc text left in, this holds a second substitution.
+        self.check("deny", "` )\nF\n<<'F'`<(\n$(c)@")
+
     def test_a_message_that_only_names_a_command_is_text(self):
         self.check(None, self.MESSAGE % "@", "A=$(%s)" % (self.MESSAGE % "@"),
                    "A=$(cat <<'F'\n$(@)\nF\n)")

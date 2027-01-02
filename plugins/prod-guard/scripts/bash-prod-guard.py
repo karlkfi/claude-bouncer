@@ -528,8 +528,8 @@ def _tokenize(raw, depth=0):
         # A body is tokenized on its own, so it needs its own heredocs whole: a
         # `<<F` with no closing line takes the quote after it (Q526).
         own, open_ = [], []
-        kept = command_substitutions(_strip_comments(strip_heredoc_bodies(
-            whole, own, open_, own_level_only=True)))
+        kept = command_substitutions(strip_heredoc_bodies(
+            whole, own, open_, own_level_only=True))
         if len(kept) == len(bodies):
             bodies, expanded, unterminated = kept, own, open_
     bodies = bodies[:_SUBST_MAX]
