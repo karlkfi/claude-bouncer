@@ -4918,7 +4918,8 @@ class FailedJudgingTests(unittest.TestCase):
                 r"bash -c $'cd x\n@'", r"printf 'cd x\n@\n' | bash",
                 r"bash -c $'cd x\x0a@'", r"bash -c $'cd x\012@'",
                 r"echo -e 'cd x\0012@' | bash", r"bash -c $'cd x\u000a@'",
-                r"bash -c $'cd x\cJ@'", "env -S'@'",
+                r"bash -c $'cd x\cJ@'", r'printf "cd x\\n@" | bash',
+                r'''bash -c "printf 'cd x\\n@' | bash"''', "env -S'@'",
                 "env -S" + self.PROD.replace(" ", "\\ ")):
             command = command.replace("@", self.PROD)
             with self.subTest(command=command):

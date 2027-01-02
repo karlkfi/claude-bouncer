@@ -5423,9 +5423,9 @@ def judge(command, ctx):
 
 
 # A backslash and what it takes: an octal, hex or Unicode number, `\cX`, or the
-# one character after it.
+# one character after it. Inside double quotes the backslash is doubled.
 _ESCAPE = re.compile(
-    r'\\(?:[0-7]{1,4}|x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}'
+    r'\\+(?:[0-7]{1,4}|x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}'
     r'|c.|.)', re.S)
 
 
