@@ -4931,10 +4931,21 @@ def escalate_suppression(signal, mode, override=None, prefixable=True):
         return None
     if signal == 'sh -c':
         what = ("a shell `-c` body it could not reach (a container or remote "
-                "wrapper, or an untracked cwd)")
+                "wrapper)")
         fix = ("Fix: run the command holding the `-c` body (the `docker exec`, "
                "`kubectl run`, `ssh`) as its own call, so the rest of the "
                "string can be vouched for")
+    elif signal == 'sh -c loop':
+        what = ("a shell `-c` body that runs in a directory it cannot work out, "
+                "because a loop changes it from one pass to the next")
+        fix = ("Fix: run the command holding the `-c` body as its own call, "
+               "outside the loop")
+    elif signal == 'sh -c cwd':
+        what = ("a shell `-c` body that runs in a directory it cannot work out "
+                "(a `cd` to a path it cannot read, or a function, `eval` or "
+                "`source` that may run one)")
+        fix = ("Fix: give the `cd` a literal path, or run the command holding "
+               "the `-c` body as its own call")
     elif signal == INTERPRETER_SIGNAL:
         what = "interpreter code it cannot read (an inline body, a heredoc, -m)"
         fix = ("Fix: move the code into a file inside the project root and run "
@@ -7095,7 +7106,7 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
     # chain shifts the runtime cwd for later guarded groups; `popd` or an
     # unresolvable `cd` arg (`cd -`, `$HOME`, etc.) loses tracking.
     outside, guarded = [], False
-    group_cwd, group_cwd_unknown = cwd, base_cwd_unknown
+    group_cwd, group_cwd_unknown, looped = cwd, base_cwd_unknown, False
     # Literal variable propagation (issue 58): values of `NAME=literal`
     # assignments seen so far in this command string. A heredoc used to disable
     # the whole feature, because body lines tokenized as commands and one shaped
@@ -7292,9 +7303,11 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
         left_unknown = own is None
         group_cwd, group_cwd_unknown = enter_shell(
             saved_shells, shells, group_cwd, group_cwd_unknown)
+        was_unknown = group_cwd_unknown
         group_cwd_unknown = passes.enter(
             k, group_cwd, group_cwd_unknown or passes.runs_on(k, ended),
             lambda ws: [substitute_vars(t, varmap) for t in ws], cd_funcs, ended)
+        looped = group_cwd_unknown and (looped or not was_unknown)
         if not place:
             cwds[k] = [(cached_realpath(group_cwd), group_cwd_unknown)]
         else:
@@ -7465,21 +7478,22 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
                 launder = launder or sig[0]
                 kill_pipes.add(pipe)
         elif shell_c_group(g) and (cmd_cwd_unknown or not shell_c_bodies(g)):
-            # An unreadable command string: suppress `allow` the same way a
+            # An unjudged command string: suppress `allow` the same way a
             # signalling command does. Checked in the `elif` so a group that is
             # BOTH (`xargs sh -c 'kill …'`) keeps its signal classification.
             #
             # Only where the body is out of reach, under a container or remote
-            # wrapper, or where the cwd is untracked. Any other body
-            # `shell_c_bodies` hands back is re-analyzed a few lines down,
-            # so its paths are checked and `escalate_suppression`'s reason --
-            # "a shell `-c` body it could not reach" -- would be false. The
-            # `allow` is withheld either way: `interp_code_source` fires on the
-            # same shell word and suppresses as `interpreter`, which is Q60's
-            # guarantee arriving under the label that says what happened. That
-            # label is what stops the escalation, since `interpreter` sits
-            # outside the default `scoped` scope (Q211).
-            signal = merge_nested_signal(signal, 'sh -c')
+            # wrapper, or where the cwd is untracked; each has its own reason.
+            # Any other body `shell_c_bodies` hands back is re-analyzed a few
+            # lines down, so its paths are checked and neither reason would be
+            # true. The `allow` is withheld either way: `interp_code_source`
+            # fires on the same shell word and suppresses as `interpreter`,
+            # which is Q60's guarantee arriving under the label that says what
+            # happened. That label is what stops the escalation, since
+            # `interpreter` sits outside the default `scoped` scope (Q211).
+            signal = merge_nested_signal(
+                signal, 'sh -c' if not shell_c_bodies(g)
+                else 'sh -c loop' if looped else 'sh -c cwd')
         # Same suppression for an interpreter, which is opaque for the same
         # reason a `-c` body is. A script operand is exempt while it resolves
         # inside the workspace: that is repo-resident code, which the boundary

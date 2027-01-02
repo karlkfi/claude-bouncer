@@ -16367,5 +16367,56 @@ class BraceOperandTests(OutsideParentFixture, unittest.TestCase):
                 self.assertEqual("deny", self._decision("cat " + word))
 
 
+class UntrackedBodyReasonTests(OutsideParentFixture, unittest.TestCase):
+    """A `-c` body it read, in a directory it cannot work out, gets a reason
+    that says so and a rewrite that clears (Q489)."""
+
+    def _run(self, cmd, mode="auto"):
+        return run_hook(cmd, self.workspace, project_dir=self.workspace,
+                        permission_mode=mode,
+                        env_extra={"WORKSPACE_GUARD_ESCALATE": None})
+
+    def _reason(self, cmd, mode="auto"):
+        out = self._run(cmd, mode)
+        self.assertIsNotNone(out, (cmd, mode))
+        out = out["hookSpecificOutput"]
+        self.assertEqual("deny", out["permissionDecision"], (cmd, mode))
+        return out["permissionDecisionReason"]
+
+    def test_a_body_in_an_unknown_directory_names_the_cd(self):
+        for cmd in ("cat x; cd \"$Q\"; bash -c 'echo hi'",
+                    "cat x; env -C \"$Q\" bash -c 'echo hi'",
+                    "cat x; eval \"$Q\"; bash -c 'echo hi'",
+                    "f() { cd sub; }; cat x; f; bash -c 'echo hi'"):
+            for mode in ("auto", "acceptEdits", "bypassPermissions"):
+                reason = self._reason(cmd, mode)
+                self.assertIn("give the `cd` a literal path", reason, cmd)
+                self.assertNotIn("container", reason, cmd)
+                self.assertNotIn("loop", reason, cmd)
+            self.assertIsNone(self._run(cmd, "default"), cmd)
+
+    def test_a_body_in_a_loop_that_changes_directory_names_the_loop(self):
+        # The `cd` has a literal path already, so that is no fix here.
+        f = os.path.join(self.workspace, "x")
+        for cmd in ("for i in 1 2; do cat %s; bash -c 'echo hi'; cd sub; done",
+                    "for i in 1 2; do cat %s; cd sub; bash -c 'echo hi'; done",
+                    "cat %s; for i in 1 2; do cd sub; done; bash -c 'echo hi'"):
+            reason = self._reason(cmd % f)
+            self.assertIn("outside the loop", reason, cmd)
+            self.assertNotIn("container", reason, cmd)
+            self.assertNotIn("literal path", reason, cmd)
+
+    def test_an_unreadable_body_keeps_the_container_advice(self):
+        reason = self._reason(
+            "cat x; cd \"$Q\"; docker exec c sh -c 'echo hi'")
+        self.assertIn("could not reach (a container or remote wrapper)", reason)
+        self.assertNotIn("literal path", reason)
+
+    def test_each_rewrite_clears(self):
+        for cmd in ("cat x; cd sub; bash -c 'echo hi'",
+                    "cd \"$Q\"; bash -c 'echo hi'"):
+            self.assertIsNone(self._run(cmd), cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
