@@ -2422,7 +2422,8 @@ def split_fields(pieces, ifs=None):
     chars = []
     for text, expanded in pieces:
         spans = []
-        if expanded and not _cut_inside and ('$(' in text or '`' in text or '${' in text):
+        if expanded and not _cut_inside and (
+                '$(' in text or '`' in text or '${' in text):
             command_substitutions(text, quotes=False, spans=spans)
         whole = {k for start, end in spans for k in range(start, end)}
         _kept_whole = _kept_whole or any(text[k] in ifs for k in whole)
@@ -5688,7 +5689,7 @@ def both(one, two):
 
 
 def evaluate_whole(command, ctx, started):
-    """`evaluate_command_string`, and what it denies where the text of a
+    """`evaluate_command_string`, and what it finds where the text of a
     substitution is split as if it were the output. `$(echo --context prod)`
     may print the words it holds (Q522)."""
     global _cut_inside, _kept_whole, _deadline
@@ -5703,8 +5704,7 @@ def evaluate_whole(command, ctx, started):
         found, also, reason = evaluate_command_string(command, dict(ctx))
     finally:
         _cut_inside, _deadline = False, limit
-    denies = [f for f in found if f[0] == DENY]
-    return both(result, (denies, also, reason)) if denies else result
+    return both(result, (found, also, reason)) if found else result
 
 
 def judge_reading(command, ctx, started):

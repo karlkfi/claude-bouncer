@@ -3127,13 +3127,8 @@ class IfsSplitTests(unittest.TestCase):
                 self.assertEqual(run_hook(
                     "C=%s; kubectl --context $C delete ns x" % value,
                     home=home)[0], want)
-        for value in ("$(cat .ctx 2>/dev/null)", "${ cat .ctx 2>/dev/null; }"):
-            with self.subTest(value=value):
-                self.assertIsNone(run_hook(
-                    "C=%s; kubectl --context $C get pods" % value,
-                    home=home)[0])
 
-    def test_a_deny_from_the_words_of_a_substitution_stays(self):
+    def test_what_the_words_of_a_substitution_earn_stays(self):
         # It may print the words it holds, as bash 5.3.15 does in each.
         home = make_home(kubeconfig=KUBECONFIG_KIND)
         flag = "$(echo --context gke_acme_prod-us)"
@@ -3142,6 +3137,11 @@ class IfsSplitTests(unittest.TestCase):
                 ("C=%s%s" % (flag, use % "$C"), "deny"),
                 ("C=%s%s" % (flag, use % "${C:-a}"), "deny"),
                 ('C="a %s"; kubectl --context $C delete ns x' % flag, "deny"),
+                ("C=$(echo --context $(cat f))" + use % "$C", "ask"),
+                ("C=$(echo gke_acme_prod-us delete ns x); "
+                 "kubectl --context $C", "ask"),
+                ("C=${ echo --context $N; }; kubectl $C delete ns x", "deny"),
+                ("C=$(a b); kubectl --context kind-b get pods", None),
                 ("C=%s; PROD_GUARD_OVERRIDE=x%s" % (flag, use[1:] % "$C"),
                  "ask")):
             with self.subTest(command=command):
