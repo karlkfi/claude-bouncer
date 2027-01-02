@@ -2498,7 +2498,8 @@ def glue_dollar_paren(tokens):
 # What ends the word a `(` belongs to, and the ones whose `( )` holds words
 # rather than a command: an array and the extended globs.
 _DATA_PARENS = ('=', '?', '*', '+', '@', '!')
-_WORD_PARENS = ('$', '<', '>') + _DATA_PARENS
+_WORD_PARENS = ('$', '$(', '<', '>') + _DATA_PARENS
+_CASE_PARTS = ('case', 'pattern', 'clause')
 
 
 def _is_plain(token):
@@ -2525,29 +2526,32 @@ def coproc_start(tokens, i):
             opens(k) or tokens[k] in REDIR or tokens[k] in DUP):
         return None
     named = not opens(k) and not _is_operator_run(tokens[k]) \
-        and tokens[k][-1:] not in _WORD_PARENS and opens(k + 1)
+        and not tokens[k].endswith(_WORD_PARENS) and opens(k + 1)
     return k + named
 
 
-def word_states(tokens):
-    """``(index, token, state)`` for each token, ``state`` being what bash lets
-    that token be.
+def word_states(tokens, start=0):
+    """``(index, token, state)`` for each token from ``start``, ``state`` being
+    what bash lets that token be.
 
     `head` is the start of a command and `words` its operands. `gap` is a
     reserved word bash takes with no separator in front: `do` straight after
     `for NAME` or `select NAME`, and any of them straight after the `]]` that
-    closes a test.
+    closes a test. `pattern` is a `case` pattern, with the `(` and `)` around
+    it.
 
-    ``around`` holds what each open `(` follows, and 'case' for a `case`
-    command. A `(` that is part of a word, as in `$(a)`, `<(a)` and `x=(a)`,
-    has operands after its `)`.
+    ``around`` holds what each open `(` follows, and for each open `case` the
+    part it is in: 'case' up to its `in`, 'pattern', then 'clause'. A `(` that
+    is part of a word, as in `$(a)`, `<(a)` and `x=(a)`, has operands after its
+    `)`.
     """
-    state, around = 'head', []
-    for i, t in enumerate(tokens):
+    state, around, subject = 'head', [], 0
+    for i in range(start, len(tokens)):
+        t = tokens[i]
         plain = _is_plain(t)
-        if state == 'words' and plain and t == 'esac' \
-                and tokens[i-1] == 'in' and around[-1:] == ['case']:
-            state = 'head'                        # a `case` with no branches
+        if state == 'pattern' and plain and t == 'esac' \
+                and tokens[i-1] not in ('(', '|'):
+            state = 'head'
         if state == 'do' and plain and t == 'do' \
                 or state == 'tested' and is_reserved_word(t):
             yield i, t, 'gap'
@@ -2560,16 +2564,28 @@ def word_states(tokens):
         elif _is_operator_run(t):
             before = tokens[i-1] if i else ''
             for op in split_operator_runs([t]):
-                inside = False
-                if op == '(':
+                inside, top = False, around[-1] if around else ''
+                if top == 'pattern' and op == ')':
+                    around[-1] = 'clause'
+                elif top == 'clause' and before == ';' and op in (';', '&'):
+                    around[-1] = 'pattern'
+                elif op == '(' and (top != 'pattern'
+                                    or before.endswith(_WORD_PARENS)):
                     negates = before == '!' and state == 'head'
-                    around.append(before[-1:] if before[-1:] in _WORD_PARENS
-                                  and not negates else '')
-                elif op == ')' and around[-1:] != ['case']:
+                    around.append(before[-1:] if not negates
+                                  and before.endswith(_WORD_PARENS) else '')
+                elif op == ')' and top not in _CASE_PARTS:
                     inside = around and around.pop()
-                state = 'words' if inside or op in REDIR or op in DUP \
-                    or around and around[-1] in _DATA_PARENS else 'head'
+                top = around[-1] if around else ''
+                state = 'pattern' if top == 'pattern' \
+                    else 'words' if inside or op in REDIR or op in DUP \
+                    or top == 'case' or top in _DATA_PARENS else 'head'
                 before = op
+        elif state == 'pattern':
+            pass
+        elif state == 'words' and around[-1:] == ['case'] and plain \
+                and t == 'in' and i > subject:
+            state = around[-1] = 'pattern'
         elif state == 'name':
             state = 'do'
         elif state == 'skip':
@@ -2589,7 +2605,8 @@ def word_states(tokens):
             state = 'words'
             if t == 'case':
                 around.append(t)
-        elif t == 'esac' and around[-1:] == ['case']:
+                subject = i + 1
+        elif t == 'esac' and around[-1:] in (['pattern'], ['clause']):
             around.pop()
 
 
@@ -2659,8 +2676,6 @@ def _background_coprocs(tokens):
                 if t == ';' and around[-1:] == [';;'] \
                         and tokens[i+1:i+2] in ([';'], ['&']):
                     leave(';;')
-        elif state == 'head' and top == 'esac' and t != 'esac':
-            pass                                  # a pattern
         elif state != 'head' or not _is_plain(t):
             pass
         elif t == 'coproc':
