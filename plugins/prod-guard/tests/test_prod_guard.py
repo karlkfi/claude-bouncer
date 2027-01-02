@@ -2270,6 +2270,7 @@ class HeredocInSubstitutionTests(unittest.TestCase):
         self.check("ask", command)
         ctx = {"command": command, "cwd": "/"}
         self.assertEqual(guard.judge(command, ctx), guard.judge(command, ctx))
+        self.assertFalse(guard._stripped)
 
     def test_lines_ahead_of_one_bash_cannot_parse_are_judged(self):
         # bash parses a backtick body a line at a time, as it runs it.
