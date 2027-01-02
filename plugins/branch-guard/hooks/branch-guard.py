@@ -3651,12 +3651,19 @@ def run_git(cwd, *args, input=None):
     git can't be run at all (missing binary, timeout). The 5s cap keeps a wedged
     repo or stuck git from blocking the hook until the hook timeout in
     hooks/hooks.json fires, degrading every tool call — a None answer makes
-    every caller fail safe."""
+    every caller fail safe.
+
+    A diff holds whatever bytes its files do, and `patch_ids` has to hand git
+    back the one it printed. `surrogateescape` keeps each byte that is not
+    UTF-8, and decoding here keeps each `\\r`, which `text=True` would not."""
     try:
-        return subprocess.run(['git', '-C', cwd] + list(args), input=input,
-                              capture_output=True, text=True, timeout=5)
+        r = subprocess.run(['git', '-C', cwd] + list(args), timeout=5,
+                           input=input and input.encode('utf-8', 'surrogateescape'),
+                           capture_output=True)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    r.stdout = r.stdout.decode('utf-8', 'surrogateescape')
+    return r
 
 
 def current_branch(cwd):

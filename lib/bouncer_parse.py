@@ -183,7 +183,11 @@ _ANSI_C_NUMERIC = (('x', 16, 2), ('u', 16, 4), ('U', 16, 8))
 def _ansi_c_decode(body):
     """The string bash makes of the inside of ``$'…'``: ``\\n``, ``\\x41``,
     ``\\101``, ``\\u00e9`` and ``\\cA`` decode, an unknown escape keeps its
-    backslash, and ``\\0`` ends the string. Driven on bash 5.3.15."""
+    backslash, and ``\\0`` ends the string. Driven on bash 5.3.15.
+
+    Two read as U+FFFD: half of a surrogate pair, which Python cannot encode,
+    so a guard that looked for the path would fail, and ``\\c`` before a
+    character that is not ASCII, which bash splits into bytes."""
     out, i, n = [], 0, len(body)
     while i < n:
         c = body[i]
@@ -198,13 +202,27 @@ def _ansi_c_decode(body):
             j = i + 1
             while j < n and j < i + 4 and body[j] in '01234567':
                 j += 1
-            code = int(body[i + 1:j], 8)
+            code = int(body[i + 1:j], 8) & 0xff
             if code == 0:
                 break
-            out.append(chr(code & 0xff)); i = j
+            out.append(chr(code)); i = j
             continue
         if e == 'c' and i + 2 < n:
-            out.append(chr(ord(body[i + 2].upper()) ^ 0x40)); i += 3
+            c = body[i + 2]
+            code = (0x7f if c == '?' else ord(c.upper()) & 0x1f) \
+                if c.isascii() else 0xfffd
+            if code == 0:
+                break
+            out.append(chr(code))
+            i += 3 + (body[i + 2:i + 4] == '\\\\')
+            continue
+        if e == 'x' and body[i + 2:i + 3] == '{':     # `\x{2e}`, of any length
+            digits = re.match('[0-9a-fA-F]*', body[i + 3:]).group()
+            code = int(digits or '0', 16) & 0xff
+            if code == 0:
+                break
+            out.append(chr(code)); i += 3 + len(digits)
+            i += body[i:i + 1] == '}'
             continue
         for letter, base, width in _ANSI_C_NUMERIC:
             if e == letter:
@@ -216,7 +234,9 @@ def _ansi_c_decode(body):
                     code = int(body[i + 2:j], base)
                     if code == 0:
                         return ''.join(out)
-                    out.append(chr(min(code, 0x10ffff))); i = j
+                    out.append('\ufffd' if 0xd800 <= code <= 0xdfff
+                               else chr(min(code, 0x10ffff)))
+                    i = j
                     break
         else:
             out.append(c + e); i += 2

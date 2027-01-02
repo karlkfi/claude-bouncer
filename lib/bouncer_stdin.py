@@ -446,15 +446,34 @@ def _piece(word, decode):
 
 def _decode(text, kept=''):
     """``text`` with the escapes a printf format reads decoded: the `$'…'`
-    ones, less a backslash ahead of a character in ``kept``. A surrogate
-    `\\u` names is not a character a guard can print back."""
+    ones, less a backslash ahead of a character in ``kept``."""
     if kept:                                       # `\0nnn` holds four digits
         text = re.sub(
             r'(?s)\\(0[0-7]{0,3}|.)',
             lambda m: '\\%03o' % (int(m.group(1), 8) & 255)
             if m.group(1)[0] == '0'
             else '\\' * (m.group(1) in kept) + m.group(), text)
-    return re.sub('[\ud800-\udfff]', '\ufffd', _ansi_c_decode(text))
+    return ''.join(map(_ansi_c_decode,
+                       _PRINTF_RE.sub(_as_printf, text).split('\0')))
+
+
+_PRINTF_RE = re.compile(r'(?s)\\(?:([0-7]{1,3})|[xuU]([0-9a-fA-F]+)|.)')
+
+
+def _as_printf(m):
+    """An escape `$'…'` reads another way. A zero ends that word, where a shell
+    skips one on stdin, so it becomes a NUL to split at. `\\c` and `\\x{` are
+    text."""
+    octal, digits = m.groups()
+    if m.group() in ('\\c', '\\x'):
+        return '\\' + m.group()
+    if octal and not int(octal, 8) & 255:
+        return '\0'
+    if digits:
+        n = {'x': 2, 'u': 4, 'U': 8}[m.group()[1]]
+        if not int(digits[:n], 16):
+            return '\0' + digits[n:]
+    return m.group()
 
 
 def _decode_b(text):

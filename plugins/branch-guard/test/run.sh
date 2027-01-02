@@ -2979,6 +2979,17 @@ check "[overlap] ENABLED=garbage still denies" deny \
 check "[overlap] unset control -> deny" deny \
   "$(decision_for "$(push 'git push')" "$OVL")"
 
+# 27h-2. A diff whose bytes are not UTF-8 is still read (Q478). The second push
+#      is the cost of not reading it: a failure on the first lost its ask.
+LATIN1=$'caf\xe9'
+make_overlap_repo claude/x file.txt 10 file.txt 10
+numbered "$OVL/file.txt" 10 "$LATIN1"
+git -C "$OVL" commit -q --amend -am "branch work"
+check "[overlap] a Latin-1 line in the diff -> deny" deny \
+  "$(decision_for "$(push 'git push')" "$OVL")"
+check "[overlap] and a push to main behind it -> ask" ask \
+  "$(decision_for "$(push 'git push; git push origin main')" "$OVL")"
+
 # 27i. A release branch is cut from the base and left diverged on purpose, so
 #      telling it to rebase would publish everything merged since the tag — a
 #      wrong answer, not a noisy one. Defaults, then the configured extension,
@@ -3352,6 +3363,29 @@ git -C "$OVL" commit -q --amend -am "thirty"
 check "[republish] precondition: the re-indented tip is unreachable" 2 \
   "$(orphan_count)"
 check "[republish] a whitespace-only local amend -> deny" deny \
+  "$(decision_for "$(bash_cmd "$RESET_MAIN")" "$OVL")"
+
+#     So is a byte that is not UTF-8 (Q478): the same one in both matches, and
+#     a local change from one to another is a change only this branch holds.
+make_republish_repo file.txt 0
+for branch in claude/republished claude/dup; do
+  git -C "$OVL" switch -q "$branch"
+  numbered "$OVL/other.txt" 30 "$LATIN1"
+  git -C "$OVL" commit -q --amend -am "thirty"
+done
+git -C "$OVL" update-ref refs/remotes/origin/claude/republished claude/republished
+git -C "$OVL" commit -q --amend -m "thirty" --date='2050-01-01T00:00:00Z'
+check "[republish] precondition: the Latin-1 tip is unreachable" 2 \
+  "$(orphan_count)"
+check "[republish] the same Latin-1 line published -> allow" allow \
+  "$(decision_for "$(bash_cmd "$RESET_MAIN")" "$OVL")"
+numbered "$OVL/other.txt" 30 $'caf\xe8'
+git -C "$OVL" commit -q --amend -am "thirty"
+check "[republish] a local change of one Latin-1 byte -> deny" deny \
+  "$(decision_for "$(bash_cmd "$RESET_MAIN")" "$OVL")"
+numbered "$OVL/other.txt" 30 "$LATIN1"$'\r'
+git -C "$OVL" -c core.autocrlf=false commit -q --amend -am "thirty"
+check "[republish] a local change of a line ending -> deny" deny \
   "$(decision_for "$(bash_cmd "$RESET_MAIN")" "$OVL")"
 
 #     A patch-id never sees the message, so a local reword matched its published
@@ -4605,6 +4639,15 @@ for prog in cat :; do
   check "[heredoc funsub] feature: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB.feat")"
   c="$prog"$' <<E\n${ cd '"$SUB_FEAT"$'; }\nE\ngit commit -m x'
   check "[heredoc funsub] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+
+# 37b. A `$'…'` word that names no character Python can hold (Q477) failed the
+#      hook, and the commit beside it got no decision.
+check "[unencodable] main: git commit in escapes -> ask" ask \
+  "$(decision_for "$(bash_payload "git \$'\\x{63}ommit' -m x")" "$SUB")"
+for word in "$'/q477/a\\x41'" "$'/q477/a\\uD800'" "$'/q477/\\cß'" "$'/q477/a\\400'"; do
+  check "[unencodable] main: git -C $word status; commit -> ask" ask \
+    "$(decision_for "$(bash_payload "git -C $word status; git commit -m x")" "$SUB")"
 done
 
 # 38. A `<<` in a `${…}` is text (Q486), and one in a substitution there opens
