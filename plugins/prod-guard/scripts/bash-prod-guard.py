@@ -96,7 +96,8 @@ from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
 from bouncer_wrappers import (                                 # noqa: E402
     WRAPPER_GRAMMAR, WRAPPER_VALUE_OPTS, wrapper_option)
 import time
-from bouncer_parse import note_discarded_writes  # noqa: E402
+from bouncer_parse import (                                    # noqa: E402
+    note_discarded_writes, note_open_quote, readable_lines, readable_tokens)
 
 # ---------------------------------------------------------------------------
 # Target classification: PROD / NONPROD / UNKNOWN
@@ -461,7 +462,7 @@ def _tokenize_body(body, depth, deep):
     if depth >= MAX_SUBST_DEPTH:
         deep.append(body)
         return [_DeepBody(body)]
-    tokens = _tokenize(body, depth + 1)
+    tokens = _tokenize(readable_lines(body), depth + 1)
     if getattr(tokens, 'too_deep', False):
         deep.append(body)
     return tokens
@@ -488,7 +489,7 @@ def tokenize(raw):
             body = None
             if budget > 0:
                 budget -= 1
-                body = _tokenize(tokens[i], 0)
+                body = _tokenize(readable_lines(tokens[i]), 0)
             tokens[i:i + 1] = body or []
     return tokens
 
@@ -520,17 +521,24 @@ def _tokenize(raw, depth=0):
     Returns None on unbalanced quotes (caller defers: fail-open on parse
     errors)."""
     expanded, unterminated, deep = [], [], []
-    raw = _strip_comments(strip_heredoc_bodies(
-        shell_stdin_as_c(raw), expanded, unterminated))
+    script = shell_stdin_as_c(raw)
+    raw = _strip_comments(strip_heredoc_bodies(script, expanded, unterminated))
     spans = []
     bodies = command_substitutions(raw, spans=spans)[:_SUBST_MAX]
     sentinels = _subst_sentinels(raw)
     masked = _mask_substitutions(raw, spans[:len(bodies)], sentinels)
     masked = newlines_to_semicolons(_LIVE_BACKTICK.sub(r'\1;', masked))
     try:
-        tokens = _Tokens(_hoist_substitutions(_lex_semicolons(masked), raw,
-                                              spans, bodies, sentinels, depth,
-                                              deep))
+        try:
+            tokens = _Tokens(_hoist_substitutions(
+                _lex_semicolons(masked), raw, spans, bodies, sentinels, depth,
+                deep))
+        except ValueError:
+            # The substitutions go unread here, and what is beside them does
+            # not.
+            tokens = _Tokens(readable_tokens(script) or ())
+            if not tokens:
+                return None
         # Every body is stripped above, so the ones this guard still has to see
         # come back through the out-lists and are appended as their own
         # segments: the ones bash would EXPAND, and the ones whose terminator
@@ -4628,6 +4636,7 @@ def evaluate_command_string(raw, ctx, depth=0, exported=None, shell=None,
         if not depth:
             # As typed, `${01}` is `$1`. In a body it is a name `_spread` gave.
             raw = re.sub(r'\$\{0+(?=[1-9])', '${', raw)
+        raw = readable_lines(raw)
         tokens = tokenize(raw)
     if tokens is None:
         return findings, override, session_reason  # unparseable: fail-open
@@ -5566,7 +5575,7 @@ def decide(data, command, ctx):
         decision = 'deny'
     if decision == 'deny':
         reason = note_discarded_writes(reason, command)
-    emit(decision, reason)
+    emit(decision, note_open_quote(reason, command))
 
 
 if __name__ == '__main__':

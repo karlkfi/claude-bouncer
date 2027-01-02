@@ -373,7 +373,7 @@ The sibling guards use the same `<name>-guard: ` form.
 The corollary is that it also never `allow`s.
 A command it has no objection to gets **silence**, which defers to your normal permission settings — the guard speaks only about the status question and never approves anything on any other axis.
 
-Every failure path is silent too: an unparseable command, a missing registry, a pattern that doesn't compile, malformed JSON on stdin.
+Every failure path is silent too: a command whose first line holds a quote that never closes, a missing registry, a pattern that doesn't compile, malformed JSON on stdin.
 A hook that runs on every Bash call must never be the reason one fails.
 
 ## The override escape hatch

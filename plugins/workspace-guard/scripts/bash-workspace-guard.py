@@ -17,7 +17,7 @@ from bouncer_parse import (                                    # noqa: E402
     _DATA_PARENS, _OPERATORS, _WORD_PARENS, is_assignment, is_operator, is_reserved_word, split_assignment,
     _consume_heredoc_body, _scan_backticks, _scan_dollar_paren,
     _skip_balanced_parens, command_substitutions, glue_dollar_paren,
-    note_discarded_writes, process_substitutions, separate_keywords, split_operator_runs, strip_comments,
+    note_discarded_writes, note_open_quote, process_substitutions, readable_lines, separate_keywords, split_operator_runs, strip_comments,
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords, word_states,
 )
 from bouncer_grants import load_grants, record_grants  # noqa: E402
@@ -4530,9 +4530,11 @@ def finish(decision, reason, offenders, data):
     them. Only an `ask` is ever remembered: a `deny` never reached a human, so
     there is no approval to record, and an `allow` had nothing to object to.
     """
-    if decision == 'deny' and data.get('tool_name') != 'PowerShell':
-        reason = note_discarded_writes(
-            reason, (data.get('tool_input') or {}).get('command') or '')
+    if data.get('tool_name') != 'PowerShell':
+        cmd = (data.get('tool_input') or {}).get('command') or ''
+        if decision == 'deny':
+            reason = note_discarded_writes(reason, cmd)
+        reason = note_open_quote(reason, cmd)
     post = data.get('hook_event_name') == 'PostToolUse'
     if not session_grants_enabled():
         if not post:
@@ -6771,6 +6773,7 @@ def _analyze_command(cmd, ctx, base_cwd, depth=0, in_subst=False, scripts=None,
     ``budget`` does not cover them, one stands in for them all: the cwd is
     unknown in every group that has another.
     """
+    cmd = readable_lines(cmd)
     if scripts is None:
         scripts = ScriptWrites()
     if budget == ():
@@ -7901,12 +7904,14 @@ def _analyze_reading(cmd, ctx, base_cwd, depth, in_subst, seed_vars=None,
 
 
 def handle_bash(data):
-    cmd = (data.get('tool_input') or {}).get('command', '') or ''
+    whole = (data.get('tool_input') or {}).get('command', '') or ''
+    cmd = readable_lines(whole)
     ctx = build_context(data, cmd)
     if not cmd.strip():
         return
     suppressed = []
     outside, guarded = analyze_command(cmd, ctx, ctx.cwd, suppressed=suppressed)
+    guarded = guarded and cmd == whole    # an `allow` speaks for every line
     # Emit only when there's something to say. A real offender (`outside`
     # non-empty) blocks; a guarded command whose targets are all clean emits an
     # explicit `allow`, outside `ALLOW_DEFERS_MODES`; a string with neither — an unguarded command and no

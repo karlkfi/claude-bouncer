@@ -103,6 +103,7 @@ from bouncer_parse import (                                    # noqa: E402
     ASSIGN_SUBSCRIPT, COMMENT_PRECEDERS, QuoteTrackingLexer,
     _consume_heredoc_body, _skip_balanced_parens, command_substitutions,
     is_assignment, newlines_to_semicolons, note_discarded_writes,
+    note_open_quote, readable_lines, readable_tokens,
     separate_keywords, split_assignment, strip_comments, split_operator_runs, strip_heredoc_bodies,
 )
 from bouncer_stdin import shell_stdin_as_c                     # noqa: E402
@@ -355,6 +356,19 @@ def mask_substitutions(raw, whole=None):
     out.append(raw[last:])
     marker_re = re.compile('%s([0-9]+)%s' % (sentinel, sentinel))
     return ''.join(out), bodies, marker_re
+
+
+def tokenize_masked(raw, expanded):
+    """(tokens, bodies, marker_re) for `raw` with its substitutions masked and
+    its heredoc bodies stripped, the expanded ones added to `expanded`. Where
+    that cannot be split, the substitutions go unread and what is beside them
+    does not."""
+    masked, bodies, marker_re = mask_substitutions(
+        strip_heredoc_bodies(raw, expanded), raw)
+    tokens = tokenize(masked)
+    if tokens is None:
+        return readable_tokens(raw), [], None
+    return tokens, bodies, marker_re
 
 
 def substitutions_in(group, bodies, marker_re):
@@ -889,13 +903,10 @@ def analyze_class_a(raw, cfg, depth=0, piped=False):
     state = {'override': None, 'slept': False}
     if depth > 3:
         return findings, None, False
-    raw = shell_stdin_as_c(raw)
+    raw = shell_stdin_as_c(readable_lines(raw))
 
     expanded = []
-    raw, bodies, marker_re = mask_substitutions(
-        strip_heredoc_bodies(raw, expanded), raw)
-
-    tokens = tokenize(raw)
+    tokens, bodies, marker_re = tokenize_masked(raw, expanded)
     if tokens is None:
         return findings, None, False  # unparseable: fail-open, defer
 
@@ -1112,11 +1123,9 @@ def simple_commands(raw, depth=0):
     the string does not tokenize — the caller defers rather than guess."""
     if depth > 3:
         return []
-    raw = shell_stdin_as_c(raw)
+    raw = shell_stdin_as_c(readable_lines(raw))
     expanded = []
-    masked, bodies, marker_re = mask_substitutions(
-        strip_heredoc_bodies(raw, expanded), raw)
-    tokens = tokenize(masked)
+    tokens, bodies, marker_re = tokenize_masked(raw, expanded)
     if tokens is None:
         return None
     out = []
@@ -1313,6 +1322,7 @@ def main():
         decision = 'deny'
     if decision == 'deny':
         reason = note_discarded_writes(reason + ' ' + deny_tail(), command)
+    reason = note_open_quote(reason, command)
     print(json.dumps({'hookSpecificOutput': {
         'hookEventName': 'PreToolUse',
         'permissionDecision': decision,

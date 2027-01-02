@@ -49,7 +49,8 @@ from bouncer_parse import (                                    # noqa: E402
     _consume_heredoc_body, _scan_backticks, _scan_dollar_paren, _skip_quoted,
     command_substitutions, glue_dollar_paren,
     process_substitutions, separate_keywords,
-    note_discarded_writes, split_operator_runs, strip_comments,
+    note_discarded_writes, note_open_quote, readable_lines,
+    split_operator_runs, strip_comments,
     strip_env_prefix, strip_heredoc_bodies, strip_sh_keywords,
 )
 from bouncer_stdin import shell_stdin_as_c  # noqa: E402
@@ -519,7 +520,7 @@ def splice_shell_bodies(segs, depth=0):
 
 def shell_segments(text, depth=0):
     """The Segs of ``text`` with its shell `-c` bodies spliced in, or None."""
-    tokens = tokenize(text)[0]
+    tokens = tokenize(readable_lines(text))[0]
     segs = split_segments(tokens) if tokens is not None else None
     return splice_shell_bodies(segs, depth) if segs else segs
 
@@ -1796,8 +1797,10 @@ def decide(cmd, background, reg, scratch='', depth=0, pipefail=False):
     the text before it set it.
 
     Every failure path returns '': a hook that cannot parse a command has
-    nothing to say about it.
+    nothing to say about it, past the lines bash runs before a quote that
+    never closes.
     """
+    cmd = readable_lines(cmd)
     tokens, cleaned, heredocs = tokenize(cmd)
     if tokens is None:
         return ''
@@ -1918,7 +1921,8 @@ def main():
         # Always `deny`, never `ask`. The reason reaches the model, so the fix
         # lands where the command is rewritten; an `ask` goes to the user and
         # the model never sees why.
-        emit('deny', note_discarded_writes(REASON_PREFIX + reason, cmd))
+        emit('deny', note_discarded_writes(
+            note_open_quote(REASON_PREFIX + reason, cmd), cmd))
 
 
 if __name__ == '__main__':

@@ -4683,6 +4683,27 @@ check "[brace #] main: 70 KB of commented heredocs -> ask" ask \
   "$(decision_for "$(printf '%s' "echo $c"$'\ngit commit -m x' \
      | jq -Rsc '{tool_name: "Bash", tool_input: {command: .}}')" "$SUB")"
 check "[brace #] and in time" yes "$( (( SECONDS < 25 )) && echo yes || echo "no, ${SECONDS}s")"
+
+# 39. bash runs the lines before a quote that never closes (Q520), and an allow
+#     would speak for the lines not read.
+for c in $'git commit -m x\necho "' $'ls\ngit commit -m x\necho \'a\nb' \
+         $'bash -c \'git commit -m x\necho "\'' $'echo `git commit -m x\necho "`' \
+         $'git log "$(echo "it\'s")"\ngit commit -m x\necho \'a' \
+         $'git log "$(echo "it\'s")"\ngit commit -m x\ngit log "$(echo "it\'s")"' \
+         $'git commit -m x\necho "$(cat <<E\nsay "hi\nE\n"' \
+         $'git commit -m x\necho "${x:-$(cat <<E\n"\nE\n)"' \
+         $'git commit -m x\necho "${x:-it\'s}"\necho "$(cat <<\'E\'\nsay "hi\nE\n)"' \
+         $'bash -c \'git commit -m x\necho "$(cat <<E\nsay "hi\nE\n"\''; do
+  check "[open quote] main: $c -> ask" ask "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+for c in 'git commit -m x; echo "' $'{ git commit -m x\necho "' $'echo "\ngit commit -m x' \
+         $'git status\necho "' $'git status\necho "$(cat <<E\nsay "hi\nE\n"' $'BRANCH_GUARD_OVERRIDE=why git restore f\necho "'; do
+  check "[open quote] main: $c -> none" none "$(decision_for "$(bash_payload "$c")" "$SUB")"
+done
+check "[open quote] main: git status and a second line -> allow" allow \
+  "$(decision_for "$(bash_payload $'git status\necho "a"')" "$SUB")"
+check_text "[open quote] the reason names it" has "quote that never closes" \
+  "$(reason_for "$(bash_payload $'git commit -m x\necho "')" "$SUB")"
 rm -rf "$SUB" "$SUB.feat"
 
 # The friction report's own suite, run here so every caller of this harness
